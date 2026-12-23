@@ -135,8 +135,8 @@ describe("xum CLI", () => {
     test("--version shows version info", async () => {
       const result = await runCli(["--version"]);
       expect(result.exitCode).toBe(0);
-      // Version format: vX.Y.Z-N-gHASH (HASH) or just HASH (HASH) in shallow clones
-      expect(result.stdout).toMatch(/v\d+\.\d+\.\d+|^[0-9a-f]{7,}/);
+      // Nightly tags omit the leading v; shallow clones can have only a hash.
+      expect(result.stdout).toMatch(/^(?:v?\d+\.\d+\.\d+|[0-9a-f]{7,})/);
     });
 
     test("unknown command shows error", async () => {
@@ -167,7 +167,7 @@ describe("xum CLI", () => {
     test("shows default model as opus", async () => {
       const result = await runCli(["run", "--help"]);
       expect(result.exitCode).toBe(0);
-      expect(result.stdout).toContain("anthropic:claude-opus-5-5");
+      expect(result.stdout).toContain("anthropic:claude-opus-5-6");
     });
 
     test("--service-tier has no default auto", async () => {
@@ -259,26 +259,14 @@ describe("xum CLI", () => {
       expect(result.output).toContain('Unknown or unsupported experiment "constructor"');
     });
 
-    test("rlm-mode experiment is accepted", async () => {
-      // Use a nonexistent dir so the run fails AFTER experiment parsing
-      // without starting a session.
-      const result = await runRunDirect([
-        "-e",
-        "rlm-mode",
-        "-e",
-        "programmatic-tool-calling",
-        "--dir",
-        "/nonexistent/path/that/does/not/exist",
-        "test message",
-      ]);
-      expect(result.exitCode).toBe(1);
-      expect(result.output).not.toContain("Unknown or unsupported experiment");
-    });
-
     test("promoted and retired experiment IDs are accepted as no-ops", async () => {
       const result = await runRunDirect([
         "-e",
         "advisor-tool",
+        "-e",
+        "rlm-mode",
+        "-e",
+        "programmatic-tool-calling",
         "-e",
         "tool-search",
         "-e",

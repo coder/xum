@@ -11,15 +11,20 @@ enum ThinkingPolicy {
     private static let defaultPolicy: [ThinkingLevel] = [.off, .low, .medium, .high]
 
     private static let openaiGptTiers: Set<String> = [
-        "gpt-6-astra", "gpt-6-luna", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol",
+        "gpt-6-astra", "gpt-6-luna", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra",
     ]
     private static let openaiRejectsNoneTiers: Set<String> = [
-        "gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol",
+        "gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra",
     ]
 
     /// Levels the model accepts, ordered off, low, medium, high, xhigh, max. Never empty.
     static func allowedLevels(for modelId: String) -> [ThinkingLevel] {
-        explicitPolicy(modelId) ?? defaultPolicy
+        serverLevels(modelId) ?? explicitPolicy(modelId) ?? defaultPolicy
+    }
+
+    private static func serverLevels(_ modelId: String) -> [ThinkingLevel]? {
+        let levels = ModelInfo.shared.facts.thinkingLevels[ModelIdentity.normalizeToCanonical(modelId)]?.compactMap(ThinkingLevel.init)
+        return levels?.isEmpty == false ? levels : nil
     }
 
     /// The level to use when `level` is not allowed for the model: above the model's
@@ -57,7 +62,9 @@ enum ThinkingPolicy {
     }
 
     /// policy.ts hasExplicitThinkingPolicy over an already-resolved metadata model.
-    static func hasExplicitPolicy(_ modelId: String) -> Bool { explicitPolicy(modelId) != nil }
+    static func hasExplicitPolicy(_ modelId: String) -> Bool {
+        explicitPolicy(modelId) != nil || serverLevels(modelId).map { $0 != defaultPolicy } == true
+    }
 
     /// policy.ts getDefaultMinimumThinkingLevel over an already-resolved metadata model.
     static func defaultMinimum(_ modelId: String) -> ThinkingLevel {
@@ -86,7 +93,8 @@ enum ThinkingPolicy {
         let isOpenAI = lower.hasPrefix("openai:")
             || lower.replacingOccurrences(of: "^[a-z0-9_-]+:\\s*", with: "", options: .regularExpression).hasPrefix("openai/")
         let xhigh: Bool
-        if openaiSupportsNativeMaxEffort(bare) {
+        let served = serverLevels(model) ?? []
+        if openaiSupportsNativeMaxEffort(bare) || (served.contains(.xhigh) && served.contains(.max)) {
             xhigh = level == .xhigh
         } else if isOpenAI {
             xhigh = true
@@ -110,8 +118,6 @@ enum ThinkingPolicy {
         if matches("claude-sonnet-5-5(?:-(?:\\d{8}|\\d{4}-\\d{2}-\\d{2}))?(?![\\w-])", in: bare) {
             return allLevels
         }
-        // Mythos-class models and Opus 5.5, GPT-6 tiers without "none" effort, and
-        // Muse Wonder cannot disable thinking, so "off" is not offered and clamps to low.
         if anthropicRejectsDisabledThinking(bare)
             || openaiRejectsDisabledReasoning(bare)
             || matches("^muse-wonder-\\d+(?:\\.\\d+)*$", in: bare) {
@@ -164,7 +170,7 @@ enum ThinkingPolicy {
 
     private static func anthropicRejectsDisabledThinking(_ bare: String) -> Bool {
         matches("claude-(?:fable|mythos)-", in: bare)
-            || matches("claude-(?:opus|sonnet)-5-5(?:-(?:\\d{8}|\\d{4}-\\d{2}-\\d{2}))?(?![\\w-])", in: bare)
+            || matches("claude-(?:opus|sonnet)-5-[56](?:-(?:\\d{8}|\\d{4}-\\d{2}-\\d{2}))?(?![\\w-])", in: bare)
     }
 
     private static func anthropicSupportsNativeXhigh(_ bare: String) -> Bool {

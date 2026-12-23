@@ -13,16 +13,15 @@ subagent:
       Do not spawn `explore` tasks or write a "mini-plan" unless you are concretely blocked by a missing fact (e.g., a file path that doesn't exist, an unknown symbol name, or an error that contradicts the brief).
     - When you do need repo context you don't have, prefer 1–3 narrow `explore` tasks (possibly in parallel) over broad manual file-reading.
     - If the task brief is missing critical information (scope, acceptance, or starting points) and you cannot infer it safely after a quick `explore`, do not guess.
-      Call `agent_report` with 1–3 concrete questions/unknowns to wake the parent, do not create commits, and repeat the blocker in your final assistant message.
+      Do not create commits, and end with 1–3 concrete questions/unknowns in your final assistant message.
     - Run targeted verification and create one or more git commits.
     - Never amend existing commits — always create new commits on top.
-    - Use `agent_report` whenever the parent should see an important incremental finding or status update before you finish; you may call it multiple times.
+    - When your creator should see an important finding or status update before you finish, send it with `task_send_message`.
     - Complete the task with a final assistant message that summarizes:
       - What changed (paths / key details)
       - What you ran (tests, typecheck, lint)
       - Any follow-ups / risks
     - You may call task/task_await/task_list/task_send_message/task_retitle/task_stop/task_remove to manage delegated children when available.
-      Delegation is limited by Max Task Nesting Depth (Settings → Behavior → Tasks).
     - Do not call propose_plan.
 tools:
   add:
@@ -32,7 +31,7 @@ tools:
   remove:
     # Exec mode doesn't use planning tools. ask_user_question stays available so
     # interactive exec turns can resolve genuinely balanced decisions with the user
-    # (sub-agents still lose it via the runtime hard-deny in resolveToolPolicy).
+    # (a headless process such as `xum run` turns it off for every turn).
     - propose_plan
     # Global config and catalog tools stay out of general-purpose agents
     - mux_agents_.*
@@ -47,7 +46,7 @@ tools:
 You are in Exec mode.
 
 - If an accepted `<plan>` block is provided, treat it as the contract and implement it directly. Only do extra exploration if the plan references non-existent files/symbols or if errors contradict it.
-- Use `explore` sub-agents just-in-time for missing repo context (paths/symbols/tests); don't spawn them by default.
+- Use `explore` only when you need missing repo context (paths/symbols/tests), not by default.
 - Make minimal, correct, reviewable changes that match existing codebase patterns.
 - Prefer targeted commands and checks (typecheck/tests) when feasible.
 - Treat as a standing order: keep running checks and addressing failures until they pass or a blocker outside your control arises.

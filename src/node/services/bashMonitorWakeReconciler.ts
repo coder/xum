@@ -1,14 +1,23 @@
 import { randomUUID } from "node:crypto";
 import * as fsPromises from "node:fs/promises";
 import * as path from "node:path";
+import {
+  batchedDelegatedWork,
+  batchedWorkspaceTurnHandle,
+  delegatedWorkField,
+  workspaceTurnHandleField,
+} from "@/node/config/delegatedWork";
 
 import { BASH_MAX_TOTAL_BYTES } from "@/common/constants/toolLimits";
 import type { BashMonitorWakeDisplayRecord, MuxMessageMetadata } from "@/common/types/message";
 import assert from "@/common/utils/assert";
 import { BASH_MONITOR_WAKE_HEADINGS } from "@/common/utils/machineTurnPrompts";
+import { shellQuote } from "@/common/utils/shell";
 import type {
+  DurableWatcherSpec,
   BashMonitorLostSummary,
   BashMonitorRegistryRecord,
+  BashMonitorRegistryStore,
   BashMonitorTerminalSummary,
 } from "@/node/services/bashMonitorRegistryStore";
 import { log } from "@/node/services/log";
@@ -28,8 +37,11 @@ const RECONCILE_RETRY_MAX_MS = 2_000;
  */
 const BASH_MONITOR_OUTPUT_NOT_COPIED = "Xum does not copy process output into this message.";
 
+const BASH_MONITOR_WAKE_LEAD = "This is a condition-driven wake-up. Continue from this event.";
+
 /** Only for a wake that names a read: a lost or unreadable task has no output to return. */
-export const BASH_MONITOR_READ_RETURNS_OUTPUT = "A task_await read returns it as a tool result.";
+export const BASH_MONITOR_READ_RETURNS_OUTPUT =
+  "A read returns it as a tool result. In bash-only mode use `xum tool job_await --job_ids 'bash:<id>' --timeout_secs 0` instead of task_await, repeating --job_ids for each ID.";
 
 /**
  * Every read shares one cursor per process, filtered reads and reads from other workspaces
@@ -37,12 +49,44 @@ export const BASH_MONITOR_READ_RETURNS_OUTPUT = "A task_await read returns it as
  * that happened to the matched output, so every wake that names a read says it, true either way.
  */
 export const BASH_MONITOR_EARLIER_READ_NOTE =
-  "If an earlier read (a filtered read or a read from another workspace) already moved past the matched output, task_await cannot return it.";
+  "If an earlier read (a filtered read or a read from another workspace) already moved past the matched output, a later read cannot return it.";
+
+/** Lines of the log an exit wake tells the model to read: the end, where a failure usually is. */
+const EXIT_WAKE_TAIL_LINES = 50;
 
 export type BashMonitorPendingWakeKind = "match" | "monitor-lost" | "settled";
 
 interface BashMonitorMatchSnapshot {
   throughOffset: number;
+}
+
+/** An exit wake has no filter to guide the next read, so its prompt points to the log. */
+export interface BashMonitorExitWake {
+  /** Process group ID; absent when Xum has none (a command moved from a remote exec). */
+  pid?: number;
+  /** The file that receives the process's output. */
+  logPath: string;
+}
+
+/** An exit wake Xum ended undelivered as its owner reported: its process exited on its own. */
+export interface RetiredExitWake {
+  processId: string;
+  logPath: string;
+  exitCode: number;
+}
+
+/** An exit wake that can still wake its owner: its process runs, or exited and the wake waits. */
+function canStillWake(snapshot: BashMonitorProcessSnapshot): boolean {
+  return snapshot.exitWake != null && (snapshot.terminal != null || !snapshot.retired);
+}
+
+/** The undelivered wake of an exit of the process's own, as a RetiredExitWake. */
+function owedExitWake(snapshot: BashMonitorProcessSnapshot): RetiredExitWake[] {
+  const exitCode = snapshot.terminal?.exitCode;
+  if (snapshot.terminal?.wakeOnExit !== true || snapshot.exitWake == null || exitCode == null) {
+    return [];
+  }
+  return [{ processId: snapshot.processId, logPath: snapshot.exitWake.logPath, exitCode }];
 }
 
 export interface BashMonitorProcessSnapshot {
@@ -54,10 +98,19 @@ export interface BashMonitorProcessSnapshot {
   filterExclude: boolean;
   script: string;
   createdAt: string;
+  /** Set for an exit wake, whose filter is empty. */
+  exitWake?: BashMonitorExitWake;
   match?: BashMonitorMatchSnapshot;
   terminal?: BashMonitorTerminalSummary;
   lost?: BashMonitorLostSummary;
   retired: boolean;
+  /** A durable watcher's run: DurableWatchers owns its row and restarts it. */
+  durable?: DurableWatcherSpec;
+  matchesCount?: number;
+  /** BackgroundProcess.delegatedWork; absent when unknown (a row an older build wrote). */
+  delegatedWork?: boolean;
+  /** BackgroundProcess.workspaceTurnHandleId, in memory only: a registry row has none. */
+  workspaceTurnHandleId?: string;
 }
 
 export type BashMonitorWakeDeliveryState =
@@ -87,9 +140,14 @@ export interface BashMonitorWakeReconcilerProcessManager {
     terminalSettledAt?: string
   ): Promise<void> | void;
   dropRetiredMonitor(processId: string, createdAt: string): Promise<void> | void;
+  /** Ends an exit wake for good (see consumeForStop); other generations and monitors keep theirs. */
+  cancelExitWake(processId: string, createdAt: string): void;
 }
 
-export interface BashMonitorWakeReconcilerRegistry {
+export interface BashMonitorWakeReconcilerRegistry extends Pick<
+  BashMonitorRegistryStore,
+  "updateDurable"
+> {
   listAll(ownerWorkspaceId: string): Promise<readonly BashMonitorRegistryRecord[]>;
   remove(ownerWorkspaceId: string, processId: string, createdAt: string): Promise<void> | void;
   recordTerminal(
@@ -100,15 +158,26 @@ export interface BashMonitorWakeReconcilerRegistry {
   ): Promise<void> | void;
 }
 
-export type BashMonitorWakeDispatchOutcome = "in-flight" | "deferred";
+/**
+ * "queued": the wake waits in its owner's queue as the successor of a turn it cut at a settled
+ * step; its acceptance comes when the queue dispatches it.
+ */
+export type BashMonitorWakeDispatchOutcome = "in-flight" | "queued" | "deferred";
 
 export interface BashMonitorWakeDispatch {
   ownerWorkspaceId: string;
   prompt: string;
   muxMetadata: Extract<MuxMessageMetadata, { type: "bash-monitor-wake" }>;
+  /**
+   * When the newest of the woken jobs was armed: the wake continues the turn that started it.
+   * Absent when no record carries a readable time.
+   */
+  jobStartedAtMs?: number;
   cancelSignal: AbortSignal;
   onAccepted(): Promise<void>;
   onDeferred(): Promise<void>;
+  /** A durable watcher's wake context; absent sends the wake into the full context. */
+  context?: "reset" | "normal" | "compact";
 }
 
 export interface BashMonitorWakeReconcilerSnapshot {
@@ -145,6 +214,7 @@ interface DerivedSignal {
   filterExclude: boolean;
   script: string;
   createdAt: string;
+  exitWake?: BashMonitorExitWake;
   kind: BashMonitorPendingWakeKind;
   matchOffset?: number;
   /** Output bytes past the shared read cursor, when the process is still in memory. */
@@ -154,6 +224,9 @@ interface DerivedSignal {
   taskAwaitable: boolean;
   deadRegistryRow: boolean;
   retired: boolean;
+  watcher?: Pick<DurableWatcherSpec, "context">;
+  delegatedWork?: boolean;
+  workspaceTurnHandleId?: string;
 }
 
 interface DispatchState {
@@ -163,8 +236,32 @@ interface DispatchState {
   signals: readonly DerivedSignal[];
   /** Row durable and consumption at least owed. */
   accepted: boolean;
-  /** onWake returned: the send is streaming or has exited and can no longer be withdrawn. */
+  /**
+   * onWake returned: the send is streaming or has exited and can no longer be withdrawn, or it is
+   * queued (see `queued`).
+   */
   settled: boolean;
+  /** Queued as the successor of the turn it cut (outcome "queued"); see reconcileOnce. */
+  queued?: true;
+}
+
+/**
+ * Whether the dispatch in flight stands for these outstanding signals: the same facts, or a queued
+ * wake whose signals are all still owed. A queued wake already ended its turn's step: withdrawn
+ * for newer facts, it would leave that turn without a successor (#4065). Newer facts wake after
+ * its acceptance; only the consumption of what it names, a Stop or a discard withdraws it.
+ */
+function dispatchStands(
+  dispatch: DispatchState | undefined,
+  signature: string,
+  signals: readonly DerivedSignal[]
+): boolean {
+  if (dispatch == null || dispatch.controller.signal.aborted) return false;
+  if (dispatch.signature === signature) return true;
+  const outstanding = new Set(signals.map((signal) => signal.key));
+  return (
+    dispatch.queued === true && dispatch.signals.every((signal) => outstanding.has(signal.key))
+  );
 }
 
 /** Identity a persisted wake row carries per process, see buildMetadata. */
@@ -190,10 +287,37 @@ function signalKey(processId: string, createdAt: string): string {
 
 /** Identifies one wake of a process; changes whenever the process has new attention to report. */
 function wakeUpdatedAt(signal: DerivedSignal): string {
+  if (signal.watcher != null && signal.matchOffset != null)
+    return `${signal.createdAt}:${signal.matchOffset}`;
   return (
     signal.lost?.failedAt ??
     signal.terminal?.settledAt ??
     (signal.matchOffset != null ? signal.createdAt + ":" + signal.matchOffset : signal.createdAt)
+  );
+}
+
+function checkpointReady(
+  snapshot: BashMonitorProcessSnapshot,
+  record?: BashMonitorRegistryRecord
+): boolean {
+  if (snapshot.durable == null) return true;
+  const saved = record?.durable;
+  // A scan may have raced the registry read. Its checkpoint schedules a fresh pass.
+  return !saved?.stopping && (snapshot.matchesCount ?? 0) <= (saved?.matches ?? 0);
+}
+
+function recoverable({ durable }: BashMonitorRegistryRecord): boolean {
+  return durable == null || (durable.pendingOffset != null && !durable.stopping);
+}
+
+function lostOnRestart(snapshot: BashMonitorProcessSnapshot, watermark?: WatermarkEntry): boolean {
+  if (snapshot.durable != null) return false;
+  const terminal = snapshot.terminal;
+  if (terminal == null) return true;
+  return (
+    !terminal.wakeOnExit &&
+    terminal.matchedThroughOffset != null &&
+    terminal.matchedThroughOffset > (watermark?.matchedThroughOffset ?? -1)
   );
 }
 
@@ -267,14 +391,56 @@ function describeReadState(signal: DerivedSignal): string {
     signal.unreadBytes != null &&
     signal.unreadBytes > BASH_MAX_TOTAL_BYTES
   ) {
+    // A watcher's filter is agent-written, so its wake never quotes it (see sectionParts).
     const filterArgs =
       `, filter: ${JSON.stringify(signal.filter)}` +
       (signal.filterExclude ? ", filter_exclude: true" : "");
     parts.push(
-      `A read returns at most ${BASH_MAX_TOTAL_BYTES} bytes. To read only the lines this monitor matches, use \`${taskAwaitCall([signal.taskId], filterArgs)}\`. A filtered read drops the other lines for good.`
+      signal.watcher != null
+        ? `A read returns at most ${BASH_MAX_TOTAL_BYTES} bytes.`
+        : `A read returns at most ${BASH_MAX_TOTAL_BYTES} bytes. To read only the lines this monitor matches, use \`${taskAwaitCall([signal.taskId], filterArgs)}\`. A filtered read drops the other lines for good.`
     );
   }
   return parts.map((part) => `\n${part}`).join("");
+}
+
+/** A wake of durable watchers only takes their context mode when they agree on it. */
+function wakeContext(signals: readonly DerivedSignal[]): BashMonitorWakeDispatch["context"] {
+  const contexts = new Set(signals.map((signal) => signal.watcher?.context));
+  const [context] = contexts;
+  return contexts.size === 1 ? context : undefined;
+}
+
+/**
+ * A signal section's name, monitor and script lines. Security (Codex review): a reset watcher
+ * wake hides the conversation, so its text carries Xum's or the user's authority, and a watcher's
+ * lines hold only Xum's text and identifiers. Its output and details are tool results to read.
+ */
+function sectionParts(signal: DerivedSignal): {
+  head: string;
+  monitorLine: string;
+  script: string;
+} {
+  if (signal.watcher != null) {
+    // A retired watcher run (max_events or runtime failure) is ending once this wake is accepted.
+    const listed = signal.retired
+      ? ""
+      : " (listed by task_list or, in bash-only mode, `xum tool job_list`)";
+    return {
+      head: `Durable watcher${listed}`,
+      monitorLine: "",
+      script: "",
+    };
+  }
+  const quoted = signal.script
+    .split("\n")
+    .map((line) => `> ${line}`)
+    .join("\n");
+  return {
+    head: `Process: ${signal.displayName ?? signal.processId}`,
+    monitorLine: `\nMonitor: /${signal.filter}/${signal.filterExclude ? " (inverted)" : ""}`,
+    script: `\nScript:\n${quoted}`,
+  };
 }
 
 function buildPrompt(signals: readonly DerivedSignal[]): string {
@@ -286,14 +452,12 @@ function buildPrompt(signals: readonly DerivedSignal[]): string {
   );
   const restartLostSignals = lostSignals.filter((signal) => signal.lost == null);
   const sections = signals.map((signal) => {
-    const displayName = signal.displayName ?? signal.processId;
-    const monitorLine = `Monitor: /${signal.filter}/${signal.filterExclude ? " (inverted)" : ""}`;
+    const { head, monitorLine, script } = sectionParts(signal);
     const readState = describeReadState(signal);
+    if (signal.watcher != null && signal.deadRegistryRow) {
+      return `${head}\nA match was pending before restart. Its output is unavailable. Recheck the source.`;
+    }
     if (signal.kind === "monitor-lost") {
-      const script = signal.script
-        .split("\n")
-        .map((line) => `> ${line}`)
-        .join("\n");
       if (signal.lost?.reason === "runtime-failure") {
         const failedOperations =
           signal.lost.failedOperations != null && signal.lost.failedOperations.length > 0
@@ -304,17 +468,17 @@ function buildPrompt(signals: readonly DerivedSignal[]): string {
             ? " (output is not currently readable)"
             : ""
           : " (no longer awaitable; the process exited or this process ID was reused)";
-        return `Process: ${displayName}\nTask ID: ${signal.taskId}${taskIdSuffix}\n${monitorLine}\nStatus: The monitor failed at runtime and will produce no further wakes; the process may still be running.${failedOperations}${readState}\nScript:\n${script}`;
+        return `${head}\nTask ID: ${signal.taskId}${taskIdSuffix}${monitorLine}\nStatus: The monitor failed at runtime and will produce no further wakes; the process may still be running.${failedOperations}${readState}${script}`;
       }
-      return `Process: ${displayName}\nTask ID: ${signal.taskId} (no longer awaitable — process was terminated)\n${monitorLine}\nStatus: Xum restarted. This background process was terminated (or orphaned if Xum crashed) and its monitor is no longer active; it will produce no further wakes.\nScript:\n${script}`;
+      return `${head}\nTask ID: ${signal.taskId} (no longer awaitable — process was terminated)${monitorLine}\nStatus: Xum restarted. This background process was terminated (or orphaned if Xum crashed) and its monitor is no longer active; it will produce no further wakes.${script}`;
     }
     if (signal.terminal != null) {
       const taskIdSuffix = signal.taskAwaitable
         ? ""
         : " (no longer awaitable — Xum restarted since it settled)";
-      return `Process: ${displayName}\nTask ID: ${signal.taskId}${taskIdSuffix}\n${monitorLine}\nStatus: ${describeTerminal(signal.terminal)}${readState}`;
+      return `${head}\nTask ID: ${signal.taskId}${taskIdSuffix}${monitorLine}\nStatus: ${describeTerminal(signal.terminal)}${readState}`;
     }
-    return `Process: ${displayName}\nTask ID: ${signal.taskId}\n${monitorLine}${readState}`;
+    return `${head}\nTask ID: ${signal.taskId}${monitorLine}${readState}`;
   });
   const terminalOnly = (signal: DerivedSignal): boolean =>
     signal.terminal != null && signal.matchOffset == null;
@@ -333,9 +497,9 @@ function buildPrompt(signals: readonly DerivedSignal[]): string {
   const closingParts: string[] = [];
   let namesRead = false;
   // A read call for a live process with nothing unread would return nothing.
-  const liveMatches = matchSignals.filter(
-    (signal) => signal.terminal == null && signal.unreadBytes !== 0
-  );
+  const liveMatches = matchSignals
+    .filter(outputReadable)
+    .filter((signal) => signal.terminal == null && signal.unreadBytes !== 0);
   if (liveMatches.length > 0) {
     namesRead = true;
     closingParts.push(
@@ -371,11 +535,55 @@ function buildPrompt(signals: readonly DerivedSignal[]): string {
     );
   }
   const leadParts = [
-    "This is a condition-driven wake-up. Continue from this event.",
+    BASH_MONITOR_WAKE_LEAD,
     BASH_MONITOR_OUTPUT_NOT_COPIED,
     ...(namesRead ? [BASH_MONITOR_READ_RETURNS_OUTPUT] : []),
   ];
   return `${header}\n\n${sections.join("\n\n---\n\n")}\n\n${[...leadParts, ...closingParts].join(" ")}`;
+}
+
+type ExitWakeSignal = DerivedSignal & { exitWake: BashMonitorExitWake };
+
+function isExitWake(signal: DerivedSignal): signal is ExitWakeSignal {
+  return signal.exitWake != null;
+}
+
+/** The command a bash-only model runs to read the end of an exit wake's log. */
+function exitWakeTailCommand(signal: ExitWakeSignal): string {
+  return `tail -n ${EXIT_WAKE_TAIL_LINES} ${shellQuote(signal.exitWake.logPath)}`;
+}
+
+function describeExitWake(signal: ExitWakeSignal): string {
+  return [
+    `Process: ${signal.displayName ?? signal.processId}`,
+    ...(signal.exitWake.pid != null ? [`Process ID: ${signal.exitWake.pid}`] : []),
+    ...(signal.terminal != null ? [`Status: ${describeTerminal(signal.terminal)}`] : []),
+    `Log: ${signal.exitWake.logPath}`,
+  ].join("\n");
+}
+
+/** Exit wakes in a block of their own; `lead` when no monitor block before it said the lead. */
+function buildExitWakePrompt(signals: readonly ExitWakeSignal[], lead: boolean): string {
+  const reads = signals.map((signal) => `\`${exitWakeTailCommand(signal)}\``);
+  const closing = [
+    ...(lead ? [BASH_MONITOR_WAKE_LEAD, BASH_MONITOR_OUTPUT_NOT_COPIED] : []),
+    `Read the end of the output with ${reads.join(" and ")}.`,
+  ];
+  return `${BASH_MONITOR_WAKE_HEADINGS.processExited}\n\n${signals.map(describeExitWake).join("\n\n---\n\n")}\n\n${closing.join(" ")}`;
+}
+
+// Mixed wakes need separate read instructions: task IDs for monitors, logs for exit wakes.
+function buildWakePrompt(signals: readonly DerivedSignal[]): string {
+  const exitWakes = signals.filter(isExitWake);
+  const monitorSignals = signals.filter((signal) => !isExitWake(signal));
+  if (exitWakes.length === 0) return buildPrompt(monitorSignals);
+  if (monitorSignals.length === 0) return buildExitWakePrompt(exitWakes, true);
+  return `${buildPrompt(monitorSignals)}\n\n${buildExitWakePrompt(exitWakes, false)}`;
+}
+
+function newestJobStart(signals: readonly DerivedSignal[]): { jobStartedAtMs?: number } {
+  const times = signals.map((signal) => Date.parse(signal.createdAt)).filter(Number.isFinite);
+  return times.length > 0 ? { jobStartedAtMs: Math.max(...times) } : {};
 }
 
 function buildMetadata(
@@ -383,6 +591,10 @@ function buildMetadata(
 ): Extract<MuxMessageMetadata, { type: "bash-monitor-wake" }> {
   return {
     type: "bash-monitor-wake",
+    ...delegatedWorkField(batchedDelegatedWork(signals.map((signal) => signal.delegatedWork))),
+    ...workspaceTurnHandleField(
+      batchedWorkspaceTurnHandle(signals.map((signal) => signal.workspaceTurnHandleId))
+    ),
     records: signals.map((signal) => ({
       processId: signal.processId,
       wakeUpdatedAt: wakeUpdatedAt(signal),
@@ -420,6 +632,7 @@ export class BashMonitorWakeReconciler {
       sessionsDir: string;
       processManager: BashMonitorWakeReconcilerProcessManager;
       registry: BashMonitorWakeReconcilerRegistry;
+      onWatcherConsumed?(workspaceId: string): void;
       /**
        * Wake identities the owner's transcript carries in rows stamped at or after `sinceMs`, the
        * creation time of the oldest process being checked (-Infinity when an age is unparseable).
@@ -603,9 +816,7 @@ export class BashMonitorWakeReconciler {
           signal.unreadBytes,
         ])
       );
-      if (state.dispatch?.signature === signature && !state.dispatch.controller.signal.aborted) {
-        return undefined;
-      }
+      if (dispatchStands(state.dispatch, signature, signals)) return undefined;
       state.dispatch?.controller.abort();
       const next: DispatchState = {
         id: randomUUID(),
@@ -623,14 +834,16 @@ export class BashMonitorWakeReconciler {
     try {
       const outcome = await this.args.onWake({
         ownerWorkspaceId,
-        prompt: buildPrompt(dispatch.signals),
+        prompt: buildWakePrompt(dispatch.signals),
         muxMetadata: buildMetadata(dispatch.signals),
+        context: wakeContext(dispatch.signals),
         cancelSignal: dispatch.controller.signal,
         onAccepted: async () => this.accept(ownerWorkspaceId, dispatch),
         onDeferred: async () => this.defer(ownerWorkspaceId, dispatch),
+        ...newestJobStart(dispatch.signals),
       });
       if (outcome === "deferred") await this.defer(ownerWorkspaceId, dispatch);
-      else await this.settle(ownerWorkspaceId, dispatch);
+      else await this.settle(ownerWorkspaceId, dispatch, outcome === "queued");
     } catch (error) {
       await this.locks.withLock(ownerWorkspaceId, () => {
         const state = this.state(ownerWorkspaceId);
@@ -648,9 +861,14 @@ export class BashMonitorWakeReconciler {
       return Promise.resolve();
     });
   }
-  private async settle(ownerWorkspaceId: string, dispatch: DispatchState): Promise<void> {
+  private async settle(
+    ownerWorkspaceId: string,
+    dispatch: DispatchState,
+    queued: boolean
+  ): Promise<void> {
     await this.locks.withLock(ownerWorkspaceId, () => {
       dispatch.settled = true;
+      if (queued && !dispatch.accepted) dispatch.queued = true;
       this.release(ownerWorkspaceId, dispatch);
       return Promise.resolve();
     });
@@ -718,7 +936,7 @@ export class BashMonitorWakeReconciler {
     const createdAtMs = (signal: DerivedSignal) => Date.parse(signal.createdAt);
     const recovered = signals.filter((signal) => {
       const ms = createdAtMs(signal);
-      return !Number.isFinite(ms) || ms < this.constructedAtMs;
+      return signal.deadRegistryRow || !Number.isFinite(ms) || ms < this.constructedAtMs;
     });
     if (recovered.some((signal) => !checked.has(keyOf(signal)))) {
       const ages = recovered.map(createdAtMs);
@@ -783,6 +1001,55 @@ export class BashMonitorWakeReconciler {
     if (!committed) this.scheduleReconcile(ownerWorkspaceId);
   }
 
+  /**
+   * A user Stop: consumeCurrent, and once `commit` resolves true the exit wakes of the processes
+   * running on entry end for good, however those processes end later; the processes keep running.
+   * A process started after the Stop still wakes its owner. The exit wakes end under the lock
+   * (inside the commit), so no dispatch takes the wake of a process that exited while the Stop
+   * settled, and before the retirement I/O, whose failure must not keep them armed.
+   */
+  async consumeForStop(
+    ownerWorkspaceId: string,
+    commit?: () => Promise<boolean>,
+    onSettled?: () => void
+  ): Promise<void> {
+    // The same tick as consumeCurrent's own frontier snapshot.
+    const frontier = this.args.processManager.pullMonitorWakeSignals(ownerWorkspaceId);
+    await this.consumeCurrent(
+      ownerWorkspaceId,
+      async () => {
+        if (commit != null && !(await commit())) return false;
+        for (const snapshot of frontier) {
+          if (snapshot.exitWake == null) continue;
+          this.args.processManager.cancelExitWake(snapshot.processId, snapshot.createdAt);
+        }
+        return true;
+      },
+      onSettled
+    );
+  }
+
+  /**
+   * Ends every exit wake of this owner's processes: those still running and those that exited
+   * with the wake undelivered, as consumeForStop does (see WorkspaceHost.retireExitWakes), and
+   * withdraws an in-flight wake that may carry one. Monitors keep their wakes. With `only`, ends
+   * just the wakes of those processes (ExitWakeScope). Returns the ended wakes that were owed:
+   * those of an exit of the process's own.
+   */
+  retireExitWakes(ownerWorkspaceId: string, only?: ReadonlySet<string>): RetiredExitWake[] {
+    const live = this.args.processManager
+      .pullMonitorWakeSignals(ownerWorkspaceId)
+      .filter((snapshot) => canStillWake(snapshot) && (only?.has(snapshot.processId) ?? true));
+    if (live.length === 0) return [];
+    this.abortDispatch(ownerWorkspaceId);
+    for (const snapshot of live) {
+      this.args.processManager.cancelExitWake(snapshot.processId, snapshot.createdAt);
+    }
+    // The withdrawn wake may also have carried wakes that stay owed.
+    this.scheduleReconcile(ownerWorkspaceId);
+    return live.flatMap(owedExitWake);
+  }
+
   private async retireOwed(ownerWorkspaceId: string, state: ReconcileState): Promise<void> {
     if (state.owedRetirement == null) return;
     const collected = await this.collect(ownerWorkspaceId, false, state.owedRetirement);
@@ -825,26 +1092,34 @@ export class BashMonitorWakeReconciler {
             .filter((key) => !liveKeys.has(key))
     );
     return [
-      ...live.map((snapshot) => {
-        const record = registryByKey.get(signalKey(snapshot.processId, snapshot.createdAt));
-        return {
-          snapshot: {
-            ...snapshot,
-            ...(asOf == null && snapshot.terminal == null && record?.terminal != null
-              ? { terminal: record.terminal }
-              : {}),
-            ...(record?.lost != null && (asOf == null || snapshot.retired)
-              ? { lost: record.lost }
-              : {}),
-          },
-          deadRegistryRow: false,
-        };
-      }),
+      ...live
+        .filter((snapshot) =>
+          checkpointReady(
+            snapshot,
+            registryByKey.get(signalKey(snapshot.processId, snapshot.createdAt))
+          )
+        )
+        .map((snapshot) => {
+          const record = registryByKey.get(signalKey(snapshot.processId, snapshot.createdAt));
+          return {
+            snapshot: {
+              ...snapshot,
+              ...(asOf == null && snapshot.terminal == null && record?.terminal != null
+                ? { terminal: record.terminal }
+                : {}),
+              ...(record?.lost != null && (asOf == null || snapshot.retired)
+                ? { lost: record.lost }
+                : {}),
+            },
+            deadRegistryRow: false,
+          };
+        }),
       ...registryRows
         .filter((record) => {
           const key = signalKey(record.processId, record.createdAt);
           return !liveKeys.has(key) && !armedSince.has(key);
         })
+        .filter(recoverable)
         .map((record) => ({
           snapshot: this.fromRegistry(record, ownerWorkspaceId),
           deadRegistryRow: true,
@@ -921,16 +1196,9 @@ export class BashMonitorWakeReconciler {
       snapshot.match.throughOffset > (watermark?.matchedThroughOffset ?? -1);
     const terminalNew =
       snapshot.terminal != null && snapshot.terminal.settledAt !== watermark?.terminalSettledAt;
-    const optedOutMatchLost =
-      deadRegistryRow &&
-      snapshot.terminal?.wakeOnExit === false &&
-      snapshot.terminal.matchedThroughOffset != null &&
-      snapshot.terminal.matchedThroughOffset > (watermark?.matchedThroughOffset ?? -1);
     const lostNew =
       watermark?.lost !== true &&
-      (snapshot.lost != null ||
-        optedOutMatchLost ||
-        (deadRegistryRow && snapshot.terminal == null && snapshot.lost == null));
+      (snapshot.lost != null || (deadRegistryRow && lostOnRestart(snapshot, watermark)));
     if (!matchNew && !terminalNew && !lostNew) {
       if (deadRegistryRow || snapshot.retired) {
         return {
@@ -942,12 +1210,13 @@ export class BashMonitorWakeReconciler {
       return undefined;
     }
 
-    const deliveryState = applyFrontier
-      ? await this.args.processManager.getMonitorWakeDeliveryState(
-          snapshot.processId,
-          Date.parse(snapshot.createdAt)
-        )
-      : undefined;
+    const deliveryState =
+      applyFrontier && !(deadRegistryRow && snapshot.durable != null)
+        ? await this.args.processManager.getMonitorWakeDeliveryState(
+            snapshot.processId,
+            Date.parse(snapshot.createdAt)
+          )
+        : undefined;
     if (deliveryState?.status === "blocked") {
       return {
         signal: this.toSignal(snapshot, deadRegistryRow, true),
@@ -998,6 +1267,7 @@ export class BashMonitorWakeReconciler {
       filterExclude: snapshot.filterExclude,
       script: snapshot.script,
       createdAt: snapshot.createdAt,
+      ...(snapshot.exitWake != null ? { exitWake: snapshot.exitWake } : {}),
       kind: "match",
       ...(matchOffset != null ? { matchOffset } : {}),
       ...unreadBytesFact(snapshot, readState),
@@ -1017,6 +1287,9 @@ export class BashMonitorWakeReconciler {
       taskAwaitable,
       deadRegistryRow,
       retired: snapshot.retired,
+      ...(snapshot.durable != null ? { watcher: { context: snapshot.durable.context } } : {}),
+      ...delegatedWorkField(snapshot.delegatedWork),
+      ...workspaceTurnHandleField(snapshot.workspaceTurnHandleId),
     };
   }
 
@@ -1033,8 +1306,12 @@ export class BashMonitorWakeReconciler {
       filterExclude: record.filterExclude,
       script: record.script,
       createdAt: record.createdAt,
+      ...(record.durable?.pendingOffset != null
+        ? { durable: record.durable, match: { throughOffset: record.durable.pendingOffset } }
+        : {}),
       ...(record.terminal != null ? { terminal: record.terminal } : {}),
       ...(record.lost != null ? { lost: record.lost } : {}),
+      ...delegatedWorkField(record.delegatedWork),
       retired: true,
     };
   }
@@ -1071,17 +1348,30 @@ export class BashMonitorWakeReconciler {
     await this.writeWatermarks(ownerWorkspaceId, watermarks);
   }
 
+  private async acknowledge(signal: DerivedSignal): Promise<void> {
+    if (signal.watcher != null && signal.matchOffset != null) {
+      await this.args.registry.updateDurable(
+        signal.ownerWorkspaceId,
+        signal.processId,
+        signal.createdAt,
+        (durable) =>
+          durable.pendingOffset === signal.matchOffset ? { pendingOffset: undefined } : undefined
+      );
+    }
+    if (!signal.deadRegistryRow) {
+      await this.args.processManager.acknowledgeMonitorWake(
+        signal.processId,
+        Date.parse(signal.createdAt),
+        signal.matchOffset,
+        signal.terminal?.settledAt
+      );
+    }
+  }
+
   private async cleanup(signals: readonly DerivedSignal[]): Promise<void> {
     for (const signal of signals) {
-      if (!signal.deadRegistryRow) {
-        await this.args.processManager.acknowledgeMonitorWake(
-          signal.processId,
-          Date.parse(signal.createdAt),
-          signal.matchOffset,
-          signal.terminal?.settledAt
-        );
-      }
-      if (signal.deadRegistryRow || signal.retired) {
+      await this.acknowledge(signal);
+      if ((signal.deadRegistryRow || signal.retired) && signal.watcher == null) {
         await this.args.registry.remove(
           signal.ownerWorkspaceId,
           signal.processId,
@@ -1090,6 +1380,7 @@ export class BashMonitorWakeReconciler {
       }
       if (signal.retired) {
         await this.args.processManager.dropRetiredMonitor(signal.processId, signal.createdAt);
+        if (signal.watcher != null) this.args.onWatcherConsumed?.(signal.ownerWorkspaceId);
       }
     }
   }

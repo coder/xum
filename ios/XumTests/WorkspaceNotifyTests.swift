@@ -63,8 +63,7 @@ struct WorkspaceNotifyTests {
 }
 
 /// A bell toggle made before Settings ever opened on the server still takes effect at once:
-/// the snapshot it patches optimistically must be loaded for the current server first
-/// (AppModel.serverConfig ignores a snapshot whose `loadedServerID` does not match).
+/// the optimistic patch needs the current server’s snapshot.
 nonisolated private final class NotifyConfigBackend: @unchecked Sendable {
     private let lock = NSLock()
     private var watched = Set<String>()
@@ -94,10 +93,7 @@ struct AppModelNotifyTests {
         try? Data(Self.one.utf8).write(to: file)
         let secrets = MemorySecrets()
         secrets.items["a"] = "token"
-        let net = HTTPTransport { req in
-            let (code, body) = backend.answer(req)
-            return (Data(body.utf8), HTTPURLResponse(url: req.url!, statusCode: code, httpVersion: nil, headerFields: nil)!)
-        }
+        let net = fakeNet { backend.answer($0) }
         let store = ServerStore(fileURL: file, secrets: secrets, defaults: UserDefaults(suiteName: "xum-tests-\(UUID().uuidString)")!,
                                 transport: net, routeClients: true)
         store.currentID = "a"
@@ -107,11 +103,11 @@ struct AppModelNotifyTests {
     @Test func aBellToggleBeforeSettingsOpenedTakesEffectAtOnce() async {
         let backend = NotifyConfigBackend()
         let m = model(backend)
-        #expect(m.serverSettings.loadedServerID != m.servers.currentID)
+        #expect(m.serverConfig == nil)
 
         await m.setNotifyOnResponse("w1", true)
         #expect(m.notifyOnResponse("w1") == true)
-        #expect(m.serverSettings.loadedServerID == m.servers.currentID)
+        #expect(m.serverConfig != nil)
     }
 }
 
@@ -252,7 +248,7 @@ extension AppModelNotifyTests {
                                 transport: net, routeClients: true)
         store.currentID = "a"
         let m = AppModel(servers: store)
-        #expect(m.serverSettings.loadedServerID != m.servers.currentID)
+        #expect(m.serverConfig == nil)
         backend.hold()
 
         let toggle = Task { await m.setNotifyOnResponse("w1", true) }
@@ -367,14 +363,14 @@ extension AppModelNotifyTests {
 
     @Test func aCreatedWorkspaceIsWatchedBeforeItsFirstSendStarts() async throws {
         try await awaitAutoEnabledCreation { m, _ in
-            try await m.createWorkspace(projectPath: "/p/app", runtimeConfig: nil, trunk: nil, message: "Fix the flaky test",
-                                        model: "m", agentId: "exec", thinking: .medium)
+            try await m.createWorkspace(projectPath: "/p/app", runtimeConfig: nil, trunk: nil, send: .init(message: "Fix the flaky test",
+                                        model: "m", agentId: "exec", thinking: .medium))
         }
     }
 
     @Test func aCreatedScratchChatIsWatchedBeforeItsFirstSendStarts() async throws {
         try await awaitAutoEnabledCreation { m, _ in
-            try await m.createScratch(projectPath: nil, message: "Explain token buckets", model: "m", agentId: "exec", thinking: .medium)
+            try await m.createScratch(send: .init(message: "Explain token buckets", model: "m", agentId: "exec", thinking: .medium))
         }
     }
 }

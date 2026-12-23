@@ -10,11 +10,13 @@ import {
 import type { ToolConfiguration, ToolFactory } from "@/common/utils/tools/tools";
 import { TOOL_DEFINITIONS } from "@/common/utils/tools/toolDefinitions";
 import { askUserQuestionManager } from "@/node/services/askUserQuestionManager";
+import { bridgedCallOf } from "@/node/services/xumToolBridge/bridgedCall";
 
 /** Results that do not wait for the user: pre-filled answers, or a non-blocking question. */
 function getImmediateAskUserQuestionResult(
   args: AskUserQuestionToolArgs,
-  config: ToolConfiguration
+  config: ToolConfiguration,
+  bridgedCallId: string | undefined
 ): AskUserQuestionToolResult | null {
   // Claude Code allows passing pre-filled answers directly. If provided, we can short-circuit
   // and return immediately without prompting.
@@ -36,7 +38,10 @@ function getImmediateAskUserQuestionResult(
   // block: their next step is a plan that needs the answers.
   if (config.planFileOnly !== true) {
     return {
-      summary: ASK_USER_QUESTION_ASYNC_SUMMARY,
+      summary:
+        bridgedCallId === undefined
+          ? ASK_USER_QUESTION_ASYNC_SUMMARY
+          : `${ASK_USER_QUESTION_ASYNC_SUMMARY} The answer message names this call as tool call ${bridgedCallId}.`,
       ui_only: {
         ask_user_question: { questions: args.questions, answers: {}, answerDelivery: "message" },
       },
@@ -49,8 +54,11 @@ export const createAskUserQuestionTool: ToolFactory = (config: ToolConfiguration
   return tool({
     description: TOOL_DEFINITIONS.ask_user_question.description,
     inputSchema: TOOL_DEFINITIONS.ask_user_question.schema,
-    execute: async (args, { abortSignal, toolCallId }): Promise<AskUserQuestionToolResult> => {
-      const immediate = getImmediateAskUserQuestionResult(args, config);
+    execute: async (args, options): Promise<AskUserQuestionToolResult> => {
+      const { abortSignal, toolCallId } = options;
+      // Through `xum tool` the model's own call is a bash call: the answer message names this one.
+      const bridgedCallId = bridgedCallOf(options) !== undefined ? toolCallId : undefined;
+      const immediate = getImmediateAskUserQuestionResult(args, config, bridgedCallId);
       if (immediate) {
         return immediate;
       }

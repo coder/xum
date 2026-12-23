@@ -1,10 +1,11 @@
 import { fireEvent, userEvent, waitFor } from "storybook/test";
 import type { AppStory } from "@/browser/stories/meta.js";
-import { PIXEL_DUAL_THEME, appMeta, AppWithMocks } from "@/browser/stories/meta.js";
+import { PIXEL_DISABLED, PIXEL_DUAL_THEME, appMeta, AppWithMocks } from "@/browser/stories/meta.js";
 import {
   clearWorkspaceSelection,
   collapseRightSidebar,
   expandProjects,
+  unfoldSubAgents,
 } from "@/browser/stories/helpers/uiState";
 import { createMockORPCClient } from "@/browser/stories/mocks/orpc";
 import { setWorkspaceDrafts } from "@/browser/stories/helpers/drafts";
@@ -89,6 +90,70 @@ export const ProjectRemovalDisabled: AppStory = {
   },
 };
 
+/** The arrow's rows: one unfolded workspace, folded busy and finished ones, and one without agents. */
+function setupFoldedSubAgents(flat: boolean) {
+  collapseRightSidebar();
+  clearWorkspaceSelection();
+  updatePersistedState(LEFT_SIDEBAR_COLLAPSED_KEY, false);
+  const projectName = "my-app";
+  const root = (id: string, title: string) => createWorkspace({ id, name: id, projectName, title });
+  const agent = (
+    id: string,
+    title: string,
+    parentWorkspaceId: string,
+    taskStatus: "running" | "queued" | "reported"
+  ) => createWorkspace({ id, name: id, projectName, title, parentWorkspaceId, taskStatus });
+  const workspaces = [
+    root("ws-nav", "Rework sidebar navigation"),
+    agent("nav-toggle", "Build the row toggle", "ws-nav", "running"),
+    agent("nav-tests", "Write unit tests", "nav-toggle", "running"),
+    agent("nav-keys", "Review keyboard flow", "ws-nav", "running"),
+    agent("nav-phone", "Check phone layout", "ws-nav", "queued"),
+    agent("nav-explore", "Explore sidebar code", "ws-nav", "reported"),
+    agent("nav-issues", "List open issues", "ws-nav", "reported"),
+    root("ws-search", "Settings search ranking"),
+    agent("search-rank", "Rank results", "ws-search", "running"),
+    agent("search-docs", "Update docs", "ws-search", "queued"),
+    root("ws-flaky", "Fix flaky terminal tests"),
+    agent("flaky-linux", "Reproduce on Linux", "ws-flaky", "reported"),
+    root("ws-notes", "Release notes"),
+  ];
+  expandProjects([PROJECT_PATH]);
+  unfoldSubAgents("ws-nav");
+  return createMockORPCClient({
+    projects: groupWorkspacesByProject(workspaces),
+    workspaces,
+    userPreferences: { ui: { sidebarFlatMode: flat } },
+  });
+}
+
+async function checkFoldedSubAgents(canvasElement: HTMLElement) {
+  await openLeftSidebar(canvasElement);
+  const hasRow = (id: string) =>
+    canvasElement.querySelector(`[data-workspace-id="${id}"][role="button"]`) != null;
+  await waitFor(() => {
+    if (!hasRow("nav-toggle")) throw new Error("Expected the unfolded workspace's agents");
+  });
+  for (const id of ["nav-tests", "nav-explore", "search-rank", "flaky-linux"]) {
+    if (hasRow(id)) throw new Error(`Expected ${id} to stay folded`);
+  }
+}
+
+export const FoldedSubAgents: AppStory = {
+  globals: { viewport: { value: "mobile2", isRotated: false } },
+  parameters: {
+    pixel: { matrix: { themes: ["dark", "light"], viewports: ["laptop"] } },
+  },
+  render: () => <AppWithMocks setup={() => setupFoldedSubAgents(false)} />,
+  play: ({ canvasElement }: { canvasElement: HTMLElement }) => checkFoldedSubAgents(canvasElement),
+};
+
+export const FoldedSubAgentsFlat: AppStory = {
+  ...FoldedSubAgents,
+  parameters: { pixel: { matrix: { themes: ["dark"], viewports: ["phone"] } } },
+  render: () => <AppWithMocks setup={() => setupFoldedSubAgents(true)} />,
+};
+
 // A best-of group nested inside a sub-agent tree must keep continuous connector rails
 // through the group header, and expanded members render as candidate rows.
 export const NestedTaskGroupConnectors: AppStory = {
@@ -143,6 +208,7 @@ export const NestedTaskGroupConnectors: AppStory = {
           }),
         ];
         expandProjects([PROJECT_PATH]);
+        unfoldSubAgents("ws-parent", "sub-backend");
         localStorage.setItem(
           "expandedTaskGroups",
           JSON.stringify({ "task:sub-backend:best-of-1": true })
@@ -158,6 +224,89 @@ export const NestedTaskGroupConnectors: AppStory = {
     await waitFor(() => {
       if (!canvasElement.querySelector('[data-testid="task-group-best-of-1"]')) {
         throw new Error("Best-of group header not found");
+      }
+    });
+  },
+};
+
+// CLI runs and task(kind: "workspace") targets nest alongside running sub-agents and stay
+// listed while idle. A run can start another run.
+// No Pixel snapshot: NestedTaskGroupConnectors already captures the connector layout.
+export const CreatedWorkspaceNested: AppStory = {
+  parameters: {
+    pixel: PIXEL_DISABLED,
+  },
+  render: () => (
+    <AppWithMocks
+      setup={() => {
+        const projectName = "my-app";
+        const workspaces = [
+          createWorkspace({
+            id: "ws-owner",
+            name: "feature/release",
+            projectName,
+            title: "Coordinate the release",
+          }),
+          createWorkspace({
+            id: "sub-checks",
+            name: "task/checks",
+            projectName,
+            title: "Run release checks",
+            parentWorkspaceId: "ws-owner",
+            creatorWorkspaceId: "ws-owner",
+            taskStatus: "running",
+          }),
+          createWorkspace({
+            id: "ws-notes",
+            name: "release/notes",
+            projectName,
+            title: "Draft release notes",
+            creatorWorkspaceId: "ws-owner",
+          }),
+          createWorkspace({
+            id: "ws-build",
+            name: "release/build",
+            projectName,
+            title: "Build packages",
+            sourceWorkspaceId: "ws-owner",
+          }),
+          createWorkspace({
+            id: "ws-verify",
+            name: "release/verify",
+            projectName,
+            title: "Verify packages",
+            sourceWorkspaceId: "ws-build",
+          }),
+          createWorkspace({
+            id: "ws-other",
+            name: "feature/other",
+            projectName,
+            title: "Other work",
+          }),
+        ];
+        expandProjects([PROJECT_PATH]);
+        unfoldSubAgents("ws-owner", "ws-build");
+        return createMockORPCClient({
+          projects: groupWorkspacesByProject(workspaces),
+          workspaces,
+        });
+      }}
+    />
+  ),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    await openLeftSidebar(canvasElement);
+    await waitFor(() => {
+      const connectors = Array.from(
+        canvasElement.querySelectorAll('[data-testid="subagent-connector"]')
+      );
+      for (const id of ["ws-notes", "ws-build", "ws-verify"]) {
+        if (
+          !connectors.some((element) =>
+            element.parentElement?.querySelector(`[data-workspace-id="${id}"]`)
+          )
+        ) {
+          throw new Error(`Workspace ${id} is not nested`);
+        }
       }
     });
   },
@@ -195,6 +344,7 @@ export const BestOfGroup: AppStory = {
           candidate(2, "queued"),
         ];
         expandProjects([PROJECT_PATH]);
+        unfoldSubAgents("ws-parent");
         localStorage.setItem("expandedTaskGroups", JSON.stringify({ "task:ws-parent:bo-1": true }));
         return createMockORPCClient({
           projects: groupWorkspacesByProject(workspaces),
@@ -286,6 +436,7 @@ export const WorkflowRunGroups: AppStory = {
           }),
         ];
         expandProjects([PROJECT_PATH]);
+        unfoldSubAgents("ws-main");
         return createMockORPCClient({
           projects: groupWorkspacesByProject(workspaces),
           workspaces,
@@ -301,7 +452,7 @@ export const WorkflowRunGroups: AppStory = {
         throw new Error("Expected two workflow run group headers");
       }
       if (canvasElement.querySelector('[aria-label="Select workspace Extract claims"]')) {
-        throw new Error("Expected completed workflow members to stay out of the left sidebar");
+        throw new Error("Expected completed workflow members behind the finished line");
       }
       if (!canvasElement.querySelector('[aria-label="Select workspace Verify claims"]')) {
         throw new Error("Expected the active workflow member to remain visible");

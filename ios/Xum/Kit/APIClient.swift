@@ -1,5 +1,32 @@
 import Foundation
-import UIKit
+
+typealias RPCCall = @MainActor (String, JSONValue?) async throws -> JSONValue
+typealias RPCSubscribe = @MainActor (String, JSONValue?) -> AsyncThrowingStream<JSONValue, Error>
+
+/// Keep a batch of independent workspace or settings calls from flooding one server.
+func forEachRPC<Item: Sendable>(_ items: [Item], _ run: @escaping @MainActor @Sendable (Item) async -> Void) async {
+    await withTaskGroup(of: Void.self) { group in
+        for (index, item) in items.enumerated() {
+            if index >= 4 { await group.next() }
+            guard group.addTaskUnlessCancelled(operation: { await run(item) }) else { break }
+        }
+    }
+}
+
+/// The transport returns the entire Result. Only callers that handle refusals themselves
+/// (for example, an MCP auth challenge) should use `callRaw` instead of `call`.
+protocol RPCClient {
+    func callRaw(_ procedure: String, _ body: JSONValue?) async throws -> JSONValue
+}
+
+extension RPCClient {
+    @discardableResult
+    func call(_ procedure: String, _ body: JSONValue? = nil) async throws -> JSONValue {
+        let result = try await callRaw(procedure, body)
+        if result["success"]?.bool == false { throw APIError.rejected(APIClient.resultError(result["error"])) }
+        return result
+    }
+}
 
 enum APIError: Error, LocalizedError, Equatable {
     case unauthorized
@@ -31,8 +58,20 @@ enum APIError: Error, LocalizedError, Equatable {
         case .rejected(let m)?, .transport(let m)?: text = m
         default: text = nil
         }
-        guard let t = text?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty, t.count <= 200, !t.contains("\n"), !t.hasPrefix("{") else { return nil }
+        guard let t = text?.trimmed, !t.isEmpty, t.count <= 200, !t.contains("\n"), !t.hasPrefix("{") else { return nil }
         return t
+    }
+
+    /// An oRPC validation failure's structured match: the HTTP body's `code` plus the schema
+    /// issue's `path` (data.issues survives serialization to the client, unlike its localized
+    /// `message`, which is always "Input validation failed").
+    static func validationIssue(_ error: Error, path: [String]) -> Bool {
+        guard case .http(_, let body)? = error as? APIError, let json = JSONValue.parse(Data(body.utf8)),
+              json["code"]?.string == "BAD_REQUEST", let issues = json["data"]?["issues"]?.array else { return false }
+        return issues.contains { issue in
+            let p = issue["path"]?.array ?? []
+            return p.count == path.count && zip(p, path).allSatisfy { $0.string == $1 }
+        }
     }
 }
 
@@ -69,7 +108,7 @@ enum DeviceNoun {
 /// Talks to one Xum server over its OpenAPI REST surface: `POST /api/<ns>/<proc>` with JSON, and
 /// event-iterator procedures as Server-Sent Events. The app sends no `Origin` header, which the
 /// server's origin check allows for native clients.
-struct APIClient: Sendable {
+struct APIClient: RPCClient, Sendable {
     let baseURL: URL
     /// `nil` for a server saved by URL alone: a server without auth accepts that, others answer 401.
     let credential: ServerCredential?
@@ -135,9 +174,11 @@ struct APIClient: Sendable {
         // silent longer than the default idle timeout.
         "agentPlugins/preview", "agentPlugins/install", "agentPlugins/previewUpdate", "agentPlugins/update",
         "agentPlugins/checkUpdates", "agentPlugins/signOutPluginServers",
-        // /dream and /refine answer only after their LLM pass, and a /workflow start waits for
-        // the running turn to end.
-        "memory/consolidate", "refinements/run", "refinements/apply", "workflows/start",
+        // /dream answers only after its LLM pass, and a /workflow start waits for the running
+        // turn to end.
+        "memory/consolidate", "workflows/start",
+        // These wait on a remote repository or an MCP server before answering.
+        "backup/validate", "backup/preview", "backup/push", "backup/restore", "mcp/test",
     ]
     nonisolated private static let turnSession: URLSession = {
         let c = configuration()
@@ -189,15 +230,14 @@ struct APIClient: Sendable {
         return .object(b)
     }
 
-    /// Unary call. Pass `nil` for void-input procedures (they reject `{}`).
-    @discardableResult
-    func call(_ procedure: String, _ body: JSONValue? = nil) async throws -> JSONValue {
+    /// Pass `nil` for void-input procedures (they reject `{}`).
+    func callRaw(_ procedure: String, _ body: JSONValue?) async throws -> JSONValue {
         let data: Data
         let response: URLResponse
         do {
             let session = Self.turnProcedures.contains(procedure) ? Self.turnSession : Self.session
             let send = sender(transport?.send ?? Self.live(session, followRedirects: coder == nil))
-            let saved = Self.sendProcedures[procedure] != nil ? await providerOptions?() : nil
+            let saved = Self.sendProcedures[procedure] != nil ? providerOptions?() : nil
             let body = Self.withProviderOptions(procedure, body, saved)
             (data, response) = try await send(request(procedure, body: body))
         } catch {
@@ -212,9 +252,6 @@ struct APIClient: Sendable {
         guard (200..<300).contains(code) else { throw APIError.http(code, String(decoding: data, as: UTF8.self)) }
         if data.isEmpty { return .null }
         guard let v = JSONValue.parse(data) else { throw APIError.decoding }
-        // Many procedures report refusals as a 2xx Result; callers that ignore the value would
-        // otherwise present them as success.
-        if v["success"]?.bool == false { throw APIError.rejected(Self.resultError(v["error"])) }
         return v
     }
 
@@ -239,7 +276,7 @@ struct APIClient: Sendable {
         let http = response as? HTTPURLResponse
         let contentType = http?.value(forHTTPHeaderField: "Content-Type") ?? ""
         guard contentType.contains("application/json"), let json = JSONValue.parse(data) else {
-            let prefix = String(String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+            let prefix = String(String(decoding: data, as: UTF8.self).trimmed.prefix(80))
             throw APIError.rejected("Unexpected response from /auth/coder/start (expected JSON, got \(contentType.isEmpty ? "unknown" : contentType)): \(prefix)")
         }
         guard let code = http?.statusCode, (200..<300).contains(code) else {
@@ -370,9 +407,8 @@ struct APIClient: Sendable {
     /// among the sessions the server lists as current for this cookie).
     func revokeCurrentSession() async throws {
         guard case .githubSession = credential else { return }
-        let sessions = try await call("serverAuth/listSessions")
-        guard let id = sessions.array?.first(where: { $0["isCurrent"]?.bool == true })?["id"]?.string else { return }
-        try await call("serverAuth/revokeSession", ["sessionId": .string(id)])
+        guard let current = try await serverSessions().first(where: \.isCurrent) else { return }
+        try await revokeSession(id: current.id)
     }
 
     static let liveTransport = HTTPTransport.session(session)

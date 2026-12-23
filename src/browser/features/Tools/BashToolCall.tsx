@@ -1,7 +1,7 @@
 import React, { useLayoutEffect, useRef, useState } from "react";
 import { FileText, Info, Layers } from "lucide-react";
 import type { BashToolArgs, BashToolResult } from "@/common/types/tools";
-import { BASH_DEFAULT_TIMEOUT_SECS } from "@/common/constants/toolLimits";
+import { bashForegroundDeadlineSecs, bashInput, bashIntent } from "@/common/utils/tools/bashInput";
 import {
   ToolContainer,
   ToolHeader,
@@ -21,6 +21,7 @@ import {
   normalizeToolResultForRendering,
   type ToolStatus,
 } from "./Shared/toolUtils";
+import type { NestedToolCall } from "./Shared/codeExecutionTypes";
 import { formatDuration } from "@/common/utils/formatDuration";
 import { cn } from "@/common/lib/utils";
 import { ElapsedTimeDisplay } from "./Shared/ElapsedTimeDisplay";
@@ -34,6 +35,8 @@ import { useBashCollapsedSummaryMode } from "./BashCollapsedSummaryModeContext";
 import { BackgroundBashOutputDialog } from "@/browser/components/BackgroundBashOutputDialog/BackgroundBashOutputDialog";
 import { SandboxApprovalCard, SandboxBadge } from "./SandboxApprovalCard";
 import { describeSandboxDenials } from "./sandboxDenialSummary";
+import { AttachedFiles } from "./AttachFileToolCall";
+import { GenericToolCall } from "./GenericToolCall";
 
 interface BashToolCallProps {
   workspaceId?: string;
@@ -42,6 +45,13 @@ interface BashToolCallProps {
   result?: BashToolResult;
   status?: ToolStatus;
   startedAt?: number;
+  /** Bash-only: the `xum tool` calls this bash call made (side log); attach_file's files show. */
+  nestedCalls?: NestedToolCall[];
+}
+
+interface StoredBashToolCallProps extends Omit<BashToolCallProps, "args"> {
+  /** The input as stored, in any shape bashInput reads. */
+  args: unknown;
 }
 
 type BashLiveOutputView = NonNullable<ReturnType<typeof useBashToolLiveOutput>>;
@@ -81,6 +91,53 @@ function SandboxDenialFooter(props: { summary: string | null }) {
   );
 }
 
+/**
+ * Bash-only: the files this bash call's `xum tool attach_file` calls showed the user. An
+ * attach_file call has no card of its own, so its bash card is the only place they can show, and
+ * they show collapsed too: showing the user a file is the call's whole purpose.
+ */
+function BashAttachments(props: { calls: NestedToolCall[] | undefined }) {
+  const attachCalls = (props.calls ?? []).filter((call) => call.toolName === "attach_file");
+  if (attachCalls.length === 0) return null;
+  return (
+    <DetailSection className="pl-5">
+      <DetailLabel>Attachments</DetailLabel>
+      {attachCalls.map((call) => (
+        <AttachedFiles key={call.toolCallId} result={call.output} />
+      ))}
+    </DetailSection>
+  );
+}
+
+function describeBashRun(args: BashToolArgs, backgroundProcessId: string | null) {
+  const isBackground =
+    args.async_after_ms != null
+      ? args.async_after_ms === 0 || backgroundProcessId !== null
+      : (args.run_in_background ?? Boolean(backgroundProcessId));
+  const deadlineSecs = bashForegroundDeadlineSecs(args);
+  const timeoutLabel = deadlineSecs === undefined ? null : `timeout: ${deadlineSecs}s`;
+  return { isBackground, timeoutLabel, durationSeparator: timeoutLabel === null ? "" : " • " };
+}
+
+/** The bash card for a stored input: maps it once to the internal view the card reads. */
+export function StoredBashToolCall(props: StoredBashToolCallProps) {
+  const args = bashInput(props.args);
+  // The card picker routes an input bashInput cannot read to the generic card already.
+  if (args === null) {
+    return (
+      <GenericToolCall
+        toolName="bash"
+        args={props.args}
+        result={props.result}
+        status={props.status}
+        workspaceId={props.workspaceId}
+        toolCallId={props.toolCallId}
+      />
+    );
+  }
+  return <BashToolCall {...props} args={args} />;
+}
+
 export const BashToolCall: React.FC<BashToolCallProps> = ({
   workspaceId,
   toolCallId,
@@ -88,6 +145,7 @@ export const BashToolCall: React.FC<BashToolCallProps> = ({
   result,
   status = "pending",
   startedAt,
+  nestedCalls,
 }) => {
   // Bash uses the per-workspace sticky auto-expand preference like every other tool
   // (via useToolExpansion), keyed by tool name. It no longer special-cases the latest
@@ -138,7 +196,11 @@ export const BashToolCall: React.FC<BashToolCallProps> = ({
   const isPending = status === "executing" || status === "pending";
   const backgroundProcessId =
     result && "backgroundProcessId" in result ? result.backgroundProcessId : null;
-  const isBackground = args.run_in_background ?? Boolean(backgroundProcessId);
+  const { isBackground, timeoutLabel, durationSeparator } = describeBashRun(
+    args,
+    backgroundProcessId
+  );
+  const intent = bashIntent(args);
 
   const bashCollapsedSummary = buildBashCollapsedSummary({
     args,
@@ -210,11 +272,12 @@ export const BashToolCall: React.FC<BashToolCallProps> = ({
                     <>for {bashCollapsedSummary.durationLabel}</>
                   ) : (
                     <>
-                      timeout: {args.timeout_secs ?? BASH_DEFAULT_TIMEOUT_SECS}s
+                      {timeoutLabel}
                       <ElapsedTimeDisplay
                         startedAt={startedAt}
                         isActive={isPending}
                         prefix="for "
+                        separator={durationSeparator}
                       />
                     </>
                   )}
@@ -262,13 +325,18 @@ export const BashToolCall: React.FC<BashToolCallProps> = ({
               isPending ? "text-pending" : "text-text-secondary"
             )}
           >
-            timeout: {args.timeout_secs ?? BASH_DEFAULT_TIMEOUT_SECS}s
-            {/* Kernel-mode nested reloads reconstruct partial results without
-                wall_duration_ms/exitCode; skip those fields instead of
-                rendering "took —" and an empty exit-code pill. */}
+            {timeoutLabel}
+            {/* A saved result can lack wall_duration_ms/exitCode; skip those
+                fields instead of rendering "took —" and an empty exit-code pill. */}
             {typeof result?.wall_duration_ms === "number" &&
-              ` • took ${formatDuration(result.wall_duration_ms)}`}
-            {!result && <ElapsedTimeDisplay startedAt={startedAt} isActive={isPending} />}
+              `${durationSeparator}took ${formatDuration(result.wall_duration_ms)}`}
+            {!result && (
+              <ElapsedTimeDisplay
+                startedAt={startedAt}
+                isActive={isPending}
+                separator={durationSeparator}
+              />
+            )}
           </span>
         )}
         {!isBackground && typeof result?.exitCode === "number" && (
@@ -307,6 +375,7 @@ export const BashToolCall: React.FC<BashToolCallProps> = ({
           </Tooltip>
         )}
       </ToolHeader>
+      <BashAttachments calls={nestedCalls} />
       {backgroundProcessId && workspaceId && (
         <BackgroundBashOutputDialog
           open={outputDialogOpen}
@@ -320,12 +389,10 @@ export const BashToolCall: React.FC<BashToolCallProps> = ({
 
       {expanded && (
         <ToolDetails>
-          {typeof args.model_intent === "string" && args.model_intent.trim().length > 0 && (
+          {intent !== undefined && intent.trim().length > 0 && (
             <DetailSection>
               <DetailLabel>Intent</DetailLabel>
-              <DetailContent className="px-2 py-1.5 whitespace-pre-wrap">
-                {args.model_intent}
-              </DetailContent>
+              <DetailContent className="px-2 py-1.5 whitespace-pre-wrap">{intent}</DetailContent>
             </DetailSection>
           )}
           <DetailSection>

@@ -21,13 +21,25 @@ import {
   type OutputShownPayload,
 } from "./backgroundProcessManager";
 import { shellQuote } from "@/node/runtime/backgroundCommands";
-import { localBgWorkspaceDir, spawnProcess } from "./backgroundProcessExecutor";
-import { getSelfIdentity, linuxBirth } from "@/node/utils/concurrency/processLiveness";
+import {
+  BG_EXIT_CODE_FILENAME,
+  localBgWorkspaceDir,
+  migrateToBackground,
+  spawnProcess,
+} from "./backgroundProcessExecutor";
+import assert from "@/common/utils/assert";
+import {
+  getSelfIdentity,
+  linuxBirth,
+  setSelfIdentityForTests,
+} from "@/node/utils/concurrency/processLiveness";
 import { LocalRuntime } from "@/node/runtime/LocalRuntime";
+import { psGroupMembers } from "@/node/utils/processGroup";
 import { makeTestEffectRunner } from "./di/testEffectRunner";
 import type { BackgroundHandle, Runtime } from "@/node/runtime/Runtime";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import * as fsSync from "fs";
 import * as fs from "fs/promises";
 import * as path from "path";
 import * as os from "os";
@@ -40,6 +52,7 @@ import {
   readExitCodeWhenWritten,
 } from "@/node/services/tools/testHelpers";
 import { waitForCondition } from "@/node/services/testDispatchHelpers";
+import { nodeClock, type HostClock } from "@/node/utils/hostClock";
 import type { BashToolResult, BashOutputToolResult } from "@/common/types/tools";
 
 interface ProbeFailureControl {
@@ -820,6 +833,7 @@ describe("BackgroundProcessManager", () => {
       // Armed monitor on a running process counts as active workspace monitoring.
       expect(manager.getActiveMonitorCount(testWorkspaceId)).toBe(1);
       expect(manager.getActiveMonitorCount(testWorkspaceId2)).toBe(0);
+      expect(manager.getActiveMonitorCount(testWorkspaceId, "keep-warm")).toBe(1);
 
       const eventPromise = waitForMonitorMatch(manager);
       await fs.writeFile(gate, "");
@@ -2702,6 +2716,471 @@ describe("BackgroundProcessManager", () => {
     });
   });
 
+  // The reconciler relies on the terminal snapshot to decide whether an exit wake is owed.
+  describe("exit wakes", () => {
+    function stoppedEvent(processId: string): Promise<MonitorStoppedPayload> {
+      return new Promise((resolve) => {
+        const handler = (_workspaceId: string, payload: MonitorStoppedPayload) => {
+          if (payload.processId !== processId) return;
+          manager.off("monitor:stopped", handler);
+          resolve(payload);
+        };
+        manager.on("monitor:stopped", handler);
+      });
+    }
+
+    function wakeSnapshot(processId: string) {
+      return manager
+        .pullMonitorWakeSignals(testWorkspaceId)
+        .find((snapshot) => snapshot.processId === processId);
+    }
+
+    function recordEvents() {
+      const armed: MonitorArmedPayload[] = [];
+      const matches: MonitorMatchPayload[] = [];
+      manager.on("monitor:armed", (_workspaceId, payload) => armed.push(payload));
+      manager.on("monitor:match", (_workspaceId, payload) => matches.push(payload));
+      return { armed, matches };
+    }
+
+    /** A command started in the foreground and moved to the background, as bash.ts does. */
+    async function migrate(script: string, processId: string) {
+      const stream = await runtime.exec(script, { cwd: process.cwd(), timeout: 60 });
+      const migrated = await migrateToBackground(
+        stream,
+        { cwd: process.cwd(), workspaceId: testWorkspaceId, processId, script, existingOutput: [] },
+        bgOutputDir
+      );
+      assert(migrated.success, "migration failed");
+      const stopped = stoppedEvent(processId);
+      await manager.registerMigratedProcess(
+        migrated.handle,
+        processId,
+        testWorkspaceId,
+        script,
+        migrated.outputDir,
+        processId,
+        { exitWake: true }
+      );
+      const pid = migrated.handle.localProcess?.pid;
+      assert(pid != null, "a local exec records its pid");
+      return { handle: migrated.handle, outputDir: migrated.outputDir, pid, stopped };
+    }
+
+    // A sub-agent's report waits while one of these runs (TaskService.holdForOwnProcesses): a
+    // listed process must be one whose exit still wakes its owner. Six spawns: on a busy host
+    // (load average 25) a full run took 34 s, and a test past its limit has afterEach end its
+    // processes while it still reads them.
+    it("lists a process as a running exit wake only while its exit can still wake its owner", async () => {
+      // Long enough to outlast a slow run on a busy host: afterEach's cleanup ends them.
+      const running = await manager.spawn(runtime, testWorkspaceId, "sleep 300", {
+        cwd: process.cwd(),
+        displayName: "exit-wake-listed",
+        exitWake: true,
+      });
+      const canceled = await manager.spawn(runtime, testWorkspaceId, "sleep 300", {
+        cwd: process.cwd(),
+        displayName: "exit-wake-canceled",
+        exitWake: true,
+      });
+      // The short command can settle while the remaining spawns are still starting.
+      const exitedName = "exit-wake-exited";
+      const stopped = stoppedEvent(exitedName);
+      const exited = await manager.spawn(runtime, testWorkspaceId, "exit 0", {
+        cwd: process.cwd(),
+        displayName: exitedName,
+        exitWake: true,
+      });
+      const flat = await manager.spawn(runtime, testWorkspaceId, "sleep 300", {
+        cwd: process.cwd(),
+        displayName: "no-exit-wake",
+      });
+      const elsewhere = await manager.spawn(runtime, testWorkspaceId2, "sleep 300", {
+        cwd: process.cwd(),
+        displayName: "exit-wake-other-workspace",
+        exitWake: true,
+      });
+      // A SIGKILL of the whole group also kills the wrapper that records the exit.
+      const groupKilled = await manager.spawn(runtime, testWorkspaceId, "sleep 300", {
+        cwd: process.cwd(),
+        displayName: "exit-wake-group-killed",
+        exitWake: true,
+      });
+      assert(
+        running.success &&
+          canceled.success &&
+          exited.success &&
+          flat.success &&
+          elsewhere.success &&
+          groupKilled.success,
+        "spawn failed"
+      );
+      process.kill(-groupKilled.pid, "SIGKILL");
+      await waitForCondition(() => {
+        try {
+          process.kill(-groupKilled.pid, 0);
+          return false;
+        } catch {
+          return true;
+        }
+      });
+      await stopped;
+      const canceledSnapshot = wakeSnapshot(canceled.processId);
+      assert(canceledSnapshot != null, "the exit wake is armed");
+      manager.cancelExitWake(canceled.processId, canceledSnapshot.createdAt);
+
+      const listed = manager.listRunningExitWakeProcesses(testWorkspaceId);
+      expect(listed).toHaveLength(1);
+      expect(listed[0]).toMatchObject({
+        processId: running.processId,
+        pid: running.pid,
+        logPath: `${running.outputDir}/output.log`,
+      });
+    }, 90_000);
+
+    // Between a process's exit and its settlement, whether its exit wakes, and with which code, is
+    // not recorded yet: a report decided then would go out without the result or a note of it.
+    it("lists a process that exited until its exit wake settles", async () => {
+      // The listing at each change Xum emits while the process reads exited, the first as it
+      // records the exit, before the settlement it then starts.
+      const listedOnceExited: string[][] = [];
+      let processId: string | undefined;
+      const onChange = (workspaceId: string) => {
+        if (workspaceId !== testWorkspaceId || processId == null) return;
+        if (manager.peekProcess(processId)?.status !== "exited") return;
+        listedOnceExited.push(
+          manager.listRunningExitWakeProcesses(testWorkspaceId).map((listed) => listed.processId)
+        );
+      };
+      manager.on("change", onChange);
+      try {
+        const exiting = await manager.spawn(runtime, testWorkspaceId, "sleep 0.3; exit 0", {
+          cwd: process.cwd(),
+          displayName: "exit-wake-settling",
+          exitWake: true,
+        });
+        assert(exiting.success, "spawn failed");
+        processId = exiting.processId;
+        await stoppedEvent(exiting.processId);
+
+        expect(listedOnceExited[0]).toEqual([exiting.processId]);
+        expect(manager.listRunningExitWakeProcesses(testWorkspaceId)).toEqual([]);
+      } finally {
+        manager.off("change", onChange);
+      }
+    });
+
+    // The wrapper writes exit_code, exits, and its group drains; Xum records the exit at the tail
+    // loop's next poll. In between, the drained group is no SIGKILL: the record holds the exit.
+    it("lists a job whose group drained after its exit was written, until Xum records the exit", async () => {
+      // Timers wait until released: after its first poll, the tail loop reads nothing more.
+      let holdTimers = true;
+      const heldTimers: Array<() => void> = [];
+      const clock: HostClock = {
+        nowMs: () => nodeClock.nowMs(),
+        setTimer: (fn, ms, options) => {
+          if (!holdTimers) return nodeClock.setTimer(fn, ms, options);
+          heldTimers.push(fn);
+          return () => undefined;
+        },
+      };
+      manager = new BackgroundProcessManager(bgOutputDir, clock);
+      const job = await manager.spawn(runtime, testWorkspaceId, "sleep 0.3; exit 3", {
+        cwd: process.cwd(),
+        displayName: "exit-wake-unread",
+        exitWake: true,
+        waitForProcessGroup: true,
+      });
+      assert(job.success, "spawn failed");
+      await waitForCondition(
+        () => {
+          try {
+            process.kill(-job.pid, 0);
+            return false;
+          } catch {
+            return fsSync.existsSync(path.join(job.outputDir, BG_EXIT_CODE_FILENAME));
+          }
+        },
+        { timeoutMs: 10_000 }
+      );
+      expect(manager.peekProcess(job.processId)?.status).toBe("running");
+      expect(
+        manager.listRunningExitWakeProcesses(testWorkspaceId).map((listed) => listed.processId)
+      ).toEqual([job.processId]);
+
+      const stopped = stoppedEvent(job.processId);
+      holdTimers = false;
+      for (const fire of heldTimers.splice(0)) fire();
+      await stopped;
+      expect(manager.peekProcess(job.processId)?.exitCode).toBe(3);
+      expect(manager.listRunningExitWakeProcesses(testWorkspaceId)).toEqual([]);
+    });
+
+    // On SSH or in a devcontainer the PID is the runtime's, not the host's: no host process group
+    // says whether that job still runs.
+    it("lists a running job of a runtime whose PIDs are not the host's, whatever the host's groups read", async () => {
+      const remote = createRemoteLikeRuntime(new LocalRuntime(process.cwd()));
+      const job = await manager.spawn(remote, testWorkspaceId, "sleep 300", {
+        cwd: process.cwd(),
+        displayName: "exit-wake-remote",
+        exitWake: true,
+      });
+      assert(job.success, "spawn failed");
+      // As if no host group had this number: the record still reads running.
+      process.kill(-job.pid, "SIGKILL");
+      await waitForCondition(() => {
+        try {
+          process.kill(-job.pid, 0);
+          return false;
+        } catch {
+          return true;
+        }
+      });
+
+      expect(
+        manager.listRunningExitWakeProcesses(testWorkspaceId).map((listed) => listed.processId)
+      ).toEqual([job.processId]);
+    });
+
+    // 200 and 255 (ssh's code for an ordinary failure) are above 128 but no signal ended them.
+    it.each([0, 3, 200, 255])(
+      "owes one wake for its own exit with code %i, naming its process group and log",
+      async (code) => {
+        const events = recordEvents();
+        const result = await manager.spawn(
+          runtime,
+          testWorkspaceId,
+          `printf 'exit wake output\\n'; exit ${code}`,
+          { cwd: process.cwd(), displayName: `exit-wake-${code}`, exitWake: true }
+        );
+        assert(result.success, "spawn failed");
+        const stopped = await stoppedEvent(result.processId);
+
+        expect(stopped).toMatchObject({
+          reason: "completed",
+          terminal: { status: "exited", exitCode: code, wakeOnExit: true },
+        });
+        const snapshot = wakeSnapshot(result.processId);
+        expect(snapshot?.terminal).toMatchObject({
+          status: "exited",
+          exitCode: code,
+          wakeOnExit: true,
+        });
+        const logPath = `${result.outputDir}/output.log`;
+        expect(snapshot?.exitWake).toEqual({ pid: result.pid, logPath });
+        expect(await fs.readFile(logPath, "utf8")).toBe("exit wake output\n");
+        // One settlement notice, carrying no output, and nothing for the persisted registry.
+        expect(events.matches).toHaveLength(1);
+        expect(events.matches[0]).toMatchObject({
+          lines: [],
+          terminal: { status: "exited", exitCode: code },
+        });
+        expect(events.armed).toEqual([]);
+      }
+    );
+
+    it.each([
+      ["an exit wake", false, { exitWake: true }],
+      // Calibration: a filter monitor still wakes on any settlement, as before exit wakes.
+      [
+        "a filter monitor",
+        true,
+        { monitor: { filter: "NEVER", pattern: /NEVER/, exclude: false, cooldownMs: 0 } },
+      ],
+    ] as const)(
+      "%s settles on a kill of its process group, owing a wake: %p",
+      async (_kind, owed, options) => {
+        const result = await manager.spawn(runtime, testWorkspaceId, "sleep 30", {
+          cwd: process.cwd(),
+          displayName: "exit-wake-signal",
+          ...options,
+        });
+        assert(result.success, "spawn failed");
+        const stopped = stoppedEvent(result.processId);
+        process.kill(-result.pid, "SIGTERM");
+
+        expect((await stopped).terminal).toMatchObject({
+          status: "exited",
+          exitCode: 143,
+          wakeOnExit: owed,
+        });
+      }
+    );
+
+    it.each([
+      ["SIGINT", 130],
+      ["SIGQUIT", 131],
+    ] as const)("owes no wake for a %s to its process group", async (signal, code) => {
+      const result = await manager.spawn(runtime, testWorkspaceId, "echo ready; sleep 30", {
+        cwd: process.cwd(),
+        displayName: `exit-wake-${signal}`,
+        exitWake: true,
+      });
+      assert(result.success, "spawn failed");
+      const stopped = stoppedEvent(result.processId);
+      const logPath = `${result.outputDir}/output.log`;
+      await waitForCondition(
+        async () => (await fs.readFile(logPath, "utf8")).includes("ready"),
+        MONITOR_WAIT
+      );
+      process.kill(-result.pid, signal);
+
+      expect((await stopped).terminal).toMatchObject({
+        status: "exited",
+        exitCode: code,
+        wakeOnExit: false,
+      });
+    });
+
+    // A slow BASH_ENV makes every shell of the spawn slow to start: a kill as soon as spawn
+    // returns must still find the wrapper's traps, and the script's shell is still starting.
+    it("owes no wake for a kill of its process group as soon as spawn returns", async () => {
+      const startup = path.join(os.tmpdir(), `slow-bash-env-${randomUUID()}.sh`);
+      await fs.writeFile(startup, "sleep 0.5\n");
+      try {
+        const result = await manager.spawn(runtime, testWorkspaceId, "sleep 30", {
+          cwd: process.cwd(),
+          displayName: "exit-wake-early-kill",
+          env: { BASH_ENV: startup },
+          exitWake: true,
+        });
+        assert(result.success, "spawn failed");
+        const stopped = stoppedEvent(result.processId);
+        process.kill(-result.pid, "SIGTERM");
+
+        const settled = await Promise.race([
+          stopped,
+          new Promise<"unsettled">((resolve) => setTimeout(() => resolve("unsettled"), 5_000)),
+        ]);
+        assert(settled !== "unsettled", "the record never settled");
+        expect(settled.terminal).toMatchObject({
+          status: "exited",
+          exitCode: 143,
+          wakeOnExit: false,
+        });
+      } finally {
+        await fs.rm(startup, { force: true });
+      }
+    });
+
+    it("owes no wake when the script's own TERM trap exits 0 after a kill of its group", async () => {
+      const result = await manager.spawn(
+        runtime,
+        testWorkspaceId,
+        "trap 'exit 0' TERM; sleep 30 & echo ready; wait",
+        { cwd: process.cwd(), displayName: "exit-wake-own-trap", exitWake: true }
+      );
+      assert(result.success, "spawn failed");
+      const stopped = stoppedEvent(result.processId);
+      const logPath = `${result.outputDir}/output.log`;
+      // The kill must land after the script's trap is set, not during the wrapper's setup.
+      await waitForCondition(
+        async () => (await fs.readFile(logPath, "utf8")).includes("ready"),
+        MONITOR_WAIT
+      );
+      process.kill(-result.pid, "SIGTERM");
+
+      // The recorded code stays the script's own; only the wake is withheld.
+      expect((await stopped).terminal).toMatchObject({
+        status: "exited",
+        exitCode: 0,
+        wakeOnExit: false,
+      });
+    });
+
+    it("owes no wake when Xum terminates the process", async () => {
+      const timedOut = await manager.spawn(runtime, testWorkspaceId, "sleep 30", {
+        cwd: process.cwd(),
+        displayName: "exit-wake-timeout",
+        exitWake: true,
+        timeoutSecs: 1,
+      });
+      const stopped = await manager.spawn(runtime, testWorkspaceId, "sleep 30", {
+        cwd: process.cwd(),
+        displayName: "exit-wake-task-stop",
+        exitWake: true,
+      });
+      assert(timedOut.success && stopped.success, "spawn failed");
+      const timeoutSettled = stoppedEvent(timedOut.processId);
+      const stopSettled = stoppedEvent(stopped.processId);
+      await manager.terminate(stopped.processId, { monitorDisposition: "discard" });
+
+      expect((await timeoutSettled).terminal).toMatchObject({
+        status: "killed",
+        wakeOnExit: false,
+      });
+      expect(await stopSettled).toMatchObject({ reason: "canceled" });
+      expect(wakeSnapshot(stopped.processId)?.terminal).toBeUndefined();
+    });
+
+    it.each([
+      ["exits with code 3", "exit 3", { status: "exited", exitCode: 3, wakeOnExit: true }],
+      // A local exec reports a signal death as code 0; flat results keep reporting that.
+      ["is killed by a signal", "sleep 30", { status: "exited", exitCode: 0, wakeOnExit: false }],
+    ] as const)(
+      "a process moved from the foreground owes a wake as a spawned one does when it %s",
+      async (_case, script, terminal) => {
+        const migrated = await migrate(script, "exit-wake-migrated");
+        if (script === "sleep 30") process.kill(-migrated.pid, "SIGTERM");
+
+        expect((await migrated.stopped).terminal).toMatchObject(terminal);
+        expect(await migrated.handle.getExitCode()).toBe(terminal.exitCode);
+        expect(wakeSnapshot("exit-wake-migrated")?.exitWake).toEqual({
+          pid: migrated.pid,
+          logPath: `${migrated.outputDir}/output.log`,
+        });
+      }
+    );
+
+    it("is not an armed monitor: it counts apart, and the process list leaves it out", async () => {
+      const result = await manager.spawn(runtime, testWorkspaceId, "sleep 30", {
+        cwd: process.cwd(),
+        displayName: "exit-wake-listing",
+        exitWake: true,
+      });
+      assert(result.success, "spawn failed");
+      const proc = await manager.getProcess(result.processId);
+      assert(proc != null, "process is tracked");
+
+      expect(manager.getActiveMonitorCount(testWorkspaceId)).toBe(0);
+      expect(manager.getArmedExitWakeCount(testWorkspaceId)).toBe(1);
+      expect(manager.getMonitorSnapshot(proc)).toBeUndefined();
+      expect(wakeSnapshot(result.processId)?.retired).toBe(false);
+    });
+
+    it("a canceled exit wake never wakes, though the process keeps running and exits later", async () => {
+      const gate = path.join(bgOutputDir, "exit-wake-gate");
+      const result = await manager.spawn(
+        runtime,
+        testWorkspaceId,
+        `while [ ! -f ${shellQuote(gate)} ]; do sleep 0.05; done; exit 0`,
+        { cwd: process.cwd(), displayName: "exit-wake-canceled", exitWake: true }
+      );
+      assert(result.success, "spawn failed");
+      const events = recordEvents();
+      const createdAt = wakeSnapshot(result.processId)?.createdAt;
+      assert(createdAt != null, "the exit wake is armed");
+      // Another generation's Stop does not reach this one.
+      manager.cancelExitWake(result.processId, "2000-01-01T00:00:00.000Z");
+      expect(wakeSnapshot(result.processId)?.retired).toBe(false);
+
+      const canceled = stoppedEvent(result.processId);
+      manager.cancelExitWake(result.processId, createdAt);
+      expect(await canceled).toMatchObject({ reason: "canceled" });
+      expect((await manager.getProcess(result.processId))?.status).toBe("running");
+
+      await fs.writeFile(gate, "");
+      await waitForCondition(
+        async () => (await manager.getProcess(result.processId))?.status === "exited",
+        MONITOR_WAIT
+      );
+      // A wake left armed would settle now; a canceled one is already retired.
+      await waitForCondition(() => wakeSnapshot(result.processId)?.retired === true, MONITOR_WAIT);
+      expect(wakeSnapshot(result.processId)?.terminal).toBeUndefined();
+      expect(events.matches).toEqual([]);
+    });
+  });
+
   it("emits output:shown when an unfiltered read advances the shown frontier", async () => {
     const shownEvents: Array<{ workspaceId: string; payload: OutputShownPayload }> = [];
     manager.on("output:shown", (workspaceId, payload) => {
@@ -3384,6 +3863,212 @@ describe("BackgroundProcessManager", () => {
       const exitCode = procAfter?.exitCode;
       expect(exitCode).not.toBeNull();
       expect(exitCode).toBeGreaterThanOrEqual(128); // Signal exit code
+    });
+  });
+
+  describe("killOrphanRecord", () => {
+    /** What the watcher row keeps of a spawn, where sandboxed commands cannot write. */
+    async function spawnedOf(processId: string) {
+      const proc = await manager.getProcess(processId);
+      return { pid: proc?.pid ?? -1, identity: proc?.identity, startTime: proc?.startTime ?? 0 };
+    }
+
+    function isAlive(pid: number): boolean {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    it("kills a crash orphan that a restarted manager does not track, and only that", async () => {
+      const result = await manager.spawn(runtime, testWorkspaceId, "sleep 60", {
+        cwd: process.cwd(),
+        displayName: "orphan",
+      });
+      expect(result.success).toBe(true);
+      if (!result.success) return;
+      const spawned = await spawnedOf(result.processId);
+
+      // A restarted backend: a fresh manager has no handle for the process.
+      const restarted = new BackgroundProcessManager(bgOutputDir);
+      const kill = (target: BackgroundProcessManager) =>
+        target.killOrphanRecord(result.processId, result.outputDir, spawned);
+      expect(await kill(manager)).toBe("tracked");
+      expect(await kill(restarted)).toBe("killed");
+      expect(isAlive(spawned.pid)).toBe(false);
+      expect(await kill(restarted)).toBe("settled");
+    });
+
+    it("kills an orphan by its record when its id now names another tracked run", async () => {
+      const orphan = await manager.spawn(runtime, testWorkspaceId, "sleep 60", {
+        cwd: process.cwd(),
+        displayName: "orphan",
+      });
+      expect(orphan.success).toBe(true);
+      if (!orphan.success) return;
+      const spawned = await spawnedOf(orphan.processId);
+
+      // After a restart ids start over: the new manager's run of another workspace holds the id.
+      const restarted = new BackgroundProcessManager(bgOutputDir);
+      const other = await restarted.spawn(runtime, "other-workspace", "sleep 60", {
+        cwd: process.cwd(),
+        displayName: "other",
+      });
+      expect(other.success).toBe(true);
+      if (!other.success) return;
+      try {
+        expect(await restarted.killOrphanRecord(other.processId, orphan.outputDir, spawned)).toBe(
+          "killed"
+        );
+        expect(isAlive(spawned.pid)).toBe(false);
+        expect((await restarted.getProcess(other.processId))?.status).toBe("running");
+      } finally {
+        await restarted.terminateAll();
+      }
+    });
+
+    it("never signals a process a sandboxed command named by rewriting the spawn record", async () => {
+      const orphan = await manager.spawn(runtime, testWorkspaceId, "sleep 60", {
+        cwd: process.cwd(),
+        displayName: "rewritten-orphan",
+      });
+      const victim = await manager.spawn(runtime, testWorkspaceId, "sleep 60", {
+        cwd: process.cwd(),
+        displayName: "victim",
+      });
+      expect(orphan.success && victim.success).toBe(true);
+      if (!orphan.success || !victim.success) return;
+      const spawned = await spawnedOf(orphan.processId);
+      const victimSpawn = await spawnedOf(victim.processId);
+      // The record is sandbox-writable: it now names the victim, with the victim's identity.
+      const metaPath = path.join(orphan.outputDir, "meta.json");
+      const meta = JSON.parse(await fs.readFile(metaPath, "utf-8")) as Record<string, unknown>;
+      await fs.writeFile(metaPath, JSON.stringify({ ...meta, ...victimSpawn }));
+
+      const restarted = new BackgroundProcessManager(bgOutputDir);
+      expect(await restarted.killOrphanRecord(orphan.processId, orphan.outputDir, spawned)).toBe(
+        "killed"
+      );
+      expect(isAlive(victimSpawn.pid)).toBe(true);
+      expect(isAlive(spawned.pid)).toBe(false);
+    });
+
+    it("calls an orphan it may not signal unknown, never settled", async () => {
+      const result = await manager.spawn(runtime, testWorkspaceId, "sleep 60", {
+        cwd: process.cwd(),
+        displayName: "unsignalable-orphan",
+      });
+      expect(result.success).toBe(true);
+      if (!result.success) return;
+      const spawned = await spawnedOf(result.processId);
+
+      const restarted = new BackgroundProcessManager(bgOutputDir);
+      const realKill = process.kill.bind(process);
+      const kill = spyOn(process, "kill").mockImplementation((target, signal) => {
+        if (target === -spawned.pid) {
+          throw Object.assign(new Error("kill EPERM"), { code: "EPERM" });
+        }
+        return realKill(target, signal);
+      });
+      try {
+        expect(await restarted.killOrphanRecord(result.processId, result.outputDir, spawned)).toBe(
+          "unknown"
+        );
+      } finally {
+        kill.mockRestore();
+      }
+      expect(isAlive(spawned.pid)).toBe(true);
+    });
+
+    it("never signals a pid whose spawn recorded no identity", async () => {
+      const result = await manager.spawn(runtime, testWorkspaceId, "sleep 60", {
+        cwd: process.cwd(),
+        displayName: "legacy-orphan",
+      });
+      expect(result.success).toBe(true);
+      if (!result.success) return;
+      const { identity: _identity, ...legacy } = await spawnedOf(result.processId);
+
+      const restarted = new BackgroundProcessManager(bgOutputDir);
+      expect(await restarted.killOrphanRecord(result.processId, result.outputDir, legacy)).toBe(
+        "unknown"
+      );
+      expect(isAlive(legacy.pid)).toBe(true);
+    });
+
+    it("a gone leader whose group still runs is unknown, never settled", async () => {
+      const result = await manager.spawn(runtime, testWorkspaceId, "sleep 60 & exit 0", {
+        cwd: process.cwd(),
+        displayName: "group-survivor",
+      });
+      expect(result.success).toBe(true);
+      if (!result.success) return;
+      const spawned = await spawnedOf(result.processId);
+      for (let i = 0; i < 200 && isAlive(spawned.pid); i++) {
+        await manager.getProcess(result.processId);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(isAlive(spawned.pid)).toBe(false);
+
+      try {
+        const restarted = new BackgroundProcessManager(bgOutputDir);
+        expect(await restarted.killOrphanRecord(result.processId, result.outputDir, spawned)).toBe(
+          "unknown"
+        );
+        // The survivor still holds the group.
+        expect(() => process.kill(-spawned.pid, 0)).not.toThrow();
+      } finally {
+        try {
+          process.kill(-spawned.pid, "SIGKILL");
+        } catch {
+          // Already gone.
+        }
+      }
+    });
+
+    // macOS records no comparable birth: the pid's own start time must match the spawn's.
+    describe("on a host whose identity has no birth", () => {
+      const birthless = {
+        birth: null,
+        bootId: null,
+        pidNs: null,
+        machineId: null,
+        platform: process.platform,
+        hostname: null,
+      };
+
+      beforeEach(() => setSelfIdentityForTests(birthless));
+      afterEach(() => setSelfIdentityForTests(undefined));
+
+      it.each([
+        { label: "its own start time", startedMsAgo: 0, outcome: "killed", alive: false },
+        {
+          label: "an hour earlier (pid reuse)",
+          startedMsAgo: 3_600_000,
+          outcome: "unknown",
+          alive: true,
+        },
+      ])("a spawn started at $label is $outcome", async (row) => {
+        const result = await manager.spawn(runtime, testWorkspaceId, "sleep 60", {
+          cwd: process.cwd(),
+          displayName: "birthless-orphan",
+        });
+        expect(result.success).toBe(true);
+        if (!result.success) return;
+        const spawned = await spawnedOf(result.processId);
+
+        const restarted = new BackgroundProcessManager(bgOutputDir);
+        expect(
+          await restarted.killOrphanRecord(result.processId, result.outputDir, {
+            ...spawned,
+            identity: birthless,
+            startTime: spawned.startTime - row.startedMsAgo,
+          })
+        ).toBe(row.outcome);
+        expect(isAlive(spawned.pid)).toBe(row.alive);
+      });
     });
   });
 
@@ -4656,6 +5341,157 @@ describe("BackgroundProcessManager", () => {
       }
     });
 
+    // A record that exits with its process group (process_group marker), its ID the record's
+    // PID: what a crash leaves of a bash-only call whose & processes outlive its shell.
+    describe("a record that exits with its process group", () => {
+      const groups: number[] = [];
+      afterEach(() => {
+        for (const pgid of groups.splice(0)) {
+          try {
+            process.kill(-pgid, "SIGKILL");
+          } catch {
+            // Drained.
+          }
+        }
+      });
+
+      /** A process group whose leader exited while its sleep runs on, or whose leader runs. */
+      async function startGroup(leaderExits: boolean): Promise<number> {
+        const script = leaderExits ? "sleep 30 & exit 0" : "sleep 30";
+        const leader = spawn("bash", ["-c", script], { detached: true, stdio: "ignore" });
+        assert(leader.pid != null, "spawn failed");
+        groups.push(leader.pid);
+        if (leaderExits) await new Promise((resolve) => leader.once("exit", resolve));
+        return leader.pid;
+      }
+
+      async function writeGroupRecord(name: string, pid: number, identity: object) {
+        await writeSpawnRecord(name, JSON.stringify({ pid, status: "running", identity }), {
+          exitCode: "0",
+        });
+        await fs.writeFile(path.join(workspaceDir, name, "process_group"), "");
+      }
+
+      // Both writers opened meta.json with O_TRUNC before either wrote. The shorter exit
+      // record overwrote just the start of the running record, leaving part of displayName.
+      async function writeOverlappingMigration(pid: number) {
+        const displayName = "Run the workspace checks and report any failures";
+        const id = `${displayName} (2)`;
+        const common = {
+          id,
+          pid,
+          identity: { ...getSelfIdentity(), birth: linuxBirth(pid) },
+          script: "echo '✓'",
+          startTime: 1700000000000,
+        };
+        const running = JSON.stringify({ ...common, status: "running", displayName }, null, 2);
+        const exited = JSON.stringify(
+          { ...common, status: "exited", exitCode: 0, exitTime: common.startTime + 1 },
+          null,
+          2
+        );
+        const bytes = Buffer.from(running);
+        bytes.write(exited);
+        await writeSpawnRecord(id, bytes.toString(), { exitCode: "0" });
+        await fs.writeFile(path.join(workspaceDir, id, "process_group"), "");
+        return path.join(workspaceDir, id);
+      }
+
+      it("recovers an overlapping migration write only with its exit marker and exact tail", async () => {
+        const dir = await writeOverlappingMigration(spawnSync("true").pid);
+        const blockers = () => manager.getOrphanedBackgroundProcessBlockers(orphanWorkspaceId);
+        expect(await blockers()).toEqual([]);
+        await fs.unlink(path.join(dir, "exit_code"));
+        expect(await blockers()).toMatchObject([{ state: "unknown" }]);
+        await fs.writeFile(path.join(dir, "exit_code"), "0");
+        await fs.appendFile(path.join(dir, "meta.json"), "other data");
+        expect(await blockers()).toMatchObject([{ state: "unknown" }]);
+      });
+
+      it("still blocks on a surviving child after an overlapping migration write", async () => {
+        await writeOverlappingMigration(await startGroup(true));
+        expect(await manager.getOrphanedBackgroundProcessBlockers(orphanWorkspaceId)).toMatchObject(
+          [{ state: "running" }]
+        );
+      });
+
+      // A crash between the spawn and its meta.json leaves the wrapper's exit marker as the only
+      // settlement proof, as for any spawn: the record must not stay unknown after the exit.
+      it("is settled by its exit marker when a crash came before its meta.json", async () => {
+        const result = await spawnProcess(new LocalRuntime(process.cwd()), "exit 0", {
+          cwd: process.cwd(),
+          workspaceId: orphanWorkspaceId,
+          processId: "crash-before-meta",
+          waitForProcessGroup: true,
+        });
+        assert(result.success, "spawn failed");
+        await readExitCodeWhenWritten(result.outputDir);
+
+        expect(await manager.getOrphanedBackgroundProcessBlockers(orphanWorkspaceId)).toEqual([]);
+      });
+
+      it("settles an orphan with a reaped leader only after its last child exits", async () => {
+        const pid = await startGroup(true);
+        const identity = { ...getSelfIdentity(), birth: linuxBirth(pid) };
+        const recover = () =>
+          manager.killOrphanRecord("reaped-leader", workspaceDir, { pid, identity, startTime: 0 });
+
+        expect(await recover()).toBe("unknown");
+        expect(await psGroupMembers(pid)).not.toEqual([]);
+        process.kill(-pid, "SIGKILL");
+        await waitForCondition(async () => (await psGroupMembers(pid)).length === 0);
+        expect(await recover()).toBe("settled");
+      });
+
+      // The official Docker image runs Xum as PID 1 with no init, so an orphaned leader stays a
+      // zombie after its group drained.
+      it("is settled when its group drained and its leader is a zombie", async () => {
+        if (process.platform !== "linux") return;
+        const pidFile = path.join(os.tmpdir(), `zombie-leader-${randomUUID()}`);
+        // The leader runs in a group of its own (set -m) under a parent that never reaps it.
+        const parent = spawn(
+          "bash",
+          ["-c", `set -m; sleep 0.3 & echo $! > ${shellQuote(pidFile)}; exec sleep 30`],
+          { detached: true, stdio: "ignore" }
+        );
+        assert(parent.pid != null, "spawn failed");
+        groups.push(parent.pid);
+        try {
+          const written = () => fs.readFile(pidFile, "utf8").catch(() => "");
+          await waitForCondition(async () => (await written()).trim() !== "", { timeoutMs: 5_000 });
+          const leader = Number((await fs.readFile(pidFile, "utf8")).trim());
+          const identity = { ...getSelfIdentity(), birth: linuxBirth(leader) };
+          await waitForCondition(
+            async () =>
+              (await fs.readFile(`/proc/${leader}/stat`, "utf8")).split(") ")[1]?.startsWith("Z"),
+            { timeoutMs: 5_000 }
+          );
+          await writeGroupRecord("zombie-leader", leader, identity);
+
+          expect(await manager.getOrphanedBackgroundProcessBlockers(orphanWorkspaceId)).toEqual([]);
+        } finally {
+          await fs.rm(pidFile, { force: true });
+        }
+      });
+
+      it.each([
+        ["blocks while its leader runs", false, {}, "running"],
+        ["blocks while its group runs after its leader exited", true, {}, "running"],
+        // The group of a retired boot is gone, whatever group now has that ID.
+        ["is settled when it names another boot", true, { bootId: "previous-boot" }, undefined],
+        // The ID of a live group is never a new process's PID: its leader's PID was reused.
+        ["is settled when a new process holds its leader's PID", false, { birth: "x" }, undefined],
+      ] as const)("%s", async (_case, leaderExits, identityChange, state) => {
+        if (process.platform !== "linux") return;
+        const pgid = await startGroup(leaderExits);
+        const identity = { ...getSelfIdentity(), birth: linuxBirth(pgid), ...identityChange };
+        await writeGroupRecord("group-record", pgid, identity);
+
+        const blockers = await manager.getOrphanedBackgroundProcessBlockers(orphanWorkspaceId);
+        expect(blockers.map((blocker) => blocker.state)).toEqual(state == null ? [] : [state]);
+      });
+    });
+
     it("treats running records under extra record dirs as live without host PID probes", async () => {
       // Devcontainer records (passed via extraRecordDirs) carry container-namespace PIDs: a
       // host ESRCH proves nothing about the container process, so a running record without
@@ -4700,21 +5536,23 @@ describe("BackgroundProcessManager", () => {
       expect(await manager.hasOrphanedRunningBackgroundProcesses(orphanWorkspaceId)).toBe(true);
     });
 
-    it("skips migrated records the manager still tracks", async () => {
+    it("skips migrated records only after their initial write completes", async () => {
       await writeSpawnRecord("migrated-live", { pid: 0, status: "running" });
       // While Xum runs, the migrated process is tracked in-memory under the same ID (the
       // record's directory name); the in-memory live-activity gates own it, so the probe
       // must not double-report it as a crash orphan.
+      const write = Promise.withResolvers<void>();
       const stubHandle: BackgroundHandle = {
         outputDir: path.join(workspaceDir, "migrated-live"),
         getExitCode: () => Promise.resolve(null),
+        exitedBySignal: () => Promise.resolve(false),
         terminate: () => Promise.resolve(),
         dispose: () => Promise.resolve(),
-        writeMeta: () => Promise.resolve(),
+        writeMeta: () => write.promise,
         getOutputFileSize: () => Promise.resolve(0),
         readOutput: () => Promise.resolve({ content: "", newOffset: 0, fileSize: 0 }),
       };
-      manager.registerMigratedProcess(
+      const registration = manager.registerMigratedProcess(
         stubHandle,
         "migrated-live",
         orphanWorkspaceId,
@@ -4723,6 +5561,13 @@ describe("BackgroundProcessManager", () => {
         "migrated-live"
       );
 
+      // An immediate status refresh must not start a competing exit write.
+      try {
+        expect(await manager.getProcess("migrated-live")).toBeNull();
+      } finally {
+        write.resolve();
+        await registration;
+      }
       expect(await manager.hasOrphanedRunningBackgroundProcesses(orphanWorkspaceId)).toBe(false);
     });
 

@@ -48,6 +48,8 @@ import {
 } from "@/node/services/taskService.shared.testHarness";
 import { nodeSessionLocks } from "@/node/services/sessionLocks/nodeSessionLocks";
 import type { LossyWorkPolicy } from "@/node/services/taskService";
+import { askUserQuestionManager } from "@/node/services/askUserQuestionManager";
+import { sandboxApprovalManager } from "@/node/services/agentSandbox/sandboxApprovalManager";
 
 // The real-git removal tests run several git commands each, which at bun's 5 s default times out
 // on a loaded host. A timed-out test keeps running while afterEach deletes its root, and that
@@ -1033,16 +1035,7 @@ describe("TaskService", () => {
     const stopStream = mock((): Promise<Result<void>> => Promise.resolve(Ok(undefined)));
     const { aiService } = createAIServiceMocks(config, { isStreaming, stopStream });
     const remove = mock((): Promise<Result<void>> => Promise.resolve(Ok(undefined)));
-    // The stop supersedes the child's queued incremental updates in the parent's queue; left
-    // there as tool-end entries they would cut the parent's turn before being refused.
-    const removeQueuedMessagesByDedupeKeyPrefix = mock((): Result<number> => {
-      expect(findWorkspaceInConfig(config, childTaskId)?.taskStatus).toBe("interrupted");
-      return Ok(1);
-    });
-    const { workspaceService } = createWorkspaceServiceMocks({
-      remove,
-      removeQueuedMessagesByDedupeKeyPrefix,
-    });
+    const { workspaceService } = createWorkspaceServiceMocks({ remove });
     const { taskService } = createTaskServiceHarness(config, { aiService, workspaceService });
 
     const terminalAttentionStore = new TerminalAttentionStore(config);
@@ -1060,17 +1053,86 @@ describe("TaskService", () => {
     expect(stopStream).toHaveBeenCalledWith(childTaskId, { abandonPartial: false });
     expect(remove).not.toHaveBeenCalled();
     expect(findWorkspaceInConfig(config, childTaskId)?.taskStatus).toBe("interrupted");
-    expect(removeQueuedMessagesByDedupeKeyPrefix).toHaveBeenCalledWith(
-      parentWorkspaceId,
-      `agent-report:${childTaskId}:`,
-      {
-        cancelReason: "Incremental sub-agent update superseded by the terminal report.",
-        skipCancelCallbacks: true,
-      }
-    );
   });
 
-  test("acknowledged removal preflights activity and scope and retries deepest-first", async () => {
+  // Another backend can add a sub-agent at any moment: this tree's lock does not hold it back.
+  describe("a sub-agent added while an acknowledged removal runs", () => {
+    const parent = "scope-parent";
+    const child = "scope-child";
+    const late = "scope-late";
+
+    async function setUpRemoval(onStop: (addLate: () => Promise<void>) => Promise<void>) {
+      const config = await createTestConfig(rootDir);
+      const projectPath = path.join(rootDir, "repo");
+      const row = (id: string, parentWorkspaceId: string, taskStatus: "running" | "queued") =>
+        projectWorkspace(projectPath, id, id, { parentWorkspaceId, taskStatus });
+      await saveWorkspaces(
+        config,
+        projectPath,
+        [projectWorkspace(projectPath, parent, parent), row(child, parent, "running")],
+        testTaskSettings()
+      );
+      const addLateUnder = async (parentWorkspaceId: string) => {
+        await config.editConfig((current) => {
+          const { workspaces } = current.projects.get(projectPath)!;
+          if (!workspaces.some((entry) => entry.id === late)) {
+            workspaces.push(row(late, parentWorkspaceId, "queued"));
+          }
+          return current;
+        });
+      };
+      const remove = mock((): Promise<Result<void>> => Promise.resolve(Ok(undefined)));
+      const { workspaceService } = createWorkspaceServiceMocks({
+        removeWhileTaskTreeLocked: remove,
+      });
+      const { aiService } = createAIServiceMocks(config, {
+        stopStream: mock(async (): Promise<Result<void>> => {
+          await onStop(() => addLateUnder(parent));
+          return Ok(undefined);
+        }),
+      });
+      const { taskService } = createTaskServiceHarness(config, { workspaceService, aiService });
+      spyOn(taskService, "maybeStartQueuedTasks").mockResolvedValue(undefined);
+      return {
+        remove,
+        taskService,
+        addLateUnder,
+        status: (id: string) => findWorkspaceInConfig(config, id)?.taskStatus,
+        run: () =>
+          taskService.withTaskTreeLifecycleLock(parent, () =>
+            taskService.removeAcknowledgedDescendantsWhileTaskTreeLocked(parent, [child])
+          ),
+      };
+    }
+
+    test("beside the ones it stops refuses the removal and is left alone", async () => {
+      const s = await setUpRemoval((addLate) => addLate());
+
+      expect((await s.run()).success).toBe(false);
+
+      expect(s.remove).not.toHaveBeenCalled();
+      expect(s.status(late)).toBe("queued");
+    });
+
+    test("below one that it is about to stop refuses the removal and stops neither", async () => {
+      const s = await setUpRemoval(() => Promise.resolve());
+      // Read after the scope check and before the stop.
+      spyOn(s.taskService, "hasActiveTopLevelWorkflowRunsForWorkspace").mockImplementation(
+        async () => {
+          await s.addLateUnder(child);
+          return false;
+        }
+      );
+
+      expect((await s.run()).success).toBe(false);
+
+      expect(s.remove).not.toHaveBeenCalled();
+      expect(s.status(late)).toBe("queued");
+      expect(s.status(child)).toBe("running");
+    });
+  });
+
+  test("acknowledged removal checks scope, stops active descendants and retries deepest-first", async () => {
     const config = await createTestConfig(rootDir);
     const projectPath = path.join(rootDir, "repo");
     const parent = "ack-parent";
@@ -1090,15 +1152,22 @@ describe("TaskService", () => {
     ];
     await saveWorkspaces(config, projectPath, workspaces, testTaskSettings());
     let fail = true;
+    const statusAtRemoval: unknown[] = [];
     const remove = mock(async (workspaceId: string): Promise<Result<void>> => {
+      statusAtRemoval.push(findWorkspaceInConfig(config, workspaceId)?.taskStatus);
       if (workspaceId === child && fail) return Err("runtime failure");
       await removeWorkspaceFromTestConfig(config, workspaceId);
       return Ok(undefined);
     });
     const { workspaceService } = createWorkspaceServiceMocks({ removeWhileTaskTreeLocked: remove });
-    let streaming = false;
-    const { aiService } = createAIServiceMocks(config, {
+    let streaming = true;
+    let stoppable = false;
+    const { aiService, stopStream } = createAIServiceMocks(config, {
       isStreaming: mock((id: string) => streaming && id === grandchild),
+      stopStream: mock((): Promise<Result<void>> => {
+        if (stoppable) streaming = false;
+        return Promise.resolve(Ok(undefined));
+      }),
     });
     const { taskService } = createTaskServiceHarness(config, { workspaceService, aiService });
     const removeScope = (ids: string[]) =>
@@ -1110,17 +1179,16 @@ describe("TaskService", () => {
       title: "grandchild",
       active: true,
     });
-    expect((await removeScope([child, grandchild])).success).toBe(false);
-    expect(remove).not.toHaveBeenCalled();
-    workspaces[2].taskStatus = "reported";
-    await saveWorkspaces(config, projectPath, workspaces, testTaskSettings());
-    streaming = true;
-    expect((await removeScope([child, grandchild])).success).toBe(false);
-    expect(remove).not.toHaveBeenCalled();
-    streaming = false;
+    // A scope that is not the tree's refuses before anything is stopped.
     expect((await removeScope([child])).success).toBe(false);
     expect((await removeScope([child, grandchild, "unrelated"])).success).toBe(false);
+    expect(stopStream).not.toHaveBeenCalled();
+    expect(findWorkspaceInConfig(config, grandchild)?.taskStatus).toBe("running");
+    // A sub-agent that does not stop keeps the whole tree.
+    const stillRunning = await removeScope([child, grandchild]);
+    expect(stillRunning.success ? "" : stillRunning.error).toContain("grandchild");
     expect(remove).not.toHaveBeenCalled();
+    stoppable = true;
     expect(
       taskService.listWorkspaceRemovalDescendants(parent).map((entry) => entry.workspaceId)
     ).toEqual([grandchild, child]);
@@ -1137,6 +1205,7 @@ describe("TaskService", () => {
     fail = false;
     expect(await removeScope([child, grandchild])).toEqual(Ok(undefined));
     expect(remove.mock.calls.map((call) => call[0])).toEqual([grandchild, child, child]);
+    expect(statusAtRemoval).toEqual(["interrupted", "reported", "reported"]);
     expect(await removeScope([child, grandchild])).toEqual(Ok(undefined));
   });
 
@@ -1311,6 +1380,89 @@ describe("TaskService", () => {
       ?.workspaces.find((workspace) => workspace.id === childTaskId);
     expect(childWorkspace?.taskTimeoutFinalizationTokens).toEqual(["token-1", "token-queued"]);
   });
+
+  // A child that waits for its user's answer is not slow: the timeout must not cut its turn. The
+  // finalization prompt waits for the turn's end instead, and the runner reads that as queued.
+  test.each([
+    {
+      waitsOn: "a question",
+      wait: (taskId: string) => {
+        const answered = askUserQuestionManager.registerPending(taskId, "ask-1", [
+          {
+            question: "Which one?",
+            header: "Pick",
+            options: [
+              { label: "A", description: "First" },
+              { label: "B", description: "Second" },
+            ],
+            multiSelect: false,
+          },
+        ]);
+        return () => {
+          askUserQuestionManager.cancel(taskId, "ask-1", "test done");
+          return answered.catch(() => undefined);
+        };
+      },
+    },
+    {
+      waitsOn: "a sandbox approval",
+      wait: (taskId: string) => {
+        const answered = sandboxApprovalManager.request(taskId, "bash-1");
+        return () => {
+          sandboxApprovalManager.answer(taskId, "bash-1", false);
+          return answered;
+        };
+      },
+    },
+  ])(
+    "requestAgentFinalReportForTimeout keeps the turn of a child waiting on $waitsOn",
+    async ({ wait }) => {
+      const config = await createTestConfig(rootDir);
+      const projectPath = path.join(rootDir, "repo");
+      const parentWorkspaceId = "parent-111";
+      const childTaskId = "task-timeout-waiting-child";
+      await saveWorkspaces(
+        config,
+        projectPath,
+        [
+          projectWorkspace(projectPath, "parent", parentWorkspaceId),
+          projectWorkspace(projectPath, "child-task", childTaskId, {
+            name: "agent_plan_child",
+            parentWorkspaceId,
+            agentId: "plan",
+            agentType: "plan",
+            taskStatus: "running",
+            taskModelString: "openai:gpt-5.2",
+          }),
+        ],
+        testTaskSettings()
+      );
+      // The live turn owns the session: a send waits in the queue for the turn's end.
+      const { aiService, stopStream } = createAIServiceMocks(config, {
+        isStreaming: mock(() => true),
+      });
+      const { workspaceService, sendMessage } = createWorkspaceServiceMocks({
+        sendMessage: mock(() => Promise.resolve(Ok(undefined))),
+      });
+      const { taskService } = createTaskServiceHarness(config, { aiService, workspaceService });
+      const stopWaiting = wait(childTaskId);
+      try {
+        const result = await taskService.requestAgentFinalReportForTimeout(childTaskId, {
+          workflowRunId: "wfr_timeout",
+          stepId: "slow-step",
+          inputHash: "hash",
+          finalizationToken: "token-waiting",
+        });
+
+        expect(result).toBe("queued");
+        expect(stopStream).not.toHaveBeenCalled();
+        expect(sendMessage).toHaveBeenCalledTimes(1);
+        expect(sendMessage.mock.calls[0]?.[2]).toMatchObject({ queueDispatchMode: "turn-end" });
+      } finally {
+        await stopWaiting();
+      }
+    }
+  );
 
   test("requestAgentFinalReportForTimeout requires propose_plan for timed-out plan agents", async () => {
     const config = await createTestConfig(rootDir);

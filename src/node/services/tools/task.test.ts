@@ -1,7 +1,8 @@
-import { describe, it, expect, mock } from "bun:test";
+import { afterAll, describe, it, expect, mock } from "bun:test";
 import { nodeClock } from "@/node/utils/hostClock";
 import type { AgentDefinitionDescriptor } from "@/common/types/agentDefinition";
-import type { TaskCreatedEvent } from "@/common/types/stream";
+import type { ParallelSlotWaitEvent, TaskCreatedEvent } from "@/common/types/stream";
+import type { WorkspaceTurnManager } from "@/node/services/workspaceTurnManager";
 
 import { tool } from "ai";
 import { z } from "zod";
@@ -257,6 +258,86 @@ describe("task tool", () => {
     expect(parsed.success).toBe(false);
   });
 
+  // Best-of and desktop on a workspace turn (unification PR 5): accepted for new workspaces, and
+  // each remaining refusal names its reason.
+  describe("the workspace-task schema", () => {
+    const parse = (args: Record<string, unknown>) => {
+      using tempDir = new TestTempDir("test-task-tool-workspace-schema");
+      const tool = createTaskTool({
+        ...createTestToolConfig(tempDir.path),
+        xumEnv: { MUX_RUNTIME: "worktree" },
+      });
+      return zodInputSchemaOf(tool).safeParse({
+        kind: "workspace",
+        prompt: "find the bug",
+        title: "Bug hunt",
+        ...args,
+      });
+    };
+
+    it.each([
+      { n: 3 },
+      { n: 3, workspace: { mode: "new" } },
+      { n: 3, desktop: "isolated" },
+      { desktop: "shared" },
+      { desktop: "isolated" },
+      { agentId: "desktop", n: 2, desktop: "isolated" },
+    ])("accepts %j on a new workspace", (args) => {
+      expect(parse(args).success).toBe(true);
+    });
+
+    it.each([
+      [
+        { n: 2, workspace: { mode: "existing", workspaceId: "ws" } },
+        ["n"],
+        "Best-of needs new workspaces: n candidates cannot share one existing workspace",
+      ],
+      [
+        { n: 2, workspace: { mode: "new", branchName: "fix/bug" } },
+        ["workspace", "branchName"],
+        "Best-of candidates each need their own branch: omit workspace.branchName when n > 1",
+      ],
+      [
+        { desktop: "shared", workspace: { mode: "existing", workspaceId: "ws" } },
+        ["desktop"],
+        'desktop needs workspace.mode "new": a created workspace borrows a shared desktop only for the turn that creates it',
+      ],
+      [
+        { n: 2, desktop: "shared" },
+        ["n"],
+        'Shared desktop tasks cannot use n > 1. Request desktop: "isolated" for parallel GUI work.',
+      ],
+      [
+        { agentId: "desktop", n: 2 },
+        ["n"],
+        'Shared desktop tasks cannot use n > 1. Request desktop: "isolated" for parallel GUI work.',
+      ],
+      [
+        { subagent_type: "explore" },
+        ["subagent_type"],
+        "Workspace tasks do not accept subagent_type",
+      ],
+      [
+        { workspace: { mode: "fork" } },
+        ["workspace", "mode"],
+        'workspace.mode="fork" is not supported for workspace tasks yet',
+      ],
+      [
+        { workspace: { mode: "existing" } },
+        ["workspace", "workspaceId"],
+        "workspace.workspaceId is required when workspace.mode is existing",
+      ],
+    ] as const)("refuses %j at %j: %s", (args, issuePath, message) => {
+      const parsed = parse(args);
+      expect(parsed.success).toBe(false);
+      const issues = parsed.error?.issues.map((issue) => ({
+        path: issue.path,
+        message: issue.message,
+      }));
+      expect(issues).toContainEqual({ path: [...issuePath], message });
+    });
+  });
+
   it("rejects sticky retention for full workspace tasks", () => {
     using tempDir = new TestTempDir("test-task-tool-workspace-sticky-schema");
     const tool = createTaskTool({
@@ -391,6 +472,144 @@ describe("task tool", () => {
       workspaceId: "child-workspace",
       handleKind: "workspace_turn",
     });
+  });
+
+  it("creates a workspace turn that waits over the parallel limit and forwards its isolation", async () => {
+    using tempDir = new TestTempDir("test-task-tool-workspace-turn-isolation");
+    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const createWorkspaceTurnWhenSlotFree = mock(() =>
+      Promise.resolve(
+        Ok({
+          taskId: "wst_child-turn",
+          kind: "workspace_turn" as const,
+          status: "running" as const,
+          workspaceId: "child-workspace",
+        })
+      )
+    );
+    const createWorkspaceTurn = mock(() => Promise.resolve(Err("refused over the limit")));
+    const tool = createTaskTool({
+      ...baseConfig,
+      xumEnv: { MUX_RUNTIME: "worktree" },
+      taskService: unusedTaskService,
+      workspaceTurnManager: createFakeWorkspaceTurnManager({
+        createWorkspaceTurn,
+        createWorkspaceTurnWhenSlotFree,
+      }),
+    });
+    const abort = new AbortController();
+
+    const result: unknown = await Promise.resolve(
+      tool.execute!(
+        {
+          kind: "workspace",
+          isolation: "none",
+          prompt: "read the draft",
+          title: "Reader",
+          run_in_background: true,
+        },
+        { ...mockToolCallOptions, abortSignal: abort.signal }
+      )
+    );
+
+    expect(createWorkspaceTurn).not.toHaveBeenCalled();
+    expect(createWorkspaceTurnWhenSlotFree.mock.calls[0] as unknown[]).toMatchObject([
+      { isolation: "none", abortSignal: abort.signal, workspace: { mode: "new" } },
+    ]);
+    expect(result).toMatchObject({ status: "running", taskId: "wst_child-turn" });
+  });
+
+  describe("a workspace call that waits for a parallel slot", () => {
+    type SlotWaitEnd = Awaited<ReturnType<WorkspaceTurnManager["createWorkspaceTurnWhenSlotFree"]>>;
+    const tempDir = new TestTempDir("test-task-tool-parallel-slot-wait");
+    afterAll(() => tempDir[Symbol.dispose]());
+    const createdTurn: SlotWaitEnd = Ok({
+      taskId: "wst_child-turn",
+      kind: "workspace_turn" as const,
+      status: "running" as const,
+      workspaceId: "child-workspace",
+    });
+    /** A manager that puts the call at these places in line, then ends the wait with `end`. */
+    function waitingManager(places: number[], end: SlotWaitEnd) {
+      return createFakeWorkspaceTurnManager({
+        createWorkspaceTurnWhenSlotFree: (args) => {
+          for (const place of places) args.onSlotWait?.({ place, running: 4, maxParallel: 4 });
+          return Promise.resolve(end);
+        },
+      });
+    }
+    function run(places: number[], end: SlotWaitEnd) {
+      const events: ParallelSlotWaitEvent[] = [];
+      const tool = createTaskTool({
+        ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+        taskService: unusedTaskService,
+        workspaceTurnManager: waitingManager(places, end),
+        emitChatEvent: (event) => {
+          if (event.type === "parallel-slot-wait") events.push(event);
+        },
+      });
+      const result = Promise.resolve(
+        tool.execute!(
+          { kind: "workspace", prompt: "read the draft", title: "Reader", run_in_background: true },
+          mockToolCallOptions
+        )
+      );
+      return { result, events };
+    }
+    const waitsOf = (events: ParallelSlotWaitEvent[]) =>
+      events.map((event) => [event.toolCallId, event.wait?.place ?? null]);
+
+    it("shows its card each place in line, then clears it once the turn starts", async () => {
+      const { result, events } = run([2, 1], createdTurn);
+
+      expect(await result).toMatchObject({ status: "running", taskId: "wst_child-turn" });
+      expect(waitsOf(events)).toEqual([
+        ["test-call-id", 2],
+        ["test-call-id", 1],
+        ["test-call-id", null],
+      ]);
+      expect(events[0]?.wait).toEqual({ place: 2, running: 4, maxParallel: 4 });
+    });
+
+    it("clears its card when the wait ends without a turn", async () => {
+      const { result, events } = run([1], Err("interrupted while waiting for a parallel slot"));
+
+      expect(await result.catch((thrown: unknown) => String(thrown))).toContain(
+        "interrupted while waiting"
+      );
+      expect(waitsOf(events)).toEqual([
+        ["test-call-id", 1],
+        ["test-call-id", null],
+      ]);
+    });
+
+    it("sends a call that starts at once no wait", async () => {
+      const { result, events } = run([], createdTurn);
+
+      await result;
+      expect(events).toEqual([]);
+    });
+  });
+
+  it.each([
+    { isolation: "fork", workspace: { mode: "existing", workspaceId: "child-workspace" } },
+    { isolation: "none", workspace: { branchName: "feature" } },
+    { isolation: "none", workspace: { trunkBranch: "main" } },
+  ])("refuses workspace isolation that cannot apply: %j", (args) => {
+    using tempDir = new TestTempDir("test-task-tool-workspace-isolation-schema");
+    const tool = createTaskTool({
+      ...createTestToolConfig(tempDir.path),
+      xumEnv: { MUX_RUNTIME: "worktree" },
+    });
+
+    const parsed = zodInputSchemaOf(tool).safeParse({
+      kind: "workspace",
+      prompt: "read the draft",
+      title: "Reader",
+      ...args,
+    });
+
+    expect(parsed.success).toBe(false);
   });
 
   it("forwards workspace turn queue dispatch mode", async () => {
@@ -562,8 +781,8 @@ describe("task tool", () => {
   });
 
   it.each([
-    { kind: "workspace", desktop: "shared" },
-    { kind: "workspace", desktop: "isolated" },
+    { kind: "workspace", desktop: "shared", n: 2 },
+    { kind: "workspace", agentId: "desktop", n: 2 },
     { agentId: "desktop", n: 2 },
     { agentId: "desktop", desktop: null, n: 2 },
     { agentId: "custom", desktop: "shared", n: 2 },
@@ -916,7 +1135,7 @@ describe("task tool", () => {
   it("forwards a pstack -fast slug's speed, or an explicit speed, to both task kinds", async () => {
     using tempDir = new TestTempDir("test-task-tool-speed");
     const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
-    const opus = { model: KNOWN_MODELS.OPUS.id, aliases: ["opus"], thinkingLevels: [] };
+    const opus = { model: "anthropic:claude-opus-5-5", aliases: [], thinkingLevels: [] };
 
     for (const [speedArgs, serviceTier] of [
       [{ model: "claude-opus-5-5-xhigh-fast" }, "priority"],
@@ -1033,12 +1252,12 @@ describe("task tool", () => {
         [{ model?: string; thinking?: string; speed?: "standard" | "fast" }, object]
       > = [
         [
-          { model: "claude-opus-5-5-xhigh" },
+          { model: "claude-opus-5-6-xhigh" },
           { modelString: KNOWN_MODELS.OPUS.id, thinkingLevel: "xhigh" },
         ],
         // `-fast` asks for Fast mode ("priority"), which the model factory maps per provider.
         [
-          { model: "claude-opus-5-5-xhigh-fast" },
+          { model: "claude-opus-5-6-xhigh-fast" },
           { modelString: KNOWN_MODELS.OPUS.id, thinkingLevel: "xhigh", serviceTier: "priority" },
         ],
         [
@@ -1053,16 +1272,16 @@ describe("task tool", () => {
         // A valid provider:model keeps its literal meaning even if it ends in a level.
         [{ model: "openai:gpt-6-high" }, { modelString: "openai:gpt-6-high" }],
         [
-          { model: "claude-opus-5-5-xhigh", thinking: "low" },
+          { model: "claude-opus-5-6-xhigh", thinking: "low" },
           { modelString: KNOWN_MODELS.OPUS.id, thinkingLevel: "low" },
         ],
         // Standard is the value the chat stores for Fast off, so it beats a slug's `-fast`.
         [
-          { model: "claude-opus-5-5-xhigh-fast", speed: "standard" },
+          { model: "claude-opus-5-6-xhigh-fast", speed: "standard" },
           { modelString: KNOWN_MODELS.OPUS.id, thinkingLevel: "xhigh", serviceTier: "default" },
         ],
         [
-          { model: "claude-opus-5-5-fast", speed: "standard" },
+          { model: "claude-opus-5-6-fast", speed: "standard" },
           { modelString: KNOWN_MODELS.OPUS.id, serviceTier: "default" },
         ],
         [{ speed: "fast" }, { serviceTier: "priority" }],
@@ -1086,6 +1305,7 @@ describe("task tool", () => {
       });
 
       for (const [model, reason] of [
+        ["claude-opus-5-5-xhigh-fast", /unavailable model/],
         ["grok-4.7-xhigh-fast", /unavailable model/],
         ["nonexistent-model-xhigh", /invalid model/],
       ] as const) {
@@ -1157,6 +1377,35 @@ describe("task tool", () => {
     expect(typeof bestOfGroups[0]?.groupId).toBe("string");
     expect(bestOfGroups[0]?.groupId).toBe(bestOfGroups[1]?.groupId);
     expect(bestOfGroups[1]?.groupId).toBe(bestOfGroups[2]?.groupId);
+  });
+
+  // The task tool takes no result schema: the host would compile a model-written schema and check
+  // the child's result against it in its event loop, which no cap kept bounded (Decision by Thomas
+  // Kosiewski (GitHub ThomasK33), 2026-12-14, Option C). The strict input refuses the field before
+  // any child exists; only `xum run --output-schema`, which the user writes, asks for a result.
+  it("refuses output_schema before any child exists", async () => {
+    using tempDir = new TestTempDir("test-task-tool-refuses-output-schema");
+    const create = mock(() => spawnedChild(0));
+    const tool = createTaskTool({
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      taskService: { create } as unknown as TaskService,
+    });
+
+    const error = await rejectionOf(
+      tool.execute!(
+        {
+          subagent_type: "explore",
+          prompt: "judge the change",
+          title: "Judge",
+          run_in_background: true,
+          output_schema: { type: "object", properties: { verdict: { type: "string" } } },
+        },
+        mockToolCallOptions
+      )
+    );
+
+    expect(error).toBeInstanceOf(Error);
+    expect(create).not.toHaveBeenCalled();
   });
 
   it("keeps grouped metadata when best-of task creation fails after only one candidate", async () => {
@@ -1739,7 +1988,7 @@ describe("task tool", () => {
 
     const tool = createTaskTool({
       ...baseConfig,
-      enableAgentReport: true,
+      isSubagent: true,
       taskService,
     });
 

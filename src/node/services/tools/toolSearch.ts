@@ -1,7 +1,7 @@
 /**
  * tool_catalog_search tool (tool search, Phase 1).
  *
- * Lets the model discover deferred MCP tools by keyword. Matches are added to
+ * Lets the model discover deferred tools by keyword. Matches are added to
  * the per-stream activation set, so StreamManager's prepareStep advertises
  * them (via `activeTools`) starting on the next step. In native mode the
  * result instead reaches the model as `tool_reference` blocks (#5262).

@@ -145,6 +145,16 @@ describe("deriveStatusActivity", () => {
     );
   });
 
+  test("a running bash call is named in every stored input shape", () => {
+    const detailOf = (args: unknown) =>
+      deriveStatusActivity([user("go"), tool("bash", "executing", args)], streaming).detail;
+    expect(detailOf({ command: "bun test", description: "Run tests", async_after_ms: 0 })).toBe(
+      "Run tests"
+    );
+    expect(detailOf({ command: "pwd" })).toBe("pwd");
+    expect(detailOf({ script: "bun test", display_name: "Unit tests" })).toBe("Unit tests");
+  });
+
   test("a running tool beats streaming reasoning, which beats reply text", () => {
     const running = tool("bash", "executing", { display_name: "Run tests" });
     const turn = [user("go"), reasoning(true), running, assistant("so far", { isStreaming: true })];

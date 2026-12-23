@@ -3,11 +3,10 @@ import {
   isTokenBudgetActive,
   type ExperimentId,
 } from "@/common/constants/experiments";
-import { isRlmModeEnabled } from "../branchSummary";
 
 export interface ContextStrategySelection {
   configured: "summarize" | "continuous" | "token-budget";
-  tokenBudgetSuppressedBy?: "continuous" | "rlm" | "compaction-request";
+  tokenBudgetSuppressedBy?: "continuous" | "compaction-request";
 }
 
 /** Resolve configuration only; lifecycle eligibility and pending work stay with each hook. */
@@ -23,9 +22,6 @@ export function resolveContextStrategy(input: {
   // Keep precedence and suppression separate: saved token-budget settings can be inactive,
   // and consumed continuous work must not disappear when the configured strategy changes.
   if (continuous) return { configured, tokenBudgetSuppressedBy: "continuous" };
-  if (isRlmModeEnabled(input.isEnabled)) {
-    return { configured, tokenBudgetSuppressedBy: "rlm" };
-  }
   if (input.isCompactionRequest) {
     return { configured, tokenBudgetSuppressedBy: "compaction-request" };
   }

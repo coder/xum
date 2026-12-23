@@ -1,3 +1,4 @@
+import { PENDING_REINIT } from "@/constants/workspaceHooks";
 import { z } from "zod";
 import { ThinkingLevelSchema } from "../../types/thinking";
 import { RuntimeConfigSchema } from "./runtime";
@@ -10,6 +11,11 @@ import {
   HEARTBEAT_TRIGGER_VALUES,
   HEARTBEAT_WHEN_BUSY_VALUES,
 } from "@/constants/heartbeat";
+
+export const WorkspaceCleanupStatusSchema = z.enum([PENDING_REINIT]).optional().meta({
+  description:
+    "A cleanup pass may have removed cached/generated outputs and the workspace must run a normal initialization once before dependent work.",
+});
 
 export const ProjectRefSchema = z.object({
   projectPath: z.string().meta({ description: "Absolute path to the project's main git repo" }),
@@ -129,6 +135,13 @@ export const WorkflowTaskMetadataSchema = z.object({
   }),
 });
 
+// Shared by persisted config entries and workspace metadata, like WorkflowTaskMetadataSchema.
+// Loose (unknown) for the same self-healing reason: resolveTaskOutputSchema checks it at use.
+export const TaskOutputSchemaFieldSchema = z.unknown().optional().meta({
+  description:
+    "JSON Schema subset of the structured result this workspace owes: the run's `xum run --output-schema`, on the run's root workspace only (a sub-agent's is ignored). agent_report submits it and the final report carries it. A workflow step's schema lives in workflowTask.outputSchema instead. Builds before this field ignore it.",
+});
+
 /**
  * Shared description for the recipient-consent field on persisted config and published metadata.
  * The value is an opaque revocation GENERATION, not a bearer credential: the sender never supplies
@@ -162,6 +175,10 @@ export function getValidUnrelatedWorkspaceConsent(value: unknown): string | unde
  */
 export const MESSAGING_TAG_DESCRIPTION =
   "Messaging tag (without the leading @) linking this root chat to other root chats that share the same tag so their agents can message each other. No agent tool can set or clear it; it changes only through the local workspace.setMessagingTag API, which acts with the user's authority. Absent means untagged, and removing it revokes the link.";
+
+/** Shared description for the creator link on persisted config and published metadata. */
+export const CREATOR_WORKSPACE_ID_DESCRIPTION =
+  "The workspace that created this one (a sub-agent's parent, or the owner of a task(kind: workspace) target). Written by the backend when the workspace is created, and moved to that creator's own creator when the creator is removed (when it has none, the link stays and reads as top level); the public create API cannot set it. Legacy rows get it from their recorded creator at load. Absent means no creator was recorded. Nesting, task depth, the archive cascade, cost rollup and messaging read the tree it forms; a creator that no longer exists reads as top level.";
 
 const MESSAGING_TAG_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 
@@ -205,6 +222,7 @@ export const AGENT_MESSAGE_DISPATCH_MODE_DESCRIPTION =
 
 export const AgentMessageDispatchModeSchema = z.enum(["tool-end", "turn-end"]);
 export type AgentMessageDispatchMode = z.infer<typeof AgentMessageDispatchModeSchema>;
+export type WorkspaceStorageInfo = z.infer<typeof WorkspaceStorageInfoSchema>;
 
 /**
  * Lenient reader for the persisted delivery preference. Config entries are loaded without
@@ -284,6 +302,12 @@ export const WorkspaceMetadataSchema = z.object({
     description:
       "If set, this workspace is a child workspace spawned from the parent workspaceId (enables nesting in UI and backend orchestration).",
   }),
+  sourceWorkspaceId: z.string().optional().meta({
+    description: "The source of a CLI run, not a parent or lifecycle owner.",
+  }),
+  creatorWorkspaceId: z.string().optional().meta({
+    description: CREATOR_WORKSPACE_ID_DESCRIPTION,
+  }),
   sideChatParentWorkspaceId: z.string().optional().meta({
     description:
       "If set, this workspace is an ephemeral /side chat forked from the given workspace: it shares that workspace's checkout, is hidden from the sidebar, and is discarded when the user leaves it.",
@@ -306,6 +330,7 @@ export const WorkspaceMetadataSchema = z.object({
   workflowTask: WorkflowTaskMetadataSchema.optional().meta({
     description: "Workflow run/step metadata for workflow-spawned child tasks.",
   }),
+  taskOutputSchema: TaskOutputSchemaFieldSchema,
   bestOf: BestOfGroupSchema.optional().meta({
     description: "Grouping metadata for child tasks spawned from the same parent tool call.",
   }),
@@ -322,12 +347,14 @@ export const WorkspaceMetadataSchema = z.object({
         id: z.string().min(1),
         message: z.string().min(1),
         queueDispatchMode: z.enum(["tool-end", "turn-end"]),
+        /** The sender of an agent message; a restart rebuilds its envelope from it. */
+        fromWorkspaceId: z.string().min(1).optional(),
       })
     )
     .optional()
     .meta({
       description:
-        "Parent guidance queued for replacement task turns but not yet accepted into chat history.",
+        "Agent messages from a sub-agent's creator queued for replacement task turns but not yet accepted into chat history.",
     }),
   taskLaunchError: z.string().optional().meta({
     description: "Startup failure recorded before an agent task could begin streaming.",
@@ -388,6 +415,7 @@ export const WorkspaceMetadataSchema = z.object({
     description:
       "ISO 8601 timestamp when workspace was last unarchived. Used for recency calculation to bump restored workspaces to top.",
   }),
+  cleanupStatus: WorkspaceCleanupStatusSchema,
   pinnedAt: z.string().optional().meta({
     description:
       "ISO 8601 pin ordering key (not a reliable 'when pinned' record: reorderPinned re-deals existing values). Pinned workspaces sort to the top of their project in pinnedAt order (ascending). Cleared on archive.",
@@ -425,6 +453,39 @@ export const FrontendWorkspaceMetadataSchema = WorkspaceMetadataSchema.extend({
   transcriptOnly: z.boolean().optional().meta({
     description:
       "True if this workspace's checkout directory is missing (worktree deleted). Chat history is available but the workspace cannot run commands.",
+  }),
+});
+
+export const WorkspaceStorageInfoSchema = z.object({
+  status: z.enum(["ok", "missing", "unsupported", "unknown"]).meta({
+    description:
+      '"ok" = measured; "missing" = checkout directory absent; "unsupported" = filesystem not measured; "unknown" = measurement failed.',
+  }),
+  apparentBytes: z.number().nullable().optional().meta({
+    description: "Sum of logical file sizes seen in the walk (symlink targets not followed).",
+  }),
+  allocatedBytes: z.number().nullable().optional().meta({
+    description: "Sum of blocks*bsize counted once per unique file (dev+ino) in the measured set.",
+  }),
+  privateBytes: z.number().nullable().optional().meta({
+    description: "Allocated bytes owned solely by this checkout's measured file set.",
+  }),
+  sharedBytes: z.number().nullable().optional().meta({
+    description: "Per-file allocation shared through clones or retained by external hard links.",
+  }),
+  reclaimableEstimateBytes: z.number().nullable().optional().meta({
+    description:
+      "Conservative estimate scoped to the measured set (allocated minus shared); not exact free space.",
+  }),
+  sharedFileCount: z.number().nullable().optional().meta({
+    description: "Number of measured inodes with shared allocation.",
+  }),
+  cloneDetection: z.enum(["apfs", "unavailable", "unsupported"]).optional().meta({
+    description:
+      '"apfs" = APFS clone data was read by the native probe; "unavailable" = probe missing/failed; "unsupported" = filesystem is not APFS.',
+  }),
+  error: z.string().nullable().optional().meta({
+    description: 'Failure detail when status is not "ok".',
   }),
 });
 
@@ -480,6 +541,24 @@ export const WorkspaceActivitySnapshotSchema = z.object({
         "Number of running background bash processes with an armed wake-on-match monitor. " +
         "Signals the workspace is still waiting to be woken even though no stream is active.",
     }),
+  activeBashExitWakeCount: z
+    .number()
+    .int()
+    .nonnegative()
+    .optional()
+    .meta({
+      description:
+        "Number of running bash-only background processes whose exit will wake the workspace. " +
+        "Counted apart from activeBashMonitorCount: only the sidebar's waiting dot reads it.",
+    }),
+  awaitingUserQuestion: z
+    .boolean()
+    .optional()
+    .meta({
+      description:
+        "Whether the running turn waits for the user to answer ask_user_question. Lets the sidebar " +
+        "show the question of a workspace whose chat is not open.",
+    }),
   goal: GoalSnapshotSchema.nullable().optional().meta({
     description: "Current workspace goal snapshot for sidebar indicators and the Goal tab",
   }),
@@ -529,7 +608,7 @@ export const WorkspaceRemoveWarningSchema = z.discriminatedUnion("kind", [
     description: z.string(),
   }),
 ]);
-/** A process record that blocks deletion until exit or explicit recovery. */
+/** A process record that blocks archive or removal until exit or explicit recovery. */
 export const WorkspaceBackgroundProcessBlockerSchema = z.object({
   workspaceId: z.string(),
   processId: z.string(),

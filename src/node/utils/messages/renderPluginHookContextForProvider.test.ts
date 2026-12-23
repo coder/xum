@@ -1,6 +1,6 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { createMuxMessage, type PluginHookContextEntry } from "@/common/types/message";
-import { prepareMessagesForProvider } from "@/node/services/messagePipeline";
+import { prepareMessagesForProvider, requireProviderRows } from "@/node/services/messagePipeline";
 import { PLUGIN_HOOK_CONTEXT_MAX_CHARS } from "./renderPluginHookContextForProvider";
 
 const baseOptions = {
@@ -37,7 +37,7 @@ describe("plugin hook context in provider requests", () => {
 
     const result = await prepareMessagesForProvider({
       ...baseOptions,
-      messagesWithSentinel: messages,
+      messagesWithSentinel: requireProviderRows(messages, "test"),
     });
 
     expect(userTexts(result)).toEqual([
@@ -68,7 +68,7 @@ describe("plugin hook context in provider requests", () => {
 
     const result = await prepareMessagesForProvider({
       ...baseOptions,
-      messagesWithSentinel: messages,
+      messagesWithSentinel: requireProviderRows(messages, "test"),
     });
 
     // The three consecutive user rows merge into one request message, a text block per row.
@@ -91,7 +91,10 @@ describe("plugin hook context in provider requests", () => {
     ];
 
     const [text] = userTexts(
-      await prepareMessagesForProvider({ ...baseOptions, messagesWithSentinel: messages })
+      await prepareMessagesForProvider({
+        ...baseOptions,
+        messagesWithSentinel: requireProviderRows(messages, "test"),
+      })
     );
 
     expect(text).toContain('plugin="first"');
@@ -114,7 +117,10 @@ describe("plugin hook context in provider requests", () => {
 
     try {
       const [text] = userTexts(
-        await prepareMessagesForProvider({ ...baseOptions, messagesWithSentinel: messages })
+        await prepareMessagesForProvider({
+          ...baseOptions,
+          messagesWithSentinel: requireProviderRows(messages, "test"),
+        })
       );
 
       expect(text).toContain('plugin="fits"');
@@ -144,7 +150,10 @@ describe("plugin hook context in provider requests", () => {
     ];
 
     const [text] = userTexts(
-      await prepareMessagesForProvider({ ...baseOptions, messagesWithSentinel: messages })
+      await prepareMessagesForProvider({
+        ...baseOptions,
+        messagesWithSentinel: requireProviderRows(messages, "test"),
+      })
     );
 
     expect(text).toContain(

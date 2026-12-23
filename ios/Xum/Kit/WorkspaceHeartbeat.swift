@@ -152,7 +152,6 @@ struct WorkspaceHeartbeatForm: Equatable {
 @MainActor
 @Observable
 final class WorkspaceHeartbeatEditor {
-    typealias Call = @MainActor (String, JSONValue?) async throws -> JSONValue
 
     /// HEARTBEAT_DEFAULT_MESSAGE_BODY, the placeholder when the server has no default prompt.
     static let builtInPrompt = "Check in on the current state of this workspace: review any pending work, check for stale context, and determine if any action is needed. If everything looks good, briefly confirm the workspace status."
@@ -170,9 +169,9 @@ final class WorkspaceHeartbeatEditor {
     private(set) var defaultIntervalMs: Double?
     private(set) var defaultPrompt: String?
 
-    @ObservationIgnored private let call: Call
+    @ObservationIgnored private let call: RPCCall
 
-    init(workspaceId: String, call: @escaping Call) {
+    init(workspaceId: String, call: @escaping RPCCall) {
         self.workspaceId = workspaceId
         self.call = call
     }

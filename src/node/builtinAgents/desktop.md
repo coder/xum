@@ -17,7 +17,7 @@ subagent:
     - After completing the task, summarize the outcome in your final assistant message with only
       the result plus selected evidence (e.g., a final screenshot path).
     - Do not expand scope beyond the delegated desktop task.
-    - Call `agent_report` when an important intermediate result should wake the parent; you may call it multiple times.
+    - When an important intermediate result should reach your creator, send it with `task_send_message`.
 prompt:
   append: false
 ai:
@@ -33,11 +33,11 @@ tools:
     - desktop_type
     - desktop_key_press
   remove:
-    # Desktop agent should not recursively orchestrate child agents
+    # Desktop agent should not recursively orchestrate child agents. task_send_message stays so
+    # the agent can message its creator.
     - task
     - task_await
     - task_list
-    - task_send_message
     - task_retitle
     - task_stop
     - task_apply_git_patch

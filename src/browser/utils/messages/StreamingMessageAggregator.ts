@@ -15,13 +15,17 @@ import {
   sanitizeMcpPromptRefs,
 } from "@/common/types/message";
 
+import type { NestedToolCall } from "@/common/orpc/schemas/message";
 import {
   copyStreamLifecycleSnapshot,
+  type BridgeCallEvent,
+  type BridgeCallRecord,
   type StreamStartEvent,
   type StreamDeltaEvent,
   type UsageDeltaEvent,
   type StreamEndEvent,
   type StreamAbortEvent,
+  type StreamRewindEvent,
   type StreamAbortReasonSnapshot,
   type ToolCallExecutionStartEvent,
   type ToolCallStartEvent,
@@ -46,10 +50,16 @@ import {
   isCompletedSubagentReportEnvelope,
   parseSubagentReportEnvelope,
 } from "@/common/utils/subagentReportEnvelope";
-import { findOpenAskUserQuestions } from "@/browser/utils/messages/openAskUserQuestions";
+import { findOpenQuestionTranscriptRowIds } from "@/browser/utils/messages/openAskUserQuestions";
 import { completeInProgressTodoItems, isTodoListFinished } from "@/common/utils/todoList";
 import { AgentSkillReadToolResultSchema } from "@/common/utils/tools/agentSkillReadToolResult";
 import { getToolOutputUiOnly } from "@/common/utils/tools/toolOutputUiOnly";
+import {
+  bashCallKey,
+  bridgeCallAsNestedCall,
+  liveBridgeCallResult,
+  bridgeCallsByBashCall,
+} from "@/common/utils/tools/bridgeCalls";
 
 import type {
   WorkspaceChatMessage,
@@ -194,6 +204,7 @@ const TodoWriteInputSchema = z.object({
     z.object({
       content: z.string(),
       status: z.enum(["pending", "in_progress", "completed"]),
+      waitingOn: z.string().nullish(),
     })
   ),
 });
@@ -305,9 +316,7 @@ function buildAlwaysKeepMessage(
   messages: readonly DisplayedMessage[],
   revealTarget: TranscriptRevealTarget | null
 ): (message: DisplayedMessage) => boolean {
-  const openQuestionRowIds = new Set(
-    findOpenAskUserQuestions(workspaceId, messages).map((question) => question.id)
-  );
+  const openQuestionRowIds = findOpenQuestionTranscriptRowIds(workspaceId, messages);
   return (message) => {
     if (openQuestionRowIds.has(message.id)) return true;
     if (revealTarget == null) return false;
@@ -652,9 +661,36 @@ const DERIVED_STATE_TOOL_NAMES = new Set([
   "review_pane_update",
 ]);
 
+/** What a derived-state replay carries from row to row (see replayDerivedState). */
+interface DerivedStateReplay {
+  /** A replayed todo_write set the list. */
+  todosSet: boolean;
+  /** Bridged calls that wait for their own time: they replay once a later row starts after them. */
+  heldBridgedCalls: NestedToolCall[];
+}
+
+/** Whether a part was first stamped in [from, until): the window a stream-rewind takes back. */
+function isStampedWithin(part: MuxMessage["parts"][number], from: number, until: number): boolean {
+  return (
+    "timestamp" in part &&
+    part.timestamp != null &&
+    part.timestamp >= from &&
+    part.timestamp < until
+  );
+}
+
 export class StreamingMessageAggregator {
   private messages = new Map<string, MuxMessage>();
   private activeStreams = new Map<string, StreamingContext>();
+
+  /**
+   * Bash-only: the `xum tool` calls this chat's bash calls made, by call id, in the order first
+   * seen (start order on a replay). They have no transcript row: each shows as a nested call of
+   * the bash part that made it, and feeds derived state right after that part.
+   */
+  private bridgeCalls = new Map<string, BridgeCallRecord>();
+  /** bridgeCalls grouped by bash call (bashCallKey); null until read after a change. */
+  private bridgeCallsByBash: ReadonlyMap<string, readonly NestedToolCall[]> | null = null;
 
   private backgroundHandoffCompletion: ReturnType<typeof buildAggregateResponseCompleteMetadata> =
     undefined;
@@ -1343,10 +1379,11 @@ export class StreamingMessageAggregator {
     // set the list in order; a list from before them (the window seed, or a live stream's) may
     // also clear when idle, since then every replayed turn came after it. With a stream active,
     // the seed may hold that stream's own writes, which no replayed row precedes.
-    let todosFromReplay = false;
+    const replay: DerivedStateReplay = { todosSet: false, heldBridgedCalls: [] };
     if (!opts?.skipDerivedState) {
       // Replay historical messages in order to reconstruct derived state
       for (const message of chronologicalMessages) {
+        this.replayHeldBridgedCalls(replay, message.metadata?.timestamp);
         this.maybeTrackLoadedSkillFromAgentSkillSnapshot(message.metadata?.agentSkillSnapshot);
 
         if (message.role === "user") {
@@ -1360,7 +1397,7 @@ export class StreamingMessageAggregator {
           }
           if (
             startsUserTurn(message) &&
-            (todosFromReplay || (!hasActiveStream && this.activeStreams.size === 0))
+            (replay.todosSet || (!hasActiveStream && this.activeStreams.size === 0))
           ) {
             this.clearFinishedTodos();
           }
@@ -1369,23 +1406,11 @@ export class StreamingMessageAggregator {
 
         if (message.role === "assistant") {
           for (const part of message.parts) {
-            if (isDynamicToolPart(part) && part.state === "output-available") {
-              // Replay deliberately omits the live context so historical
-              // events don't re-fire user-visible side effects: assisted-review
-              // pins don't light up as "new" and notify results don't re-send
-              // browser notifications on every hydration.
-              this.processToolResult(part.toolName, part.input, part.output);
-              if (
-                part.toolName === "todo_write" &&
-                hasSuccessResult(part.output) &&
-                parseTodoWriteInput(part.input)
-              ) {
-                todosFromReplay = true;
-              }
-            }
+            if (isDynamicToolPart(part)) this.replayToolPart(replay, message.id, part);
           }
         }
       }
+      this.replayHeldBridgedCalls(replay, undefined);
     }
 
     // If history was compacted away from the last status_set, fall back to persisted status
@@ -1417,9 +1442,51 @@ export class StreamingMessageAggregator {
     }
   }
 
+  /**
+   * Replays a tool part's result. The calls it made through `xum tool` (bash-only) wait for their
+   * own time (replayHeldBridgedCalls): a background bash call's calls can land after later turns.
+   */
+  private replayToolPart(replay: DerivedStateReplay, messageId: string, part: DynamicToolPart) {
+    this.replayToolResult(replay, part);
+    replay.heldBridgedCalls.push(...(this.bridgeCallsOf(messageId, part.toolCallId) ?? []));
+  }
+
+  /**
+   * Replays the held bridged calls that started before `before` (every one when undefined), in the
+   * order they started, as their results landed live.
+   */
+  private replayHeldBridgedCalls(replay: DerivedStateReplay, before: number | undefined): void {
+    const limit = before ?? Number.POSITIVE_INFINITY;
+    const due = replay.heldBridgedCalls.filter((call) => (call.timestamp ?? 0) < limit);
+    if (due.length === 0) return;
+    replay.heldBridgedCalls = replay.heldBridgedCalls.filter((call) => !due.includes(call));
+    due.sort((a, b) => (a.timestamp ?? 0) - (b.timestamp ?? 0));
+    for (const call of due) this.replayToolResult(replay, call);
+  }
+
+  private replayToolResult(replay: DerivedStateReplay, call: DynamicToolPart | NestedToolCall) {
+    if (call.state !== "output-available") return;
+    // Replay deliberately omits the live context so historical events don't re-fire
+    // user-visible side effects: assisted-review pins don't light up as "new" and notify
+    // results don't re-send browser notifications on every hydration.
+    this.processToolResult(call.toolName, call.input, call.output);
+    if (
+      call.toolName === "todo_write" &&
+      hasSuccessResult(call.output) &&
+      parseTodoWriteInput(call.input)
+    ) {
+      replay.todosSet = true;
+    }
+  }
+
   private messageContributesDerivedState(message: MuxMessage): boolean {
     if (message.metadata?.agentSkillSnapshot != null) {
       return true;
+    }
+    for (const record of this.bridgeCalls.values()) {
+      if (record.messageId === message.id && DERIVED_STATE_TOOL_NAMES.has(record.toolName)) {
+        return true;
+      }
     }
     return message.parts.some(
       (part) =>
@@ -2380,6 +2447,31 @@ export class StreamingMessageAggregator {
     this.markMessageDirty(data.messageId);
   }
 
+  /**
+   * Takes back the parts stamped inside the event's window: a refused response's output,
+   * discarded before the turn retried on a fallback model.
+   */
+  handleStreamRewind(data: StreamRewindEvent): void {
+    const message = this.messages.get(data.messageId);
+    if (!message) return;
+
+    const takenBack = new Set(
+      message.parts.filter((part) => isStampedWithin(part, data.fromTimestamp, data.timestamp))
+    );
+
+    const context = this.activeStreams.get(data.messageId);
+    if (context) {
+      this.updateStreamClock(context, data.timestamp);
+      for (const part of takenBack) {
+        if (part.type === "dynamic-tool") context.pendingToolStarts.delete(part.toolCallId);
+      }
+    }
+    if (takenBack.size === 0) return;
+
+    message.parts = message.parts.filter((part) => !takenBack.has(part));
+    this.markMessageDirty(data.messageId);
+  }
+
   handleStreamEnd(data: StreamEndEvent): void {
     // A terminal event means any locally preserved "starting..." state is stale,
     // even if reconnect delivered stream-end without the earlier stream-start.
@@ -2589,38 +2681,6 @@ export class StreamingMessageAggregator {
   handleToolCallStart(data: ToolCallStartEvent): void {
     const message = this.messages.get(data.messageId);
     if (!message) return;
-
-    // If this is a nested call (from PTC code_execution), add to parent's nestedCalls
-    if (data.parentToolCallId) {
-      const parentPart = message.parts.find(
-        (part): part is DynamicToolPart =>
-          part.type === "dynamic-tool" && part.toolCallId === data.parentToolCallId
-      );
-      if (!parentPart) {
-        // execute() can emit nested events before the parent part streams in.
-        // Never fall through to creating a ghost top-level row: streamManager
-        // buffers the nested record and re-emits its events (start, workflow
-        // attachment, end) right after the parent part lands.
-        return;
-      }
-      // Initialize nestedCalls array if needed
-      parentPart.nestedCalls ??= [];
-      // Buffered-merge and reconnect replays re-deliver nested starts the
-      // renderer may already have; skip duplicates like the top-level path
-      // below does.
-      if (parentPart.nestedCalls.some((nc) => nc.toolCallId === data.toolCallId)) {
-        return;
-      }
-      parentPart.nestedCalls.push({
-        toolCallId: data.toolCallId,
-        toolName: data.toolName,
-        state: "input-available",
-        input: data.args,
-        timestamp: data.timestamp,
-      });
-      this.markMessageDirty(data.messageId);
-      return;
-    }
 
     // Check if this tool call already exists to prevent duplicates
     const existingToolPart = message.parts.find(
@@ -3018,36 +3078,6 @@ export class StreamingMessageAggregator {
 
     const message = this.messages.get(data.messageId);
     if (message) {
-      // If nested, update in parent's nestedCalls array
-      if (data.parentToolCallId) {
-        const parentIndex = message.parts.findIndex(
-          (part): part is DynamicToolPart =>
-            part.type === "dynamic-tool" && part.toolCallId === data.parentToolCallId
-        );
-        const parentPart = message.parts[parentIndex] as DynamicToolPart | undefined;
-        if (parentPart?.nestedCalls) {
-          const nestedIndex = parentPart.nestedCalls.findIndex(
-            (nc) => nc.toolCallId === data.toolCallId
-          );
-          if (nestedIndex !== -1) {
-            // Create new objects to trigger React re-render (immutable update pattern)
-            const updatedNestedCalls = parentPart.nestedCalls.map((nc, i) =>
-              i === nestedIndex
-                ? {
-                    ...nc,
-                    state: "output-available" as const,
-                    output: data.result,
-                    ...(data.mcpServer ? { mcpServer: data.mcpServer } : {}),
-                  }
-                : nc
-            );
-            message.parts[parentIndex] = { ...parentPart, nestedCalls: updatedNestedCalls };
-            this.markMessageDirty(data.messageId);
-            return;
-          }
-        }
-      }
-
       // Find the specific tool part by its ID and update it with the result.
       // We don't move it - it stays in its original temporal position.
       const toolPartIndex = message.parts.findIndex(
@@ -3081,6 +3111,85 @@ export class StreamingMessageAggregator {
         this.markMessageDirty(data.messageId);
       }
     }
+  }
+
+  /**
+   * A bridged call's record, live or replayed. A reconnect can deliver one twice: it converges.
+   * A live result applies its derived state (and its notification) once, when the call's end
+   * first arrives; a replayed one applies in transcript order when its rows load.
+   */
+  handleBridgeCall(data: BridgeCallEvent): void {
+    const hadResult = this.bridgeCalls.get(data.call.callId)?.result != null;
+    const record = this.upsertBridgeCall(data.call);
+    this.dropBridgeCallCaches();
+    const call = liveBridgeCallResult(record, data.replay === true, hadResult);
+    if (call === null) return;
+    this.processToolResult(call.toolName, call.input, call.output, { timestamp: Date.now() });
+  }
+
+  /**
+   * The replayed side-log records, loaded before the rows they belong to (a replay's, or an older
+   * page's; a page with no bash-only row has none). A record held for a message the replay no
+   * longer shows goes at its caught-up (pruneBridgeCalls). The rows' load that follows rebuilds
+   * the transcript, so no cache is dropped here.
+   */
+  loadBridgeCalls(records: readonly BridgeCallRecord[] | undefined): void {
+    for (const record of records ?? []) this.upsertBridgeCall(record);
+  }
+
+  /**
+   * After a replay's stream events: the derived state (todos, status, loaded skills, review pins)
+   * of the ended records whose message still streams. A history row replays its records with its
+   * bash parts (replayToolPart); a streaming message is no history row, so without this a reload
+   * mid-turn lost what the turn's bridged calls wrote. Replayed: no notification fires.
+   */
+  replayStreamingBridgeCalls(): void {
+    for (const record of this.bridgeCalls.values()) {
+      if (record.result === null || !this.activeStreams.has(record.messageId)) continue;
+      const call = bridgeCallAsNestedCall(record);
+      this.processToolResult(call.toolName, call.input, call.output);
+    }
+    this.dropBridgeCallCaches();
+  }
+
+  /** Drops the records whose message left this chat (a since replay removed or rewrote it). */
+  pruneBridgeCalls(): void {
+    for (const [callId, record] of this.bridgeCalls) {
+      if (this.messages.has(record.messageId)) continue;
+      this.bridgeCalls.delete(callId);
+      this.bridgeCallsByBash = null;
+    }
+  }
+
+  /** The caller invalidates the transcript cache. */
+  private upsertBridgeCall(incoming: BridgeCallRecord): BridgeCallRecord {
+    const previous = this.bridgeCalls.get(incoming.callId);
+    // A copy older than the one held (its start, delivered after its end) never takes back the
+    // result. (No browser view reads a record's work, so the copy's own work stands.)
+    const record: BridgeCallRecord = {
+      ...incoming,
+      result: incoming.result ?? previous?.result ?? null,
+    };
+    this.bridgeCalls.set(record.callId, record);
+    this.bridgeCallsByBash = null;
+    // The message's rows carry the call (question dock, bash card attachments): rebuild them.
+    this.displayedMessageCache.delete(record.messageId);
+    return record;
+  }
+
+  /**
+   * After a change to the bridged calls: the transcript's derived views build again. The
+   * messages did not change, so their recency did not either (invalidateCache would recompute it).
+   */
+  private dropBridgeCallCaches(): void {
+    this.cache = {};
+  }
+
+  /** The bridged calls one tool call (a bash call) made, as its nested calls. */
+  private bridgeCallsOf(messageId: string, toolCallId: string): NestedToolCall[] | undefined {
+    this.bridgeCallsByBash ??= bridgeCallsByBashCall([...this.bridgeCalls.values()]);
+    const calls = this.bridgeCallsByBash.get(bashCallKey(messageId, toolCallId));
+    return calls === undefined ? undefined : [...calls];
   }
 
   handleReasoningDelta(data: ReasoningDeltaEvent): void {
@@ -3468,6 +3577,7 @@ export class StreamingMessageAggregator {
       hasActiveStream: this.activeStreams.has(message.id),
       streamIsReplay: this.activeStreams.get(message.id)?.isReplay,
       isContextBoundaryMessage: (candidate) => this.isContextBoundaryMessage(candidate),
+      bridgeCallsOf: (toolCallId) => this.bridgeCallsOf(message.id, toolCallId),
     });
   }
 

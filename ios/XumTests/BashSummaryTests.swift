@@ -44,6 +44,20 @@ struct BashSummaryTests {
         #expect(BashCollapsedSummary.of(t, mode: .intentCommand) == .intentCommand(intent: "Checking logs", command: command))
     }
 
+    @Test func showsABashOnlyCallsDescriptionAsItsIntent() {
+        let t = ToolCall(id: "1", name: "bash", input: ["command": .string(command), "description": "checking logs", "async_after_ms": 0],
+                         state: .done)
+        #expect(BashCollapsedSummary.of(t, mode: .intentCommand) == .intentCommand(intent: "Checking logs", command: command))
+        #expect(BashCollapsedSummary.of(t, mode: .intent) == .intent("Checking logs"))
+    }
+
+    @Test func aFlatCallsDescriptionAliasIsOnlyItsName() {
+        let t = ToolCall(id: "1", name: "bash", input: ["script": .string(command), "description": "Logs", "timeout_secs": 60],
+                         state: .done)
+        #expect(BashCollapsedSummary.of(t, mode: .intentCommand) == .command(command))
+        #expect(BashCollapsedSummary.of(t, mode: .intent) == .intent("Logs"))
+    }
+
     @Test func stripsEchoedCommandAndDurationSuffixes() {
         #expect(BashIntent.sanitize("waiting for the dev instance to start using `\(command)` for 30.1s", command: command)
             == "Waiting for the dev instance to start")

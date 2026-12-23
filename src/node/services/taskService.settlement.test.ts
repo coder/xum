@@ -1876,7 +1876,12 @@ describe("TaskService", () => {
         "getLiveWorkspaceTurnRegistration"
       ).mockImplementation((workspaceId) =>
         workspaceId === taskId
-          ? { handleId: "wst_live_turn", ownerWorkspaceId: rootId, accepted: true }
+          ? {
+              handleId: "wst_live_turn",
+              ownerWorkspaceId: rootId,
+              accepted: true,
+              createdAt: "2026-01-01T00:00:00.000Z",
+            }
           : undefined
       );
       try {

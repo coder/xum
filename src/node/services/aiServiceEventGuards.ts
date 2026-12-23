@@ -1,5 +1,6 @@
 import type { StreamErrorType } from "@/common/types/errors";
 import type {
+  BridgeCallEvent,
   StreamAbortEvent,
   StreamEndEvent,
   StreamStartEvent,
@@ -47,6 +48,10 @@ export function isStreamErrorEvent(
     "error" in value &&
     typeof (value as { error: unknown }).error === "string"
   );
+}
+
+export function isBridgeCallEvent(value: unknown): value is BridgeCallEvent {
+  return isWorkspaceEvent(value) && "call" in value && isObject(value.call);
 }
 
 export function isToolCallEndEvent(value: unknown): value is ToolCallEndEvent {

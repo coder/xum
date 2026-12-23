@@ -135,6 +135,9 @@ describe("fast mode service tier", () => {
     expect(getFastModeProvider("openai:gpt-6.2-astra", { providersConfig })).toBe("openai");
     expect(ultrafastModeAvailable("openai:gpt-6.2-astra", { providersConfig })).toBe(true);
     expect(ultrafastModeAvailable("openai:gpt-6-luna", { providersConfig })).toBe(false);
+    // GPT-6.3 Astra keeps Fast but has no Ultrafast.
+    expect(getFastModeProvider("openai:gpt-6.3-astra", { providersConfig })).toBe("openai");
+    expect(ultrafastModeAvailable("openai:gpt-6.3-astra", { providersConfig })).toBe(false);
     expect(
       ultrafastModeAvailable("openai:gpt-6.2-astra", {
         providersConfig: {
@@ -254,6 +257,8 @@ describe("fast mode service tier", () => {
     // gained Fast mode with 5.2; earlier versions do not have it. Opus 4.8 loses it
     // on 2026-11-30.
     for (const model of [
+      "claude-opus-5-6",
+      "claude-sonnet-5-6",
       "claude-opus-4-8",
       "claude-opus-4-7",
       "claude-opus-4-6",

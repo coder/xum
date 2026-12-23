@@ -33,6 +33,7 @@ import {
   getContextBoundaryKind,
 } from "@/common/utils/messages/compactionBoundary";
 import { isPlainObject } from "@/common/utils/isPlainObject";
+import { isMCPErrorResult } from "@/common/utils/tools/mcpErrorResult";
 import { isRefusalFinishReason } from "@/common/utils/messages/refusalFinishReason";
 import { getAuthenticPlanReviewRecord } from "@/common/utils/planReview/planReviewEnvelope";
 import { isDynamicToolPart, type DynamicToolPart } from "@/common/types/toolParts";
@@ -49,7 +50,8 @@ export function hasSuccessResult(result: unknown): boolean {
 
 /**
  * Check if a tool result indicates failure.
- * Handles both explicit failure ({ success: false }) and implicit failure ({ error: "..." })
+ * Handles explicit failure ({ success: false }), implicit failure ({ error: "..." }) and MCP
+ * error results, which carry no success marker.
  */
 export function hasFailureResult(result: unknown): boolean {
   if (typeof result !== "object" || result === null) return false;
@@ -57,7 +59,7 @@ export function hasFailureResult(result: unknown): boolean {
   if ("success" in result && result.success === false) return true;
   // Implicit failure - error field present
   if ("error" in result && result.error) return true;
-  return false;
+  return isMCPErrorResult(result);
 }
 
 /**
@@ -168,6 +170,8 @@ export interface BuildDisplayedMessagesForMessageOptions {
   hasActiveStream: boolean;
   streamIsReplay?: boolean;
   isContextBoundaryMessage: (message: MuxMessage) => boolean;
+  /** Bash-only: the `xum tool` calls a tool call of this message made (they have no part). */
+  bridgeCallsOf?: (toolCallId: string) => NestedToolCalls | undefined;
 }
 
 type ToolDisplayStatus = Extract<DisplayedMessage, { type: "tool" }>["status"];
@@ -581,74 +585,6 @@ function getToolDisplayStatus(part: DynamicToolPart, isPartial: boolean): ToolDi
   return "pending";
 }
 
-function getObjectField(value: unknown, field: string): unknown {
-  return typeof value === "object" && value !== null
-    ? (value as Record<string, unknown>)[field]
-    : undefined;
-}
-
-function reconstructCodeExecutionNestedCalls(part: DynamicToolPart): NestedToolCalls | undefined {
-  if (part.toolName !== "code_execution" || part.state !== "output-available") {
-    return undefined;
-  }
-
-  const toolCalls = getObjectField(part.output, "toolCalls");
-  if (!Array.isArray(toolCalls)) {
-    return undefined;
-  }
-
-  const nestedCalls: NestedToolCalls = [];
-  for (const [idx, toolCall] of toolCalls.entries()) {
-    if (typeof toolCall !== "object" || toolCall === null) {
-      continue;
-    }
-    const record = toolCall as Record<string, unknown>;
-    if (typeof record.toolName !== "string" || typeof record.duration_ms !== "number") {
-      continue;
-    }
-
-    const output =
-      record.result ??
-      (typeof record.error === "string"
-        ? // success:false matches the failure shape tool cards and
-          // isFailedToolOutput already understand, so the error stays
-          // visible (e.g. bash's ErrorBox) after reload.
-          { success: false, error: record.error }
-        : undefined);
-    // RLM kernel-mode compact record (r12): the full nested result never
-    // persists in the tool output, so degraded detail after reload is expected
-    // (live streaming keeps full detail via part.nestedCalls, which takes
-    // precedence). Failure travels out-of-band via `failed` instead of a
-    // synthetic output shape, so a real tool result can never be mistaken
-    // for a reconstruction stand-in.
-    const kernelFailure = output === undefined && record.ok === false;
-
-    nestedCalls.push({
-      toolCallId: `${part.toolCallId}-nested-${idx}`,
-      toolName: record.toolName,
-      input: record.args,
-      output,
-      ...(kernelFailure ? { failed: true } : {}),
-      // Compaction deliberately omits results. Reuse the neutral redacted state
-      // instead of making communication cards report a missing-result failure.
-      // ok:true only means the tool ran, not that a message was delivered.
-      state:
-        output === undefined &&
-        typeof record.ok === "boolean" &&
-        (record.toolName === "task_send_message" || record.toolName === "agent_report")
-          ? "output-redacted"
-          : "output-available",
-      timestamp: part.timestamp,
-    });
-  }
-
-  return nestedCalls.length > 0 ? nestedCalls : undefined;
-}
-
-function getNestedCallsForDisplay(part: DynamicToolPart): NestedToolCalls | undefined {
-  return part.nestedCalls ?? reconstructCodeExecutionNestedCalls(part);
-}
-
 function appendToolRows(
   displayedMessages: DisplayedMessage[],
   options: {
@@ -659,11 +595,12 @@ function appendToolRows(
     isPartial: boolean;
     isLastPartOfMessage: boolean;
     baseTimestamp?: number;
+    bridgeCallsOf?: (toolCallId: string) => NestedToolCalls | undefined;
   }
 ): void {
   const { message, part } = options;
   const status = getToolDisplayStatus(part, options.isPartial);
-  const nestedCalls = getNestedCallsForDisplay(part);
+  const nestedCalls = part.nestedCalls ?? options.bridgeCallsOf?.(part.toolCallId);
   displayedMessages.push({
     type: "tool",
     id: `${message.id}-${options.partIndex}`,
@@ -777,6 +714,7 @@ function buildAssistantDisplayedMessages(options: {
   hasActiveStream: boolean;
   streamIsReplay?: boolean;
   isContextBoundaryMessage: (message: MuxMessage) => boolean;
+  bridgeCallsOf?: (toolCallId: string) => NestedToolCalls | undefined;
 }): DisplayedMessage[] {
   const {
     message,
@@ -839,6 +777,7 @@ function buildAssistantDisplayedMessages(options: {
         isPartial,
         isLastPartOfMessage: isLastPart,
         baseTimestamp,
+        bridgeCallsOf: options.bridgeCallsOf,
       });
     }
   });
@@ -883,6 +822,7 @@ export function buildDisplayedMessagesForMessage(
       hasActiveStream,
       streamIsReplay: options.streamIsReplay,
       isContextBoundaryMessage: options.isContextBoundaryMessage,
+      bridgeCallsOf: options.bridgeCallsOf,
     });
   }
 

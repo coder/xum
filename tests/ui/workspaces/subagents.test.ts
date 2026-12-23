@@ -1,12 +1,11 @@
 /**
- * UI integration tests for sub-agent completed-child expansion behavior.
+ * UI integration tests for sub-agent rows in the workspace sidebar.
  *
  * Validates that:
- * - Completed child sub-agents (taskStatus=reported) are hidden by default.
+ * - A workspace starts folded, and its menu and arrow show its sub-agents.
+ * - Ended sub-agents stay behind a "N finished" line.
  * - Double-clicking any workspace row enters rename mode.
- * - The overflow menu exposes Show/Hide sub-agent actions.
- * - Keyboard users can still expand/collapse completed children from the row.
- * - Expanded chevron indicators render only when the status dot is hidden.
+ * - Connectors animate for running sub-agents, through nested levels too.
  */
 
 import "../dom";
@@ -29,7 +28,7 @@ import {
 import { detectDefaultTrunkBranch } from "@/node/git";
 import { HistoryService } from "@/node/services/historyService";
 import { createMuxMessage } from "@/common/types/message";
-import { getWorkspaceLastReadKey } from "@/common/constants/storage";
+import { EXPANDED_SUB_AGENTS_KEY, getWorkspaceLastReadKey } from "@/common/constants/storage";
 import type { FrontendWorkspaceMetadata } from "@/common/types/workspace";
 import { updatePersistedState } from "@/browser/hooks/usePersistedState";
 
@@ -52,6 +51,14 @@ function getSubagentConnector(container: HTMLElement, workspaceId: string): HTML
     }
   }
   return null;
+}
+
+/** Rows start folded: opens these before the first render. */
+function unfoldRows(...workspaces: FrontendWorkspaceMetadata[]): void {
+  updatePersistedState(
+    EXPANDED_SUB_AGENTS_KEY,
+    Object.fromEntries(workspaces.map((workspace) => [workspace.id, true]))
+  );
 }
 
 async function findWorkspaceActionsButton(params: {
@@ -173,12 +180,12 @@ async function createSubagentSidebarHarness(): Promise<SubagentSidebarHarness> {
   }
 }
 
-describe("Workspace sidebar completed sub-agent expansion (UI)", () => {
+describe("Workspace sidebar sub-agent rows (UI)", () => {
   beforeAll(async () => {
     await preloadTestModules();
   });
 
-  test("double-click renames parent rows while inactive sub-agents stay out of the sidebar", async () => {
+  test("a folded workspace shows its sub-agents from its menu, with ended ones behind one line", async () => {
     const harness = await createSubagentSidebarHarness();
     const { env, repoPath } = harness;
 
@@ -209,17 +216,6 @@ describe("Workspace sidebar completed sub-agent expansion (UI)", () => {
       });
 
       const renderedView = await harness.render(parentWorkspace);
-      await waitFor(
-        () => {
-          if (!getWorkspaceRow(renderedView.container, activeChild.id)) {
-            throw new Error("Expected active child to be visible");
-          }
-        },
-        { timeout: 10_000 }
-      );
-      expect(getWorkspaceRow(renderedView.container, interruptedChild.id)).toBeNull();
-      expect(getWorkspaceRow(renderedView.container, reportedChild.id)).toBeNull();
-
       const parentDisplayTitle = parentWorkspace.title ?? parentWorkspace.name;
       const parentRow = await waitFor(
         () => {
@@ -229,8 +225,8 @@ describe("Workspace sidebar completed sub-agent expansion (UI)", () => {
         },
         { timeout: 10_000 }
       );
-      expect(parentRow.getAttribute("aria-expanded")).toBeNull();
-      expect(parentRow.getAttribute("aria-keyshortcuts")).toBeNull();
+      expect(parentRow.getAttribute("aria-expanded")).toBe("false");
+      expect(getWorkspaceRow(renderedView.container, activeChild.id)).toBeNull();
 
       fireEvent.doubleClick(parentRow);
       await waitFor(
@@ -252,12 +248,34 @@ describe("Workspace sidebar completed sub-agent expansion (UI)", () => {
         title: parentDisplayTitle,
       });
       fireEvent.click(parentActionsButton);
-      await findMenuItem("Generate new title");
-      const menuLabels = Array.from(document.querySelectorAll("button")).map(
-        (button) => button.textContent ?? ""
+      fireEvent.click(await findMenuItem("Show sub-agents"));
+
+      await waitFor(
+        () => {
+          if (!getWorkspaceRow(renderedView.container, activeChild.id)) {
+            throw new Error("Expected active child to be visible");
+          }
+        },
+        { timeout: 10_000 }
       );
-      expect(menuLabels.some((label) => label.includes("Show sub-agents"))).toBe(false);
-      expect(menuLabels.some((label) => label.includes("Hide sub-agents"))).toBe(false);
+      expect(getWorkspaceRow(renderedView.container, interruptedChild.id)).toBeNull();
+      expect(getWorkspaceRow(renderedView.container, reportedChild.id)).toBeNull();
+
+      const finishedLine = renderedView.container.querySelector(
+        `[data-testid="finished-sub-agents-${parentWorkspace.id}"]`
+      )!;
+      expect(finishedLine.textContent).toBe("2 finished");
+      fireEvent.click(finishedLine);
+      await waitFor(
+        () => {
+          for (const child of [interruptedChild, reportedChild]) {
+            if (!getWorkspaceRow(renderedView.container, child.id)) {
+              throw new Error(`Expected ${child.title} under the finished line`);
+            }
+          }
+        },
+        { timeout: 10_000 }
+      );
     } finally {
       await harness.cleanup();
     }
@@ -276,7 +294,7 @@ describe("Workspace sidebar completed sub-agent expansion (UI)", () => {
         taskStatus: "running",
       });
 
-      const renderedView = await harness.render(parentWorkspace);
+      const renderedView = await harness.render(parentWorkspace, () => unfoldRows(parentWorkspace));
       const openMenuLabels = async (title: string) => {
         fireEvent.click(
           await findWorkspaceActionsButton({ container: renderedView.container, title })
@@ -297,7 +315,7 @@ describe("Workspace sidebar completed sub-agent expansion (UI)", () => {
     }
   }, 90_000);
 
-  test("double-clicking a workspace without completed children still enters rename mode", async () => {
+  test("double-clicking a workspace without sub-agents enters rename mode", async () => {
     const harness = await createSubagentSidebarHarness();
 
     try {
@@ -338,7 +356,7 @@ describe("Workspace sidebar completed sub-agent expansion (UI)", () => {
     }
   }, 90_000);
 
-  test("unread parent rows do not expose expansion for inactive children", async () => {
+  test("an unread workspace with only ended sub-agents starts folded", async () => {
     const harness = await createSubagentSidebarHarness();
     const { env, repoPath } = harness;
 
@@ -383,12 +401,7 @@ describe("Workspace sidebar completed sub-agent expansion (UI)", () => {
       );
 
       expect(getWorkspaceRow(renderedView.container, reportedChild.id)).toBeNull();
-      expect(parentRow.getAttribute("aria-expanded")).toBeNull();
-      expect(
-        parentRow.querySelector(
-          `[data-testid="completed-children-expanded-indicator-${parentWorkspace.id}"]`
-        )
-      ).toBeNull();
+      expect(parentRow.getAttribute("aria-expanded")).toBe("false");
     } finally {
       await harness.cleanup();
     }
@@ -420,7 +433,7 @@ describe("Workspace sidebar completed sub-agent expansion (UI)", () => {
         reportedAt,
       });
 
-      const renderedView = await harness.render(parentWorkspace);
+      const renderedView = await harness.render(parentWorkspace, () => unfoldRows(parentWorkspace));
       await waitFor(
         () => {
           if (!getWorkspaceRow(renderedView.container, activeChild.id)) {
@@ -459,7 +472,7 @@ describe("Workspace sidebar completed sub-agent expansion (UI)", () => {
         taskStatus: "running",
       });
 
-      const renderedView = await harness.render(parentWorkspace);
+      const renderedView = await harness.render(parentWorkspace, () => unfoldRows(parentWorkspace));
 
       await waitFor(
         () => {
@@ -567,7 +580,9 @@ describe("Workspace sidebar completed sub-agent expansion (UI)", () => {
         taskStatus: "queued",
       });
 
-      const renderedView = await harness.render(activeParent);
+      const renderedView = await harness.render(activeParent, () =>
+        unfoldRows(activeParent, activeNestedChild, inactiveParent, inactiveNestedChild)
+      );
 
       await waitFor(
         () => {
@@ -626,7 +641,7 @@ describe("Workspace sidebar completed sub-agent expansion (UI)", () => {
         taskStatus: "queued",
       });
 
-      const renderedView = await harness.render(parentWorkspace);
+      const renderedView = await harness.render(parentWorkspace, () => unfoldRows(parentWorkspace));
 
       // Wait for the queued child row to appear in the sidebar.
       await waitFor(

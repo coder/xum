@@ -14,6 +14,15 @@ struct WorkspaceListTests {
 
     // MARK: Pins and sections
 
+    @Test func pinTimestampsRoundTripTheSortingMillisecond() {
+        let ms = 1_797_094_200_123.0
+        let stamp = XumTimestamp.string(Date(timeIntervalSince1970: ms / 1000))
+        #expect(stamp == "2026-12-12T16:50:00.123Z")
+        #expect(Workspace.ms(stamp) == ms)
+        #expect(Workspace.ms("2026-12-12T16:50:00Z") == ms - 123)
+        #expect(Workspace.ms("invalid") == 0)
+    }
+
     @Test func aPinnedRowIsMarkedExceptOnTheFlatListsAvatarRows() {
         let pinned = Workspace(json: workspaceJSON("p", pinnedAt: "2026-12-01T00:00:00.000Z"))!
         let row = WorkspaceRow(workspace: pinned, activity: nil, attention: nil, selected: false)
@@ -28,7 +37,7 @@ struct WorkspaceListTests {
         let defaults = UserDefaults(suiteName: "test.\(UUID().uuidString)")!
         func list(_ serverID: String) -> WorkspaceListStore {
             let s = WorkspaceListStore(client: APIClient(baseURL: URL(string: "http://10.0.0.1:3000")!, token: "t"), serverID: serverID, defaults: defaults)
-            [workspaceJSON("new", createdAt: ISO8601DateFormatter.xum.string(from: Date())),
+            [workspaceJSON("new", createdAt: XumTimestamp.string(Date())),
              workspaceJSON("old", createdAt: "2020-01-01T00:00:00.000Z"),
              workspaceJSON("other", project: "/p/other", createdAt: "2020-01-01T00:00:00.000Z")]
                 .compactMap(Workspace.init(json:)).forEach(s.upsert)
@@ -96,14 +105,17 @@ struct WorkspaceListTests {
 
     // MARK: Archive
 
-    @Test func preflightAsksOnlyForLossyUntrackedFiles() async throws {
+    @Test func preflightAsksForLossyUntrackedFilesAndRunningSubagents() async throws {
         let server = CallRecorder()
+        let running: JSONValue = [["workspaceId": "s1", "title": "Verifier"]]
         let lossy: JSONValue = ["kind": "confirm-lossy-untracked-files", "paths": ["a.txt"]]
-        server.replies["workspace/preflightArchive"] = ["success": true, "data": lossy]
-        #expect(try await server.actions.preflightArchive("w1") == .lossy(lossy))
+        server.replies["workspace/preflightArchive"] = ["success": true, "data": lossy.setting("runningSubagents", running)]
+        #expect(try await server.actions.preflightArchive("w1") == .init(lossy: lossy, runningSubagents: ["Verifier"]))
+        server.replies["workspace/preflightArchive"] = ["success": true, "data": ["kind": "ready", "runningSubagents": running]]
+        #expect(try await server.actions.preflightArchive("w1") == .init(lossy: nil, runningSubagents: ["Verifier"]))
         server.replies["workspace/preflightArchive"] = ["success": true, "data": ["kind": "ready"]]
         #expect(try await server.actions.preflightArchive("w1") == .ready)
-        #expect(server.bodies("workspace/preflightArchive") == [["workspaceId": "w1"], ["workspaceId": "w1"]])
+        #expect(server.bodies("workspace/preflightArchive") == [["workspaceId": "w1"], ["workspaceId": "w1"], ["workspaceId": "w1"]])
     }
 
     @Test func archiveConfirmationCombinesStreamingAndLossyWarnings() {
@@ -118,6 +130,13 @@ struct WorkspaceListTests {
         #expect(streamingOnly.title.contains("Fix"))
         #expect(streamingOnly.message.components(separatedBy: "\n\n").count == 2)
         #expect(!streamingOnly.message.contains("permanently"))
+    }
+
+    @Test func archiveConfirmationNamesTheRunningSubagents() {
+        let t = ArchiveConfirmText(displayTitle: "Fix", lossy: nil, isStreaming: false, runningSubagents: (1...12).map { "agent \($0)" })
+        #expect(t.title.contains("Fix") && !t.title.contains("streaming"))
+        #expect(t.message.contains("agent 10 (+2 more)"))
+        #expect(!t.message.contains("agent 11"))
     }
 
     @Test func archiveConfirmationListsTenPathsAndCountsTheRest() {
@@ -164,14 +183,102 @@ struct WorkspaceListTests {
 
     // MARK: Filter and inbox
 
-    @Test func filtersMatchStreamingAndWaitingRowsOnly() {
+    @Test func filtersMatchActiveAndWaitingRowsOnly() {
         let w = ws("w")
         let streaming = ["w": activity(recency: 1, streaming: true)]
-        #expect(WorkspaceFilter.running.matches(w, isActive: { streaming[$0]?.streaming == true }, attention: [:]))
-        #expect(!WorkspaceFilter.running.matches(w, isActive: { _ in false }, attention: [:]))
-        #expect(WorkspaceFilter.waitingOnYou.matches(w, isActive: { _ in false }, attention: ["w": .question("?")]))
-        #expect(!WorkspaceFilter.waitingOnYou.matches(w, isActive: { _ in false }, attention: ["w": .error("boom")]))
-        #expect(WorkspaceFilter.all.matches(w, isActive: { _ in false }, attention: [:]))
+        let section = { (id: String) in streaming[id]?.streaming == true ? ActiveSection.running : nil }
+        #expect(WorkspaceFilter.active.matches(w, activeSection: section, attention: [:]))
+        #expect(!WorkspaceFilter.active.matches(w, activeSection: { _ in nil }, attention: [:]))
+        #expect(WorkspaceFilter.waitingOnYou.matches(w, activeSection: { _ in nil }, attention: ["w": .question("?")]))
+        #expect(!WorkspaceFilter.waitingOnYou.matches(w, activeSection: { _ in nil }, attention: ["w": .error("boom")]))
+        #expect(WorkspaceFilter.all.matches(w, activeSection: { _ in nil }, attention: [:]))
+    }
+
+    // MARK: Active filter sections
+
+    private func store(_ ws: [JSONValue]) -> WorkspaceListStore {
+        let s = WorkspaceListStore(client: APIClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"),
+                                   defaults: UserDefaults(suiteName: "test.\(UUID().uuidString)")!)
+        ws.compactMap(Workspace.init(json:)).forEach(s.upsert)
+        return s
+    }
+
+    private func live(_ id: String, _ fields: [String: JSONValue]) -> JSONValue {
+        ["type": "activity", "workspaceId": .string(id), "activity": .object(fields)]
+    }
+
+    @Test func everyActiveWorkspaceLandsInExactlyOneSectionInTheFirstThatApplies() async throws {
+        let s = store([workspaceJSON("run"), workspaceJSON("wf"), workspaceJSON("p"), workspaceJSON("c", parent: "p"),
+                       workspaceJSON("mon"), workspaceJSON("wake"), workspaceJSON("hb", heartbeat: true),
+                       workspaceJSON("both", heartbeat: true), workspaceJSON("idle")])
+        await s.applyActivity(live("run", ["recency": 10, "streaming": true]))
+        await s.applyActivity(live("wf", ["recency": 9, "activeWorkflowRunIds": ["r"]]))
+        await s.applyActivity(live("c", ["recency": 8, "streaming": true]))
+        await s.applyActivity(live("mon", ["recency": 7, "activeBashMonitorCount": 1]))
+        await s.applyActivity(live("wake", ["recency": 6, "activeBashExitWakeCount": 1]))
+        await s.applyActivity(live("both", ["recency": 5, "activeBashMonitorCount": 1]))
+        s.syncRows()
+
+        #expect(s.activeSection("run") == .running)
+        #expect(s.activeSection("wf") == .running)
+        // A parent whose sub-agent works is running, even with nothing of its own.
+        #expect(s.activeSection("p") == .running)
+        #expect(s.activeSection("mon") == .watching)
+        #expect(s.activeSection("wake") == .watching)
+        // First match wins: an armed monitor outranks the workspace's own heartbeat.
+        #expect(s.activeSection("both") == .watching)
+        #expect(s.activeSection("hb") == .scheduled)
+        #expect(s.activeSection("idle") == nil)
+        #expect(s.isActiveWorkspace("idle") == false)
+
+        let active = ActiveSection.allCases.flatMap { s.activeRows($0).map(\.id) }
+        #expect(active.count == Set(active).count)
+        #expect(active.contains("p") && active.contains("c") == false)
+        #expect(s.activeCount == 7)
+        #expect(s.summary.active == 7)
+    }
+
+    @Test func aSubAgentFinishingMovesItsHeartbeatParentFromRunningToScheduled() async throws {
+        let s = store([workspaceJSON("p", heartbeat: true), workspaceJSON("c", parent: "p")])
+        await s.applyActivity(live("c", ["recency": 1, "streaming": true]))
+        s.syncRows()
+        #expect(s.activeSection("p") == .running)
+
+        // The section map is the Active layout's input: its change alone must re-render it.
+        final class Box: @unchecked Sendable { nonisolated(unsafe) var fired = false }
+        let box = Box()
+        withObservationTracking { _ = s.activeSectionById } onChange: { box.fired = true }
+        await s.applyActivity(live("c", ["recency": 2, "streaming": false]))
+        s.syncRows()
+        #expect(s.activeSection("p") == .scheduled)
+        #expect(s.summary.active == 1)
+        #expect(box.fired)
+    }
+
+    @Test func theActiveSectionsPutPinnedRowsFirstThenFollowTheAllListsOrder() async throws {
+        let s = store([workspaceJSON("pinnedOld", pinnedAt: "2030-01-01T00:00:00.000Z"),
+                       workspaceJSON("newMon"), workspaceJSON("oldMon"),
+                       workspaceJSON("hbOld", heartbeat: true), workspaceJSON("hbNew", pinnedAt: "2030-01-02T00:00:00.000Z", heartbeat: true)])
+        await s.applyActivity(live("pinnedOld", ["recency": 1, "activeBashMonitorCount": 1]))
+        await s.applyActivity(live("newMon", ["recency": 100, "activeBashMonitorCount": 1]))
+        await s.applyActivity(live("oldMon", ["recency": 2, "activeBashMonitorCount": 1]))
+        await s.applyActivity(live("hbOld", ["recency": 3]))
+        await s.applyActivity(live("hbNew", ["recency": 50]))
+        s.syncRows()
+
+        #expect(s.activeRows(.watching).map(\.id) == ["pinnedOld", "newMon", "oldMon"])
+        #expect(s.activeRows(.scheduled).map(\.id) == ["hbNew", "hbOld"])
+        #expect(s.activeRows(.running).isEmpty)
+    }
+
+    @Test func theActiveFilterShowsEveryRowsProjectWhateverTheGroupingIs() throws {
+        let s = store([workspaceJSON("w", project: "/p/app")])
+        let w = try #require(s.workspace("w"))
+        #expect(s.badge(w) == nil)
+        #expect(s.activeBadge(w) != nil)
+        s.preferences.flat = true
+        #expect(s.badge(w) != nil)
+        #expect(s.activeBadge(w) != nil)
     }
 
     @Test func inboxSortsRowsIntoWaitingStoppedAndFinished() {

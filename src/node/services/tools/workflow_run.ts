@@ -1,8 +1,10 @@
 import { tool } from "ai";
+import type { z } from "zod";
 import { nodeClock } from "@/node/utils/hostClock";
 
 import type { ToolConfiguration, ToolFactory } from "@/common/utils/tools/tools";
 import {
+  BashOnlyWorkflowRunToolArgsSchema,
   COMPLETED_REPORT_REFETCH_NOTE,
   WorkflowRunToolResultSchema,
   TOOL_DEFINITIONS,
@@ -10,8 +12,11 @@ import {
 import { WorkflowRunRecordSchema } from "@/common/orpc/schemas";
 import { isActiveWorkflowRunStatus, type WorkflowRunRecord } from "@/common/types/workflow";
 import { getErrorMessage } from "@/common/utils/errors";
+import { capWorkflowResultForModel } from "@/common/utils/workflowRunMessages";
 import {
   emitWorkflowRunAttachedEvent,
+  foregroundWorkflowOptions,
+  markWorkflowDelivered,
   parseToolResult,
   recordBackgroundWorkflowRunReference,
   requireWorkspaceId,
@@ -20,6 +25,8 @@ import type { ResolvedWorkflowScript } from "@/node/services/workflows/workflowS
 import { describeFailedWorkflowRunRecovery } from "@/common/utils/workflowRetryEligibility";
 import { resolveToolWorkflowScript } from "./workflowScriptInput";
 import type { Runtime } from "@/node/runtime/Runtime";
+import { log } from "@/node/services/log";
+import { bridgedBashCallOf, bridgedCallOf } from "@/node/services/xumToolBridge/bridgedCall";
 
 function requireWorkflowService(config: ToolConfiguration) {
   if (!config.workflowService) {
@@ -213,14 +220,79 @@ function workflowRunRecoveryNote(run: WorkflowRunRecord, error: unknown): string
   return `${opening}; ${statusGuidance[run.status]}. Do not start another copy.`;
 }
 
+/**
+ * The durable run a launch created before it failed, for the recovery result; the failure itself
+ * when no run was created or the run cannot be read.
+ */
+async function durableRunOfFailedLaunch(
+  workflowService: ReturnType<typeof requireWorkflowService>,
+  workspaceId: string,
+  createdRunId: string | null,
+  error: unknown
+): Promise<WorkflowRunRecord> {
+  if (createdRunId == null) {
+    throw error;
+  }
+  if (workflowService.getRun == null) {
+    throw new Error(
+      `${getErrorMessage(error)} (workflow_run created durable run ${createdRunId} before failing)`
+    );
+  }
+
+  const durableRun = await workflowService.getRun({ workspaceId, runId: createdRunId });
+  const parsedRun = WorkflowRunRecordSchema.safeParse(durableRun);
+  if (!parsedRun.success) {
+    throw new Error(
+      `${getErrorMessage(error)} (workflow_run created durable run ${createdRunId}, but the run could not be fetched or parsed)`
+    );
+  }
+  return parsedRun.data;
+}
+
+/**
+ * A bridged run's end went to its CLI process, which printed the result: the end owes the parent
+ * no wake (a notify_on_terminal run's end is otherwise delivered as one).
+ */
+async function settleBridgedRunAttention(
+  config: ToolConfiguration,
+  workspaceId: string,
+  record: unknown
+): Promise<void> {
+  const parsed = WorkflowRunRecordSchema.safeParse(record);
+  if (!parsed.success) return;
+  const run = parsed.data;
+  await markWorkflowDelivered(config, workspaceId, run).catch((error: unknown) => {
+    log.warn("[workflow_run] could not settle a bridged run's terminal attention", {
+      runId: run.id,
+      error: getErrorMessage(error),
+    });
+  });
+}
+
+/** Either schema's input: a bash-only call has no run_in_background, so it runs in the foreground. */
+type WorkflowRunToolArgs = z.output<typeof BashOnlyWorkflowRunToolArgsSchema> & {
+  run_in_background?: boolean | null;
+};
+
+function workflowRunInputSchema(
+  config: ToolConfiguration
+): typeof BashOnlyWorkflowRunToolArgsSchema | typeof TOOL_DEFINITIONS.workflow_run.schema {
+  return config.bashVariant === "bashOnly"
+    ? BashOnlyWorkflowRunToolArgsSchema
+    : TOOL_DEFINITIONS.workflow_run.schema;
+}
+
 export const createWorkflowRunTool: ToolFactory = (config: ToolConfiguration) => {
   return tool({
     description: TOOL_DEFINITIONS.workflow_run.description,
-    inputSchema: TOOL_DEFINITIONS.workflow_run.schema,
-    execute: async (args, options): Promise<unknown> => {
+    inputSchema: workflowRunInputSchema(config),
+    execute: async (args: WorkflowRunToolArgs, options): Promise<unknown> => {
       const workspaceId = requireWorkspaceId(config, "workflow_run");
       const workflowService = requireWorkflowService(config);
       const toolCallId = options.toolCallId;
+      // `xum tool workflow_run` (bash-only): blocks until the run ends; the CLI process dying aborts
+      // the call, and the abort interrupts the run.
+      const bridged = bridgedCallOf(options);
 
       const script = await resolveToolWorkflowScript(config, args);
       // Duplicate guard: a retried or replayed turn must not mint a second active run of the
@@ -255,6 +327,7 @@ export const createWorkflowRunTool: ToolFactory = (config: ToolConfiguration) =>
           createdRun.id = event.runId;
           // The run record is durable now, so a concurrent duplicate launch will see it.
           releaseAdmission?.();
+          await bridged?.started({ kind: "workflow_run", runId: event.runId });
           // Provenance must be durable BEFORE the runner starts: a fast background run (or a
           // process exit mid-dispatch) can reach terminal state before any post-dispatch
           // write, and a terminal wake with no sidecar reference is permanently superseded.
@@ -267,6 +340,7 @@ export const createWorkflowRunTool: ToolFactory = (config: ToolConfiguration) =>
             config,
             workspaceId,
             toolCallId,
+            bashCall: bridgedBashCallOf(options),
             runId: event.runId,
             run: event.run,
           });
@@ -284,28 +358,16 @@ export const createWorkflowRunTool: ToolFactory = (config: ToolConfiguration) =>
               })
             : await requireForegroundWorkflowStart(workflowService)({
                 ...startInput,
-                ...(options.abortSignal != null ? { abortSignal: options.abortSignal } : {}),
+                ...foregroundWorkflowOptions(options.abortSignal, bridged),
               });
       } catch (error: unknown) {
-        const createdRunId = createdRun.id;
-        if (createdRunId == null) {
-          throw error;
-        }
-        if (workflowService.getRun == null) {
-          throw new Error(
-            `${getErrorMessage(error)} (workflow_run created durable run ${createdRunId} before failing)`
-          );
-        }
-
-        const durableRun = await workflowService.getRun({ workspaceId, runId: createdRunId });
-        const parsedRun = WorkflowRunRecordSchema.safeParse(durableRun);
-        if (!parsedRun.success) {
-          throw new Error(
-            `${getErrorMessage(error)} (workflow_run created durable run ${createdRunId}, but the run could not be fetched or parsed)`
-          );
-        }
-
-        const run = parsedRun.data;
+        const run = await durableRunOfFailedLaunch(
+          workflowService,
+          workspaceId,
+          createdRun.id,
+          error
+        );
+        if (bridged != null) await settleBridgedRunAttention(config, workspaceId, run);
         if (isAwaitableRecoveredWorkflowStatus(run.status)) {
           await recordBackgroundWorkflowRunReference(config, run.id, invocationStartedAtMs);
         }
@@ -334,13 +396,14 @@ export const createWorkflowRunTool: ToolFactory = (config: ToolConfiguration) =>
       }
 
       const run = await workflowService.getRun?.({ workspaceId, runId: result.runId });
+      if (bridged != null) await settleBridgedRunAttention(config, workspaceId, run);
 
       return parseToolResult(
         WorkflowRunToolResultSchema,
         {
           status: result.status,
           runId: result.runId,
-          result: result.result,
+          result: capWorkflowResultForModel(result.runId, result.result),
           ...(run != null ? { run } : {}),
           ...(result.status === "completed" ? { note: COMPLETED_REPORT_REFETCH_NOTE } : {}),
         },

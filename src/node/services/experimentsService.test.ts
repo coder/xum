@@ -108,16 +108,16 @@ describe("ExperimentsService", () => {
     const { telemetryService } = createTelemetryService();
     const service = new ExperimentsService({ telemetryService, xumHome: tempDir });
     const sibling = new ExperimentsService({ telemetryService, xumHome: tempDir });
-    const ptc = EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING;
+    const memory = EXPERIMENT_IDS.MEMORY;
     await service.getEnabledStates();
     const listener = mock(() => undefined);
     service.onChange(listener);
 
-    await sibling.setOverride(ptc, true);
+    await sibling.setOverride(memory, true);
     // Concurrent reads adopt the write once, and a read that adopts nothing new stays quiet.
     const reads = await Promise.all([service.getEnabledStates(), service.getEnabledStates()]);
-    expect(reads.map((states) => states[ptc])).toEqual([true, true]);
-    expect((await service.getEnabledStates())[ptc]).toBe(true);
+    expect(reads.map((states) => states[memory])).toEqual([true, true]);
+    expect((await service.getEnabledStates())[memory]).toBe(true);
     expect(listener).toHaveBeenCalledTimes(1);
   });
 
@@ -178,11 +178,11 @@ describe("ExperimentsService", () => {
     const service = new ExperimentsService({ telemetryService, xumHome: tempDir });
     await service.initialize();
 
-    expect(service.isExperimentEnabled(EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING)).toBe(false);
+    expect(service.isExperimentEnabled(EXPERIMENT_IDS.MEMORY)).toBe(false);
 
-    await service.setOverride(EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING, true);
+    await service.setOverride(EXPERIMENT_IDS.MEMORY, true);
 
-    expect(service.isExperimentEnabled(EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING)).toBe(true);
+    expect(service.isExperimentEnabled(EXPERIMENT_IDS.MEMORY)).toBe(true);
   });
 
   test("overrides survive a restart and re-apply their telemetry variant", async () => {
@@ -283,13 +283,17 @@ describe("ExperimentsService", () => {
     expect(service.isExperimentEnabled(EXPERIMENT_IDS.MEMORY)).toBe(false);
   });
 
-  test("unknown ids, including the legacy exclusive key, are ignored and dropped on write", async () => {
+  test("unknown and retired ids are ignored and dropped on write", async () => {
     await fs.writeFile(
       path.join(tempDir, OVERRIDES_FILE),
       JSON.stringify({
         version: 1,
         experiments: {},
-        overrides: { "programmatic-tool-calling-exclusive": true, "advisor-tool": true },
+        overrides: {
+          "programmatic-tool-calling": true,
+          "programmatic-tool-calling-exclusive": true,
+          "advisor-tool": true,
+        },
       }),
       "utf-8"
     );
@@ -297,12 +301,12 @@ describe("ExperimentsService", () => {
     const { telemetryService } = createTelemetryService();
     const service = new ExperimentsService({ telemetryService, xumHome: tempDir });
     await service.initialize();
-    expect(service.isExperimentEnabled(EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING)).toBe(false);
+    expect(Object.keys(await service.getEnabledStates())).not.toContain(
+      "programmatic-tool-calling"
+    );
 
-    await service.setOverride(EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING, true);
-    expect((await readOverridesFile()).overrides).toEqual({
-      [EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING]: true,
-    });
+    await service.setOverride(EXPERIMENT_IDS.MEMORY, true);
+    expect((await readOverridesFile()).overrides).toEqual({ [EXPERIMENT_IDS.MEMORY]: true });
   });
 
   test("a client with empty local state does not clear overrides it never knew about", async () => {

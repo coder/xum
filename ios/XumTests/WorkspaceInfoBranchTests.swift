@@ -93,10 +93,13 @@ struct WorkspaceInfoBranchTests {
         let server = Server()
         let s = store(server)
         await WorkspaceInfoView.refresh(.stats, visible: WorkspaceInfoView.visibleTabs(memoryOn: false), store: s, consolidationOn: false)
-        #expect(!server.procedures.contains("workspace/executeBash"))
+        #expect(server.bodies.isEmpty)
+        #expect(s.branchIsGit == nil && s.branch == nil)
         await s.openBranchPicker()
         #expect(server.procedures.filter { $0 == "workspace/executeBash" }.count == 4)
         #expect(!server.procedures.contains("workspace/getRuntimeStatuses"))
+        #expect(s.branchIsGit == true)
+        #expect(server.bodies.filter { ($0["script"] as? String)?.contains("is-inside-work-tree") == true }.count == 1)
         #expect(s.branch == "main")
     }
 
@@ -182,16 +185,11 @@ struct WorkspaceInfoBranchTests {
         // The web's contains("") is false with Foundation, so an empty needle filtered
         // everything out: the picker opened on "No matching branches" / "No branches".
         // One rule for header and rows: an empty needle matches every branch.
-        let empty: String = ""
-        let locals = s.localBranches.filter(matches(s, needle: empty))
+        let matches = WorkspaceInfoStore.matchesBranchFilter("")
+        let locals = s.localBranches.filter(matches)
         #expect(locals == ["feature/a", "main", "rate-limit-v2"])
-        let remote = (s.remoteBranches["origin"] ?? []).filter(matches(s, needle: empty))
+        let remote = (s.remoteBranches["origin"] ?? []).filter(matches)
         #expect(remote == ["origin/main", "origin/feature/b"])
-    }
-
-    /// Mirror of the picker's row filter, called through the same helper the view uses.
-    private func matches(_ s: WorkspaceInfoStore, needle: String) -> (String) -> Bool {
-        WorkspaceInfoStore.matchesBranchFilter(needle)
     }
 
     @Test func openingThePickerClearsAPreviousCheckoutError() async throws {
@@ -206,37 +204,10 @@ struct WorkspaceInfoBranchTests {
         #expect(s.branch == "main")
     }
 
-    /// The Stats tab's refresh runs no branch probe: opening Workspace Info must not wake a stopped
-    /// container runtime (executeBash calls ensureReady), so the Branch row keeps the workspace's
-    /// metadata name until the picker is explicitly opened, which is what runs the web's commands.
-    @Test func aStatsRefreshRunsNoExecuteBashCallAndKeepsTheMetadataName() async throws {
-        let server = Server()
-        let s = store(server)
-        await s.loadUsage()
-        await s.loadPostCompaction()
-        #expect(server.bodies.isEmpty)
-        #expect(s.branchIsGit == nil)
-        #expect(s.branch == nil)
-    }
-
-    @Test func openingThePickerRunsTheWebProbeAndCommands() async throws {
-        let server = Server()
-        let s = store(server)
-        await s.openBranchPicker()
-        #expect(s.branchIsGit == true)
-        #expect(s.branch == "main")
-        let probe = server.bodies.filter { (($0["script"] as? String)?.contains("is-inside-work-tree")) == true }
-        #expect(probe.count == 1)
-    }
-
     @Test func aMissingSuccessFieldIsNotASuccessfulCommand() async throws {
-        final class OddServer: @unchecked Sendable {
-            func reply(_ req: URLRequest) async throws -> (Data, URLResponse) {
-                let out = try JSONSerialization.data(withJSONObject: ["output": "true\n"])
-                return (out, HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
-            }
-        }
-        let client = APIClient(baseURL: URL(string: "http://127.0.0.1:9/")!, credential: nil, transport: HTTPTransport { try await OddServer().reply($0) })
+        let client = APIClient(baseURL: URL(string: "http://127.0.0.1:9/")!, credential: nil, transport: HTTPTransport { req in
+            (Data(#"{"output":"true\n"}"#.utf8), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        })
         let s = WorkspaceInfoStore(workspaceId: "w", client: client)
         await s.loadBranches()
         #expect(s.branchIsGit == nil)
@@ -266,7 +237,6 @@ struct WorkspaceInfoBranchTests {
         await s.loadBranches()
         await s.loadRemoteBranches("origin")
         #expect(s.remoteBranches["origin"] == ["origin/main", "origin/feature/b"])
-        #expect(s.remotesFetched("origin") == true)
         // An already fetched remote is not refetched while the picker stays open.
         await s.loadRemoteBranches("origin")
         #expect(server.bodies.filter { (($0["args"] as? [Any])?.first as? String) == "for-each-ref" }.count == 1)

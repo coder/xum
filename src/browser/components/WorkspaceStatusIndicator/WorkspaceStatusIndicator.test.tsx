@@ -25,6 +25,7 @@ function mockSidebarState(
     agentStatus: undefined,
     activeWorkflowRunCount: 0,
     activeBashMonitorCount: 0,
+    activeBashExitWakeCount: 0,
     terminalActiveCount: 0,
     terminalSessionCount: 0,
     ...overrides,
@@ -148,6 +149,7 @@ describe("WorkspaceStatusIndicator", () => {
       agentStatus: undefined,
       activeWorkflowRunCount: 0,
       activeBashMonitorCount: 0,
+      activeBashExitWakeCount: 0,
       terminalActiveCount: 0,
       terminalSessionCount: 0,
     };
@@ -208,6 +210,7 @@ describe("WorkspaceStatusIndicator", () => {
       agentStatus: undefined,
       activeWorkflowRunCount: 0,
       activeBashMonitorCount: 0,
+      activeBashExitWakeCount: 0,
       terminalActiveCount: 0,
       terminalSessionCount: 0,
     };

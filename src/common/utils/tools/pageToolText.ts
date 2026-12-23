@@ -1,5 +1,6 @@
 import { TOOL_TEXT_PAGE_MAX_CHARS } from "@/common/constants/toolLimits";
 import assert from "@/common/utils/assert";
+import { shellQuote } from "@/common/utils/shell";
 
 export interface ToolTextPage {
   text: string;
@@ -76,11 +77,14 @@ export function pageToolTextForResult(
 export function pageTaskReportForResult(
   taskId: string,
   reportMarkdown: string,
-  offsetChars: number | null | undefined
+  offsetChars: number | null | undefined,
+  jobsOnly = false
 ): ToolTextPage & { note?: string } {
   return pageToolTextForResult(
     reportMarkdown,
     offsetChars,
-    `task_await(task_ids: ["${taskId}"], timeout_secs: 0, offset_chars: <offset>)`
+    jobsOnly
+      ? `xum tool job_await --job_ids ${shellQuote(taskId)} --timeout_secs 0 --offset_chars <offset>`
+      : `task_await(task_ids: ["${taskId}"], timeout_secs: 0, offset_chars: <offset>)`
   );
 }

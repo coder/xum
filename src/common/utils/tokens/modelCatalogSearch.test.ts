@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { KNOWN_MODELS } from "@/common/constants/knownModels";
+import { DEFAULT_MODEL, KNOWN_MODELS, MODEL_ABBREVIATIONS } from "@/common/constants/knownModels";
 import { isValidProvider } from "@/common/constants/providers";
+import { getThinkingPolicyForModel } from "@/common/utils/thinking/policy";
 import { listModelCatalogIds } from "./modelCatalog";
 import { searchModelCatalog } from "./modelCatalogSearch";
 import { getModelStats } from "./modelStats";
@@ -22,6 +23,33 @@ describe("searchModelCatalog", () => {
         [true, known.providerModelId],
       ]);
     }
+  });
+
+  // The iOS app is not built with this registry: this reply is how a new model reaches it.
+  test("describes only the built-ins, each with its thinking levels and aliases", () => {
+    const { models, defaultModel } = searchModelCatalog({ builtIn: true });
+    expect(models.map((model) => model.id).sort()).toEqual(
+      Object.values(KNOWN_MODELS)
+        .map((model) => model.id)
+        .sort()
+    );
+    expect(defaultModel).toBe(DEFAULT_MODEL);
+    for (const model of models) {
+      expect(model.thinkingLevels).toEqual([...getThinkingPolicyForModel(model.id)]);
+      for (const alias of model.aliases ?? []) expect(MODEL_ABBREVIATIONS[alias]).toBe(model.id);
+    }
+    expect(models.flatMap((model) => model.aliases ?? []).sort()).toEqual(
+      Object.keys(MODEL_ABBREVIATIONS).sort()
+    );
+  });
+
+  test.each(["opus", "sonnet"])("offers %s 5.6 first and keeps 5.5 addable", (tier) => {
+    const { models } = searchModelCatalog({ query: tier, provider: "anthropic" });
+    expect(models[0]).toMatchObject({ id: `anthropic:claude-${tier}-5-6`, builtIn: true });
+    expect(models.find((entry) => entry.id === `anthropic:claude-${tier}-5-5`)).toMatchObject({
+      builtIn: false,
+      contextWindowTokens: 1_000_000,
+    });
   });
 
   test("every token must match; provider display names and aliases count", () => {

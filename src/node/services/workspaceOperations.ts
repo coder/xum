@@ -2,6 +2,7 @@ import { ORPCError } from "@orpc/server";
 import type { z } from "zod";
 import type * as schemas from "@/common/orpc/schemas";
 import type { ORPCContext } from "@/node/orpc/context";
+import { getErrorMessage } from "@/common/utils/errors";
 import { EXPERIMENT_IDS } from "@/common/constants/experiments";
 import type { RuntimeConfig } from "@/common/types/runtime";
 import type { ProjectRef } from "@/common/types/workspace";
@@ -75,6 +76,21 @@ export async function getWorkspacePlanContent(context: ORPCContext, workspaceId:
   return result.exists
     ? { success: true as const, data: { content: result.content, path: result.path } }
     : { success: false as const, error: "Plan file not found at " + result.path };
+}
+
+/** The watchers list's Stop. */
+export async function stopWatcher(context: ORPCContext, workspaceId: string, name: string) {
+  // The ID names a session dir: only a known workspace's.
+  if (context.config.findWorkspace(workspaceId) == null) {
+    return { success: false as const, error: `Unknown workspace "${workspaceId}"` };
+  }
+  try {
+    return (await context.workspaceService.durableWatchers.stop(workspaceId, name))
+      ? { success: true as const, data: undefined }
+      : { success: false as const, error: `No watcher named "${name}"` };
+  } catch (error) {
+    return { success: false as const, error: getErrorMessage(error) };
+  }
 }
 
 export async function getBackgroundBashOutput(
@@ -275,7 +291,10 @@ export async function sendWorkspaceMessage(
   const result = await context.workspaceService.sendMessage(
     input.workspaceId,
     input.message,
-    input.options
+    input.options,
+    // The user chose this send's agent: its turn runs with that agent's tools, and the sends
+    // that follow from it automatically run within them (launchToolPolicy.ts).
+    { launchesTurn: true }
   );
   return result.success
     ? {

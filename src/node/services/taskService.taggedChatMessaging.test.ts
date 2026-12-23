@@ -195,18 +195,23 @@ describe("TaskService tagged-chat messaging", () => {
   test("a malformed blank parent marker cannot promote a child entry into a tagged root", async () => {
     const { config } = await setup();
     await updateWorkspace(config, "child", { parentWorkspaceId: "" });
-    const { workspaceService, sendMessage } = createWorkspaceServiceMocks();
+    const { workspaceService } = createWorkspaceServiceMocks();
     const { taskService } = createTaskServiceHarness(config, { workspaceService });
     expect(taskService.listTaskTreeAgents("alpha").relatedChats ?? []).not.toContainEqual(
       expect.objectContaining({ workspaceId: "child" })
     );
-    expect(await taskService.sendAgentTreeMessage("alpha", "child", "not a root")).toEqual(
-      Err({ code: "not_found" })
-    );
+    // The row still names alpha as its creator, so it stays in alpha's creator tree: alpha reaches
+    // it as a descendant, and no chat sharing its copied tag reaches it as a root.
+    expect(await taskService.sendAgentTreeMessage("alpha", "child", "a descendant")).toMatchObject({
+      success: true,
+      data: { relation: "target_descendant" },
+    });
+    expect(await taskService.sendAgentTreeMessage("beta", "child", "not a root")).toMatchObject({
+      success: false,
+    });
     expect(await taskService.sendAgentTreeMessage("child", "beta", "not a root")).toMatchObject({
       success: false,
     });
-    expect(sendMessage).not.toHaveBeenCalled();
   });
 
   test("changing either tag fences already queued tagged dispatch", async () => {

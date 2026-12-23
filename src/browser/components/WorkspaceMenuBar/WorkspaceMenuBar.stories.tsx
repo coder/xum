@@ -10,6 +10,7 @@ import {
   selectWorkspace,
 } from "@/browser/stories/helpers/uiState";
 import { createMockORPCClient } from "@/browser/stories/mocks/orpc";
+import { waitForModalLayer } from "@/browser/stories/storyPlayHelpers";
 import { SCRATCH_PROJECT_CONFIG_KEY, SCRATCH_SIDEBAR_SECTION_ID } from "@/common/constants/scratch";
 import { createWorkspace, groupWorkspacesByProject } from "@/browser/stories/mocks/workspaces";
 
@@ -141,6 +142,31 @@ function PhoneWidthDecorator(Story: ComponentType) {
   );
 }
 
+function createArchiveClient() {
+  const workspace = createWorkspace({
+    id: "archiving-1",
+    name: "feature/long-branch-name-that-truncates-on-phones",
+    projectName: "mux",
+    createdAt: "2023-11-14T22:13:20.000Z",
+  });
+  const projects = groupWorkspacesByProject([workspace]);
+  selectWorkspace(workspace);
+  expandProjects([...projects.keys()]);
+  collapseRightSidebar();
+  collapseLeftSidebar();
+  const client = createMockORPCClient({ projects, workspaces: [workspace] });
+  // Never settle so the story holds the in-flight state for the snapshot.
+  client.workspace.archive = () => new Promise(() => undefined);
+  return client;
+}
+
+async function clickArchive(canvasElement: HTMLElement) {
+  await userEvent.click(await within(canvasElement).findByTestId("workspace-more-actions"));
+  await userEvent.click(
+    await waitFor(() => within(document.body).getByRole("button", { name: /Archive workspace/ }))
+  );
+}
+
 /**
  * Archive in flight: the header shows "Archiving..." next to the title. Pinned to the phone
  * viewport because the status is non-shrinking and the truncating title must yield to it
@@ -157,33 +183,10 @@ export const ArchivingPhone: AppStory = {
       matrix: { themes: ["dark", "light"], viewports: ["phone"] },
     },
   },
-  render: () => (
-    <AppWithMocks
-      setup={() => {
-        const workspace = createWorkspace({
-          id: "archiving-1",
-          name: "feature/long-branch-name-that-truncates-on-phones",
-          projectName: "mux",
-          createdAt: "2023-11-14T22:13:20.000Z",
-        });
-        const projects = groupWorkspacesByProject([workspace]);
-        selectWorkspace(workspace);
-        expandProjects([...projects.keys()]);
-        collapseRightSidebar();
-        collapseLeftSidebar();
-        const client = createMockORPCClient({ projects, workspaces: [workspace] });
-        // Never settle so the story holds the in-flight state for the snapshot.
-        client.workspace.archive = () => new Promise(() => undefined);
-        return client;
-      }}
-    />
-  ),
+  render: () => <AppWithMocks setup={createArchiveClient} />,
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    await userEvent.click(await canvas.findByTestId("workspace-more-actions"));
-    await userEvent.click(
-      await waitFor(() => within(document.body).getByRole("button", { name: /Archive workspace/ }))
-    );
+    await clickArchive(canvasElement);
 
     await waitFor(() => {
       const bar = canvas.getByTestId("workspace-menu-bar").getBoundingClientRect();
@@ -195,6 +198,46 @@ export const ArchivingPhone: AppStory = {
         );
       }
     });
+  },
+};
+
+/** Archiving a workspace whose sub-agents still run asks first, and names them. */
+export const ArchiveWithRunningSubagents: AppStory = {
+  globals: {
+    viewport: { value: "mobile1", isRotated: false },
+  },
+  parameters: {
+    ...appMeta.parameters,
+    pixel: {
+      matrix: { themes: ["dark"], viewports: ["laptop", "phone"] },
+    },
+  },
+  render: () => (
+    <AppWithMocks
+      setup={() => {
+        const client = createArchiveClient();
+        client.workspace.preflightArchive = () =>
+          Promise.resolve({
+            success: true,
+            data: {
+              kind: "ready",
+              runningSubagents: [
+                { workspaceId: "sub-1", title: "Review the authentication changes" },
+                { workspaceId: "sub-2", title: "Fix the flaky integration tests" },
+              ],
+            },
+          });
+        return client;
+      }}
+    />
+  ),
+  play: async ({ canvasElement }) => {
+    await clickArchive(canvasElement);
+    const dialog = await waitForModalLayer(await within(document.body).findByRole("dialog"));
+    await expect(dialog).toHaveTextContent("Review the authentication changes");
+    await expect(dialog).toHaveTextContent("Fix the flaky integration tests");
+    await expect(dialog.scrollWidth).toBeLessThanOrEqual(dialog.clientWidth);
+    await expect(within(dialog).getByRole("button", { name: /^Archive/ })).toBeEnabled();
   },
 };
 

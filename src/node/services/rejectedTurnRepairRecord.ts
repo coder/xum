@@ -43,8 +43,8 @@ export function parseStrictPendingRejectedTurnRepairKeys(value: unknown): string
  * Row keys of rejected turns that a workspace WITHOUT a live session must still
  * treat as provider-ineligible: the outstanding repair record plus the key of a
  * `pre_stream_rejected` abandon marker. Side channels that run before or
- * without session recovery (the post-restart memory-harvest launch sweep,
- * refine) read these so a turn whose durable stamp failed cannot reach another
+ * without session recovery (the post-restart memory-harvest launch sweep) read
+ * these so a turn whose durable stamp failed cannot reach another
  * provider through them.
  *
  * A missing file is the ordinary case — nothing outstanding — and yields an

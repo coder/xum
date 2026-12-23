@@ -6,7 +6,7 @@ import type { Screen } from "e2e";
 import { expect } from "e2e";
 import { KNOWN_MODELS } from "../../../src/common/constants/knownModels";
 import { formatModelDisplayName } from "../../../src/common/utils/ai/modelDisplay";
-import { disableTutorials, openPlayground } from "./helpers";
+import { disableTutorials, openPlayground, setAnthropicBetaFeatures } from "./helpers";
 
 test(
   "Ctrl+I focuses the composer on the new-workspace screen",
@@ -187,12 +187,19 @@ test(
   { tags: ["bugbash", "5693"] },
   async ({ app, screen, browser }) => {
     await browser.setViewport({ width: 1440, height: 900 });
-    // The seeded Anthropic provider uses a loopback base URL, so fast mode is unavailable.
-    await openPlayground(app, screen, browser);
-    await screen.getByRole("textbox", "Message").tap();
+    // Xum sends Fast mode to every Anthropic endpoint (#8528), the seeded loopback one included.
+    // With Anthropic beta features off it cannot: every Fast request carries a beta header.
+    await setAnthropicBetaFeatures(app, false);
+    try {
+      await openPlayground(app, screen, browser);
+      await screen.getByRole("textbox", "Message").tap();
 
-    await browser.keyboard.press("Control+Shift+F");
-    await expect(screen.getByText(/^Fast mode is not available/)).toBeVisible();
+      await browser.keyboard.press("Control+Shift+F");
+      await expect(screen.getByText(/^Fast mode is not available/)).toBeVisible();
+    } finally {
+      // Every repro in a run shares this server: turn them back on, also after a failure.
+      await setAnthropicBetaFeatures(app, true);
+    }
   }
 );
 
@@ -215,7 +222,7 @@ test(
 test(
   "The fast mode shortcut says when the model has no fast mode",
   // mock-only: the test switches the shared workspace's model and must put it back. With mock AI
-  // the workspace starts on Opus 5.5. Real mode starts it on BUGBASH_APP_MODEL, which can be any
+  // the workspace starts on Opus. Real mode starts it on BUGBASH_APP_MODEL, which can be any
   // model, and the model search matches ids, not the labels the test can read.
   { tags: ["bugbash", "5753", "mock-only"] },
   async ({ app, screen, browser }) => {
@@ -233,19 +240,21 @@ test(
     // Haiku has no fast mode on any route, so the toast must name the model, not the route. Use
     // the curated `haiku` model: the picker only offers listed models, so a retired Haiku id
     // stops matching once the alias moves.
+    const opus = KNOWN_MODELS.OPUS;
+    const opusLabel = formatModelDisplayName(opus.providerModelId);
     const haiku = KNOWN_MODELS.HAIKU;
     const haikuLabel = formatModelDisplayName(haiku.providerModelId);
     try {
-      await pickModel("Opus 5.5", haiku.id, haikuLabel);
+      await pickModel(opusLabel, haiku.id, haikuLabel);
       await composer.tap();
       await browser.keyboard.press("Control+Shift+F");
       await expect(screen.getByText(/this model has no fast mode/)).toBeVisible();
     } finally {
       // Every repro in a run shares this workspace: put its model back, also after a failure.
       // The first switch can fail before it changes the model, so restore only when it did.
-      const onOpus = await screen.getByRole("combobox").filter({ hasText: "Opus 5.5" }).isVisible();
+      const onOpus = await screen.getByRole("combobox").filter({ hasText: opusLabel }).isVisible();
       if (!onOpus) {
-        await pickModel(haikuLabel, "anthropic:claude-opus-5-5", "Opus 5.5");
+        await pickModel(haikuLabel, opus.id, opusLabel);
       }
     }
   }

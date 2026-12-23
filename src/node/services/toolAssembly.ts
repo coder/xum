@@ -1,39 +1,21 @@
 /**
- * Tool assembly: applies tool policy and PTC (Programmatic Tool Calling) experiments.
+ * Tool assembly: applies tool policy and capability grants.
  *
- * Extracted from `streamMessage()` to isolate the tool policy + PTC experiment
- * concerns (including lazy-loading of heavy PTC dependencies: typescript,
- * prettier, QuickJS WASM).
- *
- * The function takes pre-assembled tools from `getToolsForModel()` and returns
- * the final tool set after policy filtering and PTC wrapping.
+ * Extracted from `streamMessage()`. The function takes pre-assembled tools
+ * from `getToolsForModel()` and returns the final tool set after policy and
+ * grants filtering.
  */
 
 import type { Tool } from "ai";
 import { cloneToolPreservingDescriptors } from "@/common/utils/tools/cloneToolPreservingDescriptors";
-import { resolveXumEnvironmentValue } from "@/common/compat/legacyMux";
-import { getErrorMessage } from "@/common/utils/errors";
 import {
   applyToolPolicy,
   applyToolPolicyToNames,
-  buildRequiredToolPatterns,
   type ToolPolicy,
 } from "@/common/utils/tools/toolPolicy";
 import { applyCapabilityGrants } from "@/common/utils/tools/capabilityGrants";
 import { TOOL_SEARCH_TOOL_NAME } from "@/common/utils/tools/toolCatalog";
 import type { CapabilityGrants } from "@/common/types/capabilityGrants";
-// PTC types only — modules lazy-loaded to avoid loading typescript/prettier at startup
-import type {
-  PTCEventWithParent,
-  createCodeExecutionTool as CreateCodeExecutionToolFn,
-} from "@/node/services/tools/code_execution";
-import type { QuickJSRuntimeFactory } from "@/node/services/ptc/quickjsRuntime";
-import type { ToolBridge } from "@/node/services/ptc/toolBridge";
-import type { PTCExecutionResult } from "@/node/services/ptc/types";
-import type { SessionLocks } from "@/node/services/sessionLocks/sessionLocks";
-import { sandboxHostService, type SandboxMount } from "@/node/services/sandbox/sandboxHostService";
-import { createRefinementRollbackTool } from "@/node/services/tools/refinement_rollback";
-import type { KernelFileLoader } from "@/node/services/tools/kernelFileLoad";
 import { log } from "./log";
 import type { MCPWorkspaceStats } from "@/node/services/mcpServerManager";
 import type { TelemetryService } from "@/node/services/telemetryService";
@@ -41,55 +23,22 @@ import type { WorkspaceMetadata } from "@/common/types/workspace";
 import { getRuntimeTypeForTelemetry, roundToBase2 } from "@/common/telemetry/utils";
 
 // ---------------------------------------------------------------------------
-// PTC Lazy-Loading Singleton
+// Tool Policy Application
 // ---------------------------------------------------------------------------
 
-// Lazy-loaded PTC modules (only loaded when experiment is enabled).
-// This avoids loading typescript/prettier at startup which causes issues:
-// - Integration tests fail without --experimental-vm-modules (prettier uses dynamic imports)
-// - Smoke tests fail if typescript isn't in production bundle
-// Dynamic imports are justified: PTC pulls in ~10MB of dependencies that would slow startup.
-interface PTCModules {
-  createCodeExecutionTool: typeof CreateCodeExecutionToolFn;
-  QuickJSRuntimeFactory: typeof QuickJSRuntimeFactory;
-  ToolBridge: typeof ToolBridge;
-  runtimeFactory: QuickJSRuntimeFactory | null;
-}
-let ptcModules: PTCModules | null = null;
-
-async function getPTCModules(): Promise<PTCModules> {
-  if (ptcModules) return ptcModules;
-
-  /* eslint-disable no-restricted-syntax -- Dynamic imports required here to avoid loading
-     ~10MB of typescript/prettier/quickjs at startup (causes CI failures) */
-  const [codeExecution, quickjs, toolBridge] = await Promise.all([
-    import("@/node/services/tools/code_execution"),
-    import("@/node/services/ptc/quickjsRuntime"),
-    import("@/node/services/ptc/toolBridge"),
-  ]);
-  /* eslint-enable no-restricted-syntax */
-
-  ptcModules = {
-    createCodeExecutionTool: codeExecution.createCodeExecutionTool,
-    QuickJSRuntimeFactory: quickjs.QuickJSRuntimeFactory,
-    ToolBridge: toolBridge.ToolBridge,
-    runtimeFactory: null,
-  };
-  return ptcModules;
-}
-
-// ---------------------------------------------------------------------------
-// Tool Policy + PTC Application
-// ---------------------------------------------------------------------------
-
-/** Options for applying tool policy and PTC experiments. */
-export interface ApplyToolPolicyAndExperimentsOptions {
-  /** Tools from `getToolsForModel()` (before policy or PTC). */
+/** Options for applying tool policy and capability grants. */
+export interface ApplyToolPolicyAndGrantsOptions {
+  /** Tools from `getToolsForModel()` (before policy). */
   allTools: Record<string, Tool>;
   /** CLI-injected extra tools (bypass policy since they're runtime-provided). */
   extraTools?: Record<string, Tool>;
   /** Composed tool policy (agent → caller → system workspace). */
   effectiveToolPolicy: ToolPolicy | undefined;
+  /**
+   * The launch policy this send runs within, applied apart from `effectiveToolPolicy`: a tool is
+   * active only where both enable it (launchToolPolicy.ts).
+   */
+  launchBound?: ToolPolicy | null;
   /**
    * #5253: when set, advertise the union of these policies (every agent the
    * workspace can switch to) and refuse, at execution time, calls that
@@ -105,57 +54,20 @@ export interface ApplyToolPolicyAndExperimentsOptions {
   callerToolPolicy?: ToolPolicy;
   /** Active agent id, named in the refusal of a disallowed call. */
   activeAgentId?: string;
-  /** PTC experiment flags. */
-  experiments?: {
-    tokenBudget?: boolean;
-    programmaticToolCalling?: boolean;
-    /**
-     * RLM mode: graduate code_execution onto the persistent per-workspace
-     * kernel mount (shared `vars`, snapshot/restore). Gated on the PTC parent
-     * by construction — this flag is only read inside the PTC branch below.
-     */
-    rlm?: boolean;
-  };
-  /** Callback to forward nested PTC tool events to the stream. */
-  emitNestedToolEvent: (event: PTCEventWithParent) => void;
-  /**
-   * Sandbox host context for code_execution. When set AND persistent mounts
-   * are enabled (RLM mode experiment or MUX_SANDBOX_PERSISTENT_MOUNTS=1),
-   * code_execution reuses a per-workspace persistent mount (shared `vars`,
-   * snapshot/restore) instead of an ephemeral per-call runtime.
-   * kernelFileLoader backs mux.load (r12 bulk ingestion) — built by the
-   * caller from the workspace cwd/runtime pair the file tools use; only
-   * honored in kernel mode with file_read bridged.
-   * locks take refinement_rollback's rollback and target locks (phase 4: SessionLocks).
-   * blocksGlobalWrites says, at call time, whether the agent sandbox covers this workspace, so
-   * refinement_rollback refuses to restore global memory and global skills.
-   */
-  sandbox?: {
-    workspaceId: string;
-    sessionDir: string;
-    kernelFileLoader?: KernelFileLoader;
-    locks?: SessionLocks;
-    blocksGlobalWrites?: () => boolean;
-  };
-  /**
-   * Whether the turn must leave project skill content out of what
-   * code_execution returns (toolExcludesProjectSkillContent over the turn's
-   * ToolConfiguration): a queued child report distilled from it is withheld
-   * when the kernel drains it. Re-read at each call, like the tools' own gates.
-   */
-  excludesProjectSkillContent?: () => Promise<boolean>;
   /**
    * Capability grants for this assembly (registry-with-filters posture).
    * Omitted = session-scope full grants (identical to pre-grants behavior).
-   * Enforced here (tool visibility) and at the sandbox bridge boundary
-   * (ToolBridge stubs/denies non-granted mux.* calls).
+   * Enforced here as a tool-visibility ceiling.
    */
   capabilityGrants?: CapabilityGrants;
 }
 
-/** Env opt-in for persistent code_execution mounts (dogfooding/Track 2). */
-export function persistentSandboxMountsEnabled(): boolean {
-  return resolveXumEnvironmentValue("SANDBOX_PERSISTENT_MOUNTS", process.env) === "1";
+/** Marks a refusal stub (refuseToolForAgent); enumerable, so clones and spreads keep it. */
+const REFUSED_FOR_TURN = Symbol.for("xum.refusedForTurn");
+
+/** Whether the tool is a stub that refuses every call this turn (the agent or caller denies it). */
+export function isRefusedForTurn(tool: Tool): boolean {
+  return REFUSED_FOR_TURN in tool;
 }
 
 /** Same name, description and schema; execute refuses before any side effect (#5253). */
@@ -173,6 +85,7 @@ function refuseToolForAgent(
     ? `Tool '${name}' is disabled for this turn.`
     : `Tool '${name}' is not allowed in ${activeAgentId} mode. Switch agents to use it.`;
   refused.execute = () => Promise.resolve({ success: false, error });
+  Object.defineProperty(refused, REFUSED_FOR_TURN, { value: true, enumerable: true });
   return refused;
 }
 
@@ -199,19 +112,19 @@ function canRefuseAtExecution(name: string, tool: Tool): boolean {
  * plan or a custom agent keeps the tools block and the prompt cache
  * byte-identical. The active agent's policy moves to execution time: a
  * disallowed tool keeps its name, description and schema, but its execute
- * returns a refusal before any side effect. Every channel (direct calls, PTC
- * bridge, MCP) runs this execute, so this is the security boundary that the
+ * returns a refusal before any side effect. Every channel (direct calls, MCP)
+ * runs this execute, so this is the security boundary that the
  * missing tool used to be. A caller policy's denials ride the same refusal:
  * the switchable policies do not carry them (see AgentResolutionResult).
  */
 function applySwitchableAgentPolicies(
   tools: Record<string, Tool>,
-  activePolicy: ToolPolicy | undefined,
+  activePolicy: { policy: ToolPolicy | undefined; bound: ToolPolicy | null | undefined },
   switchablePolicies: ToolPolicy[],
   activeAgentId: string,
   callerToolPolicy: ToolPolicy | undefined
 ): Record<string, Tool> {
-  const active = applyToolPolicy(tools, activePolicy);
+  const active = applyToolPolicy(tools, activePolicy.policy, activePolicy.bound);
   const result: Record<string, Tool> = {};
   for (const policy of switchablePolicies) {
     for (const [name, tool] of Object.entries(applyToolPolicy(tools, policy))) {
@@ -230,95 +143,31 @@ function applySwitchableAgentPolicies(
 }
 
 /**
- * Whether `policy` leaves no tool at all: none of `tools`, and no synthesized
- * code_execution. Such a policy is a no-tools contract. The synthesized name is
- * probed explicitly: an allowlist like [disable .*, enable code_execution]
- * empties the base record yet clearly intends the exclusive entry point to
- * exist. An undefined policy allows everything, so it never leaves no tools.
+ * Whether `policy` leaves none of `tools`. Such a policy is a no-tools
+ * contract. An undefined policy allows everything, so it never leaves no tools.
  */
 function policyLeavesNoTools(tools: Record<string, Tool>, policy: ToolPolicy | undefined): boolean {
-  return (
-    Object.keys(applyToolPolicy(tools, policy)).length === 0 &&
-    applyToolPolicyToNames(["code_execution"], policy).length === 0
-  );
+  return Object.keys(applyToolPolicy(tools, policy)).length === 0;
 }
 
 /**
- * Whether policy lets the PTC branch run (#7028): the active policy must allow
- * the code_execution name, so a deny stops PTC, allowlists that do not list it
- * included ("allowlist" means [disable .*, enable ...]). A policy that leaves no
- * tools at all (a no-tools contract such as compaction's `.*` disable) stops it
- * too. Otherwise the model gets the policy-filtered flat tools.
- *
- * Even when another switchable agent allows code_execution, a refusing stub is
- * no option: exclusive PTC moves every bridgeable tool behind code_execution, so
- * the refusal would also hide the allowed ones. A switch between such agents
- * changes the tool block (one cache miss), as an absent tool does (#5253).
- *
- * Only policy decides, never capability grants: a least-privilege grants ceiling
- * stubs bridged tools but keeps code_execution as the entry point.
- */
-function policyAllowsPtc(
-  tools: Record<string, Tool>,
-  activePolicy: ToolPolicy | undefined
-): boolean {
-  return (
-    !policyLeavesNoTools(tools, activePolicy) &&
-    applyToolPolicyToNames(["code_execution"], activePolicy).length > 0
-  );
-}
-
-/**
- * mux.load reads files host-side and rides file_read. A refused file_read stays
- * bridgeable (its stub has an execute), and ToolBridge offers mux.load by that
- * name alone, so the loader is withheld unless the active policy allows
- * file_read: a refusal must leave no second way to read files.
- */
-function kernelFileLoaderAllowedBy(
-  activePolicy: ToolPolicy | undefined,
-  loader: KernelFileLoader | undefined
-): KernelFileLoader | undefined {
-  return applyToolPolicyToNames(["file_read"], activePolicy).length > 0 ? loader : undefined;
-}
-
-/**
- * Apply tool policy, then wrap with PTC code_execution if experiments are enabled.
+ * Apply capability grants, then tool policy.
  *
  * Steps:
  * 1. Merge extra tools (CLI tools bypass policy — injected by runtime, not user)
- * 2. Apply tool policy (agent → caller → system workspace deny/enable rules)
- * 3. If PTC experiment is enabled, lazy-load PTC and create code_execution tool,
- *    replacing bridgeable tools with code_execution only (exclusive posture).
- *    A supplement mode (code_execution alongside the flat tools) used to exist
- *    but measured ~2x tokens/cost vs both PTC-off and exclusive, so it was
- *    removed.
+ * 2. Apply capability grants (a ceiling policy can narrow but never widen)
+ * 3. Apply tool policy (agent → caller → system workspace deny/enable rules)
  *
  * @returns The final tool set ready for the AI model.
  */
-export async function applyToolPolicyAndExperiments(
-  opts: ApplyToolPolicyAndExperimentsOptions
-): Promise<Record<string, Tool>> {
-  const { allTools, extraTools, effectiveToolPolicy, experiments, emitNestedToolEvent, sandbox } =
-    opts;
-  const applyPolicy = (tools: Record<string, Tool>): Record<string, Tool> =>
-    opts.switchableAgentToolPolicies === undefined || callerLeavesNoTools
-      ? applyToolPolicy(tools, effectiveToolPolicy)
-      : applySwitchableAgentPolicies(
-          tools,
-          effectiveToolPolicy,
-          opts.switchableAgentToolPolicies,
-          opts.activeAgentId ?? "the current",
-          opts.callerToolPolicy
-        );
+export function applyToolPolicyAndGrants(
+  opts: ApplyToolPolicyAndGrantsOptions
+): Record<string, Tool> {
+  const { allTools, extraTools, effectiveToolPolicy } = opts;
 
   // Merge in extra tools (e.g., CLI-specific tools like set_exit_code).
   // These bypass policy filtering since they're injected by the runtime, not user config.
   const allToolsWithExtra = extraTools ? { ...allTools, ...extraTools } : allTools;
-
-  // A caller policy that leaves no tools (compaction's `.*` disable) is a
-  // no-tools contract: send no tools, not refusal stubs that carry every
-  // schema. Declared before applyPolicy() first runs.
-  const callerLeavesNoTools = policyLeavesNoTools(allToolsWithExtra, opts.callerToolPolicy);
 
   // Capability grants are a ceiling applied before policy: policy can narrow
   // further but can never re-add a non-granted tool.
@@ -326,178 +175,22 @@ export async function applyToolPolicyAndExperiments(
     ? applyCapabilityGrants(allToolsWithExtra, opts.capabilityGrants)
     : allToolsWithExtra;
 
-  // Apply tool policy FIRST — this must happen before PTC to ensure the sandbox
-  // respects allow/deny filters. The policy-filtered tools are passed to
-  // ToolBridge so the mux.* API only exposes policy-allowed tools.
-  const policyFilteredTools = applyPolicy(grantFilteredTools);
-
-  // The bridge is built from the PRE-grant policy-filtered set: ToolBridge
-  // must see grant-denied tools so it can stub them with a catchable
-  // "Capability denied" guest error (not a confusing "mux.x is not a
-  // function"). Model-visible sets below still use the grant-filtered tools.
-  const policyFilteredPreGrant = opts.capabilityGrants
-    ? applyPolicy(allToolsWithExtra)
-    : policyFilteredTools;
-
-  // Handle PTC experiment — replace bridgeable tools with code_execution.
-  let toolsForModel = policyFilteredTools;
-  // RLM rides the PTC parent flag: this flag is only read inside the PTC
-  // branch below, so RLM alone (PTC off) is inert by construction.
-  const rlmActive = experiments?.rlm === true;
-  // Policy decides whether PTC runs (see policyAllowsPtc): a policy that
-  // disables every tool (e.g. auto-compaction's `.*` disable rule, inherited
-  // alongside the original send's experiment flags) or denies the
-  // code_execution name gets the flat tools. Decided on policy, not on the
-  // grant-filtered tools, so a least-privilege grants ceiling (which stubs, not
-  // disables) keeps code_execution as the bridge entry point. The ACTIVE policy
-  // decides: the advertised union may hold refused tools.
+  // A caller policy that leaves no tools (compaction's `.*` disable) is a
+  // no-tools contract: send no tools, not refusal stubs that carry every
+  // schema.
   if (
-    experiments?.programmaticToolCalling &&
-    policyAllowsPtc(allToolsWithExtra, effectiveToolPolicy)
+    opts.switchableAgentToolPolicies === undefined ||
+    policyLeavesNoTools(allToolsWithExtra, opts.callerToolPolicy)
   ) {
-    try {
-      // Lazy-load PTC modules only when experiments are enabled
-      const ptc = await getPTCModules();
-
-      // Keep mcp_prompt_get direct because sandbox declarations omit its
-      // multiline prompt catalog.
-      const promptGet = policyFilteredTools.mcp_prompt_get;
-      // Policy-REQUIRED tools stay model-visible: "require" gates run
-      // completion on a top-level toolResult for that name
-      // (StreamManager.createStopWhenCondition), which a nested xum.* call
-      // inside a code_execution record never satisfies. Sourced from the
-      // grant-and-policy-filtered record so both ceilings still apply.
-      // Promotion follows every switchable agent's require rules so the
-      // model-visible set and the bridge do not change on a mode switch.
-      const requiredPatterns = buildRequiredToolPatterns(
-        opts.switchableAgentToolPolicies?.flat() ?? effectiveToolPolicy
-      );
-      const requiredTools = Object.fromEntries(
-        Object.entries(policyFilteredTools).filter(([name]) =>
-          requiredPatterns.some((pattern) => pattern.test(name))
-        )
-      );
-
-      // Tools promoted to the model-visible set must NOT also stay bridged:
-      // the request.assemble hook contract lets middleware filter or wrap
-      // top-level tools, and a bridged duplicate would keep dispatching the
-      // pre-hook implementation behind the hook's back (the assemble-hook
-      // rebuild machinery was removed on the premise that bridged tools are
-      // never hook-visible — promotion must preserve that premise).
-      const promotedToolNames = new Set(Object.keys(requiredTools));
-      if (promptGet !== undefined) {
-        promotedToolNames.add("mcp_prompt_get");
-      }
-
-      // ToolBridge uses the pre-grant policy-filtered tools — the bridge
-      // enforces grants itself (denied tools become explicit error stubs).
-      const bridgeInput = Object.fromEntries(
-        Object.entries(policyFilteredPreGrant).filter(([name]) => !promotedToolNames.has(name))
-      );
-      const toolBridge = new ptc.ToolBridge(bridgeInput, opts.capabilityGrants);
-
-      // Singleton runtime factory (WASM module is expensive to load)
-      ptc.runtimeFactory ??= new ptc.QuickJSRuntimeFactory();
-      const runtimeFactory = ptc.runtimeFactory;
-
-      // Persistent mount opt-in: reuse one per-workspace guest across calls.
-      // Grants must flow through: the mount enforces vars/hostEvents exposure,
-      // so omitting them here would silently widen to full session grants.
-      // bridgeKey identifies the effective bridgeable tool NAMES so the mount
-      // is rebuilt when policy changes what the sandbox may reach. Names-only
-      // is sufficient for same-name replacements: guest method references
-      // dispatch through the runtime's current registration (see
-      // QuickJSRuntime.registerObject), so re-registering the fresh bridge
-      // retargets even guest-saved references to the newest implementation.
-      // The lease runner (withPersistentMount) holds the scope lock from
-      // acquisition through execution.
-      const bridgeKey = toolBridge.getBridgeableToolNames().sort().join(",");
-      // RLM mode is the user-facing opt-in; the env var stays as a dev/test
-      // override so persistent mounts can be dogfooded without the experiment.
-      const withMount =
-        sandbox && (experiments?.rlm === true || persistentSandboxMountsEnabled())
-          ? (fn: (mount: SandboxMount) => Promise<PTCExecutionResult>) =>
-              sandboxHostService.withPersistentMount(
-                {
-                  lifetime: "persistent",
-                  runtimeFactory,
-                  scopeKey: sandbox.workspaceId,
-                  sessionDir: sandbox.sessionDir,
-                  grants: opts.capabilityGrants,
-                  bridgeKey,
-                },
-                fn
-              )
-          : undefined;
-
-      const codeExecutionTool = await ptc.createCodeExecutionTool(
-        runtimeFactory,
-        toolBridge,
-        emitNestedToolEvent,
-        withMount,
-        // Kernel-first description preamble rides RLM; PTC alone (or the
-        // env-var mount override) keeps the non-kernel exclusive descriptions.
-        // createCodeExecutionTool additionally requires a live persistent
-        // mount before honoring it.
-        {
-          kernelFirst: rlmActive,
-          loadFile: kernelFileLoaderAllowedBy(effectiveToolPolicy, sandbox?.kernelFileLoader),
-          excludesProjectSkillContent: opts.excludesProjectSkillContent,
-        }
-      );
-
-      // code_execution is the only way to use bridged tools, so it exists
-      // whenever PTC runs; policy decides whether PTC runs (policyAllowsPtc,
-      // #7028). nonBridgeable is policy-filtered but
-      // comes from the PRE-grant bridge input, so re-apply the grants ceiling here to
-      // keep grant-denied non-bridgeable tools out of the model-visible set.
-      const nonBridgeable = opts.capabilityGrants
-        ? applyCapabilityGrants(toolBridge.getNonBridgeableTools(), opts.capabilityGrants)
-        : toolBridge.getNonBridgeableTools();
-      toolsForModel = {
-        ...nonBridgeable,
-        ...requiredTools,
-        ...(promptGet !== undefined ? { mcp_prompt_get: promptGet } : {}),
-        code_execution: codeExecutionTool,
-      };
-
-      // RLM-only model surface: ID-addressed rollback of journaled harness
-      // self-modifications (refinement rows). Read inside the PTC branch by
-      // construction (RLM is nested under the PTC parent) — with the
-      // experiment off the tool never exists and provider requests stay
-      // byte-identical. The env-var mount override deliberately does NOT
-      // expose it: persistent mounts are a dev override, RLM is the opt-in.
-      if (experiments?.rlm === true && sandbox) {
-        // Policy and grants are both ceilings over the whole model-visible
-        // set; this tool is synthesized after they were applied above, so
-        // re-apply BOTH here — a least-privilege assembly (or a policy that
-        // disables the tool, e.g. a broad regex disable rule) must not gain a
-        // harness-rollback surface. Unlike code_execution in exclusive mode,
-        // rollback is never mandatory, so policy may freely remove it.
-        let rollback: Record<string, Tool> = {
-          refinement_rollback: createRefinementRollbackTool(sandbox),
-        };
-        rollback = applyPolicy(rollback);
-        if (opts.capabilityGrants) {
-          rollback = applyCapabilityGrants(rollback, opts.capabilityGrants);
-        }
-        toolsForModel = { ...toolsForModel, ...rollback };
-      }
-    } catch (error) {
-      // PTC fails CLOSED (r49): the experiment is exclusive-only, so silently
-      // degrading to the complete flat toolset would change user-visible
-      // semantics while the run is still recorded as PTC (corrupting
-      // experiment results) — and for RLM would additionally drop the
-      // persistent kernel's nested-result context isolation. Surfacing the
-      // failure lets the send fail visibly and the user retry once the cause
-      // (e.g. QuickJS WASM load) clears.
-      throw new Error(
-        `PTC exclusive assembly failed and must not silently fall back to flat tools: ${getErrorMessage(error)}`
-      );
-    }
+    return applyToolPolicy(grantFilteredTools, effectiveToolPolicy, opts.launchBound);
   }
-
-  return toolsForModel;
+  return applySwitchableAgentPolicies(
+    grantFilteredTools,
+    { policy: effectiveToolPolicy, bound: opts.launchBound },
+    opts.switchableAgentToolPolicies,
+    opts.activeAgentId ?? "the current",
+    opts.callerToolPolicy
+  );
 }
 
 // ---------------------------------------------------------------------------

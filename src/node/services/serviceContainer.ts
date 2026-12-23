@@ -18,6 +18,7 @@ import {
   STARTUP_HOUSEKEEPING_JOIN_TIMEOUT_MS,
   STARTUP_STEP_TIMEOUT_MS,
 } from "@/constants/terminationTimeouts";
+import { WorkspaceCliHost } from "@/node/orpc/workspaceCliHost";
 import type { CoreServices } from "@/node/services/coreServices";
 import type { DesktopWindowManager } from "@/desktop/desktopWindowManager";
 import type { ComputerUseService } from "@/node/services/computerUse/computerUseService";
@@ -60,6 +61,7 @@ import {
 import { createBackendCpuProfiler } from "@/node/services/perf/backendCpuProfiler";
 import { PerfCaptureService } from "@/node/services/perf/perfCaptureService";
 import { AgentResourceLimitsService } from "@/node/services/agentResourceLimits/agentResourceLimitsService";
+import { askUserQuestionManager } from "@/node/services/askUserQuestionManager";
 import { AgentSandboxService } from "@/node/services/agentSandbox/agentSandboxService";
 import { PerfReportService } from "@/node/services/perf/perfReportService";
 import type { WorkspaceMcpOverridesService } from "@/node/services/workspaceMcpOverridesService";
@@ -68,12 +70,15 @@ import type { McpOauthService } from "@/node/services/mcpOauthService";
 import type { HeartbeatService } from "@/node/services/heartbeatService";
 import type { AgentStatusService } from "@/node/services/agentStatusService";
 import type { BashAiProxyService } from "@/node/services/bashAiProxy/bashAiProxyService";
-import type { IdleCompactionService } from "@/node/services/idleCompactionService";
+import type { XumToolBridgeService } from "@/node/services/xumToolBridge/xumToolBridgeService";
+import type {
+  IdleCompactionService,
+  IdleCleanupService,
+} from "@/node/services/idleCompactionService";
 import type { IdleDispatcher } from "@/node/services/idleDispatcher";
 import type { CoderService } from "@/node/services/coderService";
 import type { SshPromptService } from "@/node/services/sshPromptService";
 import type { QuickJSRuntimeFactory } from "@/node/services/ptc/quickjsRuntime";
-import type { RefineService } from "@/node/services/refinement/refineService";
 import type { ServerAuthService } from "@/node/services/serverAuthService";
 import type { DesktopBridgeServer } from "@/node/services/desktop/DesktopBridgeServer";
 import type { DesktopSessionManager } from "@/node/services/desktop/DesktopSessionManager";
@@ -91,6 +96,7 @@ import {
 import { AppLive } from "@/node/services/di/layers/app";
 import { shutdownStep } from "@/node/services/shutdownStep";
 import { raceWithAbortAndTimeout } from "@/node/utils/concurrency/withTimeout";
+import { setRelaxedSessionFileDurability } from "@/node/services/sessionFiles/nodeSessionFiles";
 import { stopSessionTapeCaptures } from "@/node/services/sessionTapes/sessionTapeRecorder";
 import {
   SessionTapeFolderService,
@@ -105,6 +111,7 @@ import {
   Analytics,
   HistoryIndex,
   BackgroundProcessManagerTag,
+  XumToolBridge,
   Backup,
   BrowserBridgeServerTag,
   BrowserBridgeTokenManagerTag,
@@ -130,6 +137,7 @@ import {
   Heartbeat,
   History,
   IdleCompaction,
+  IdleCleanup,
   IdleDispatcherTag,
   InitStateManagerTag,
   Instructions,
@@ -144,7 +152,6 @@ import {
   Provider,
   ProvidersConfigStoreTag,
   QuickJSRuntimeFactoryTag,
-  Refine,
   SecretsStoreTag,
   Server,
   ServerAuth,
@@ -164,9 +171,11 @@ import {
   Workspace,
   WorkspaceGoal,
   WorkspaceMcpOverrides,
+  TurnRequestBuilderBindingsTag,
   WorkspaceTurnManagerTag,
   type AppTags,
 } from "@/node/services/di/tags";
+import { sandboxApprovalManager } from "@/node/services/agentSandbox/sandboxApprovalManager";
 
 /**
  * A startup step of `ServiceContainer.initializeCore()` did not settle within
@@ -243,7 +252,6 @@ export class ServiceContainer {
   public readonly memoryService: CoreServices["memoryService"];
   public readonly memoryMetaService: CoreServices["memoryMetaService"];
   public readonly memoryConsolidationService: CoreServices["memoryConsolidationService"];
-  public readonly refineService: RefineService;
   private readonly extensionMetadata: CoreServices["extensionMetadata"];
   public readonly backgroundProcessManager: CoreServices["backgroundProcessManager"];
   // Desktop-only services (`di/layers/desktop.ts`)
@@ -297,10 +305,13 @@ export class ServiceContainer {
   public readonly desktopBridgeServer: DesktopBridgeServer;
   public readonly sshPromptService: SshPromptService;
   public readonly idleCompactionService: IdleCompactionService;
+  public readonly idleCleanupService: IdleCleanupService;
   public readonly idleDispatcher: IdleDispatcher;
   public readonly heartbeatService: HeartbeatService;
   public readonly agentStatusService: AgentStatusService;
   public readonly bashAiProxy: BashAiProxyService;
+  public readonly workspaceCli: WorkspaceCliHost;
+  public readonly xumToolBridge: XumToolBridgeService;
   // Shared between initializeCore() and runStartupHousekeeping() so the completion log still
   // reports every step and the total wall time from the start of core init.
   private startupStartedAt: number | undefined;
@@ -315,6 +326,9 @@ export class ServiceContainer {
   // housekeeping and the periodic services must not overlap the recovery transitions.
   private taskRecoverySettled: Promise<void> = Promise.resolve();
 
+  private readonly questionChangeListener = (workspaceId: string): void => {
+    void this.workspaceService.emitPendingQuestionActivity(workspaceId);
+  };
   /**
    * The in-flight (or completed) `dispose()` teardown. Every caller shares it,
    * so a concurrent or repeated dispose() (the desktop's two before-quit
@@ -363,6 +377,8 @@ export class ServiceContainer {
     this.streamManager = get(StreamManagerTag);
     this.initStateManager = get(InitStateManagerTag);
     this.workspaceService = get(Workspace);
+    // The sidebar shows a waiting question of every workspace, not only of the open chat.
+    askUserQuestionManager.onPendingChange = this.questionChangeListener;
     this.taskService = get(Task);
     this.workspaceTurnManager = get(WorkspaceTurnManagerTag);
     this.providerService = get(Provider);
@@ -374,7 +390,6 @@ export class ServiceContainer {
     this.memoryService = get(Memory);
     this.memoryMetaService = get(MemoryMeta);
     this.memoryConsolidationService = get(MemoryConsolidation);
-    this.refineService = get(Refine);
     this.extensionMetadata = get(ExtensionMetadata);
     this.backgroundProcessManager = get(BackgroundProcessManagerTag);
     this.projectService = get(Project);
@@ -416,10 +431,24 @@ export class ServiceContainer {
     this.desktopBridgeServer = get(DesktopBridgeServerTag);
     this.sshPromptService = get(SshPrompt);
     this.idleCompactionService = get(IdleCompaction);
+    this.idleCleanupService = get(IdleCleanup);
     this.idleDispatcher = get(IdleDispatcherTag);
     this.heartbeatService = get(Heartbeat);
     this.agentStatusService = get(AgentStatus);
     this.bashAiProxy = get(BashAiProxy);
+    this.xumToolBridge = get(XumToolBridge);
+    this.workspaceCli = new WorkspaceCliHost(
+      {
+        config: this.config,
+        historyService: this.historyService,
+        workspaceService: this.workspaceService,
+        aiService: this.aiService,
+        initStateManager: this.initStateManager,
+        taskService: this.taskService,
+      },
+      this.xumToolBridge,
+      this.serverService
+    );
     assert(
       new Set(this.startupCoreSteps.map((step) => step.name)).size === this.startupCoreSteps.length,
       "startupCoreSteps names must be unique (they key stepDurationsMs)"
@@ -465,6 +494,8 @@ export class ServiceContainer {
       run: async () => {
         await this.experimentsService.initialize();
         this.syncPerfFlightRecorder();
+        this.experimentsService.onChange(() => this.syncSessionFileDurability());
+        this.syncSessionFileDurability();
       },
     },
     // Bash commands that outlived a restart still hold the proxy URL and key: bind the saved
@@ -489,6 +520,13 @@ export class ServiceContainer {
     {
       name: "agentSandbox.start",
       run: () => this.agentSandbox.start(),
+      bestEffort: true,
+    },
+    // After agentSandbox.start: a durable watcher's run that Xum starts again must start under the
+    // published sandbox policy (Codex security review).
+    {
+      name: "workspaceService.startDurableWatchers",
+      run: () => Promise.resolve(this.workspaceService.startDurableWatchers()),
       bestEffort: true,
     },
     // Best-effort: a slow or failing recovery (e.g. a large instance re-launching many tasks)
@@ -674,6 +712,11 @@ export class ServiceContainer {
     this.startupStepDurationsMs["idleCompactionService.start"] =
       Date.now() - idleCompactionStartedAt;
 
+    const idleCleanupStartedAt = Date.now();
+    // Start idle cleanup checker (archived kept worktrees, per-project opt-in)
+    this.idleCleanupService.startIdleCleanup();
+    this.startupStepDurationsMs["idleCleanupService.start"] = Date.now() - idleCleanupStartedAt;
+
     const heartbeatStartedAt = Date.now();
     this.heartbeatService.start();
     this.startupStepDurationsMs["heartbeatService.start"] = Date.now() - heartbeatStartedAt;
@@ -762,6 +805,7 @@ export class ServiceContainer {
       // The runtime's built service context, consumed by Effect-native oRPC
       // handlers (`yield* MemoryMeta`; see src/node/orpc/effectContext.ts).
       "effect/context": this.runtime.context,
+      workspaceCli: this.workspaceCli,
       workflowRuntimeFactory: this.workflowRuntimeFactory,
       config: this.config,
       sessionLocator: this.sessionLocator,
@@ -811,7 +855,6 @@ export class ServiceContainer {
       memoryService: this.memoryService,
       memoryMetaService: this.memoryMetaService,
       memoryConsolidationService: this.memoryConsolidationService,
-      refineService: this.refineService,
       devToolsService: this.devToolsService,
       reviewStateService: this.reviewStateService,
       draftService: this.draftService,
@@ -834,6 +877,8 @@ export class ServiceContainer {
    * Shutdown services that need cleanup
    */
   async shutdown(): Promise<void> {
+    // See disposeOnce: calls cut by the stop stay open in their side log.
+    this.xumToolBridge.beginShutdown();
     // Releases the global stop shortcut and cancels any in-flight host input.
     this.computerUseService.disable();
     // Viewers must release held input before their VNC bridge is revoked.
@@ -848,8 +893,11 @@ export class ServiceContainer {
     // Not the agent sandbox: the desktop runs this alongside dispose(), which stops srt only once
     // the supervised fibers (sandboxed tool calls among them) have ended.
     this.idleCompactionService.stop();
+    this.idleCleanupService.stopIdleCleanup();
     await this.browserBridgeServer.stop();
     await this.bashAiProxy.stop();
+    await this.workspaceCli.stop();
+    await this.xumToolBridge.stop();
     this.browserSessionStateHub.dispose();
     this.browserBridgeTokenManager.dispose();
     await this.timelineService.flush();
@@ -865,6 +913,13 @@ export class ServiceContainer {
     );
     this.perfFlightRecorder.setEnabled(enabled);
     this.perfCaptures.setEnabled(enabled);
+  }
+
+  /** Session files skip fsync while the relaxedSessionDurability experiment is on. */
+  private syncSessionFileDurability(): void {
+    setRelaxedSessionFileDurability(
+      this.experimentsService.isExperimentEnabled(EXPERIMENT_IDS.RELAXED_SESSION_DURABILITY)
+    );
   }
 
   setProjectDirectoryPicker(picker: (initialPath?: string | null) => Promise<string | null>): void {
@@ -922,6 +977,16 @@ export class ServiceContainer {
   }
 
   /**
+   * For a process that no client can answer, such as the in-process server `xum acp` starts when
+   * no Xum runs: every turn, children included, runs without ask_user_question, and a sandbox
+   * approval request is denied at once instead of waiting forever.
+   */
+  disableInteractiveUser(): void {
+    this.runtime.get(TurnRequestBuilderBindingsTag).noInteractiveUser = true;
+    sandboxApprovalManager.denyAllRequests();
+  }
+
+  /**
    * Dispose all services. Called on app quit to clean up resources.
    * Terminates all background processes to prevent orphans. Idempotent:
    * concurrent and repeated calls share one teardown (see `disposePromise`).
@@ -947,6 +1012,9 @@ export class ServiceContainer {
     shutdownStep("backgroundProcessManager.beginShutdown", () =>
       this.backgroundProcessManager.beginShutdown()
     );
+    // Before any stream or process is cut: the `xum tool` calls cut from here on stay open in
+    // their side log, so the next start tells their workspaces which children lost their holder.
+    shutdownStep("xumToolBridge.beginShutdown", () => this.xumToolBridge.beginShutdown());
     // Background startup housekeeping (server mode) must not start periodic services or keep
     // issuing work against the services torn down below. Its steps only observe the abort at
     // their boundaries, so give the one in flight a bounded chance to settle first.
@@ -955,6 +1023,10 @@ export class ServiceContainer {
     // abort nor the join, so latch every session before the wait: nothing may start a stream inside
     // it, and nothing may dispatch through the provider/runtime services torn down below.
     shutdownStep("serverService.beginShutdown", () => this.serverService.beginShutdown());
+    // Only this container's own listener: a newer container in this process may hold the slot.
+    if (askUserQuestionManager.onPendingChange === this.questionChangeListener) {
+      askUserQuestionManager.onPendingChange = null;
+    }
     shutdownStep("workspaceService.beginShutdown", () => this.workspaceService.beginShutdown());
     shutdownStep("terminalService.beginShutdown", () => this.terminalService.beginShutdown());
     shutdownStep("projectService.beginShutdown", () => this.projectService.beginShutdown());
@@ -1034,7 +1106,12 @@ export class ServiceContainer {
     await shutdownStep("backgroundProcessManager.terminateAll", () =>
       this.backgroundProcessManager.terminateAll()
     );
+    // After the processes end (a clean shutdown closes the bridge last).
+    await shutdownStep("workspaceCli.stop", () => this.workspaceCli.stop());
+    await shutdownStep("xumToolBridge.stop", () => this.xumToolBridge.stop());
     await shutdownStep("timelineService.flush", () => this.timelineService.flush());
+    // The policy is process-wide: a later container in this process starts durable.
+    shutdownStep("sessionFileDurability.reset", () => setRelaxedSessionFileDurability(false));
     // Config change listeners (MemoryService and others) never unsubscribe: close the
     // config.json watches so a torn-down container gets no more foreign-edit callbacks.
     shutdownStep("config.stopWatchingConfigFile", () => this.config.stopWatchingConfigFile());

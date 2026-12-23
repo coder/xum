@@ -41,11 +41,10 @@ enum CompactionSettings {
     }
 
     /// useAutoCompactionSettings: rollover needs token budget and memory, and yields to
-    /// continuous compaction and to RLM under programmatic tool calling.
+    /// continuous compaction.
     static func rolloverEnabled(_ experiments: JSONValue?) -> Bool {
         func on(_ id: String) -> Bool { experiments?[id]?.bool == true }
         return on(Experiment.tokenBudget) && on(Experiment.memory) && !on(Experiment.continuousCompaction)
-            && !(on(Experiment.programmaticToolCalling) && on(Experiment.rlm))
     }
 
     /// getContextBudgetFinalPoint (src/common/utils/compaction/contextBudget.ts) over the reserves
@@ -95,10 +94,46 @@ enum CompactionSettings {
                                                      "hours": hours.map { .number(Double(max($0, 1))) } ?? .null])
     }
 
+    static func getIdleCleanup(_ projectPath: String) -> SettingsCall {
+        SettingsCall("projects/idleCleanup/get", ["projectPath": .string(projectPath)])
+    }
+
+    static func setIdleCleanup(_ projectPath: String, hours: Int?, mode: WorktreeCleanupMode) throws -> SettingsCall {
+        if let hours, !WorktreeCleanupMode.validHours.contains(hours) { throw APIError.rejected(WorktreeCleanupMode.hoursError) }
+        return SettingsCall("projects/idleCleanup/set", ["projectPath": .string(projectPath),
+                                                         "hours": hours.map { .number(Double($0)) } ?? .null,
+                                                         "mode": .string(mode.rawValue)])
+    }
+
     /// The hours a turned-on switch saves: the last valid value, else the default.
     static func enabledHours(_ last: Int?) -> Int {
         guard let last, last >= 1 else { return defaultIdleHours }
         return last
+    }
+}
+
+nonisolated enum WorktreeCleanupMode: String, CaseIterable {
+    case manual, onArchive = "on-archive", idle
+
+    var label: String {
+        switch self {
+        case .manual: "Manual only"
+        case .onArchive: "When archiving"
+        case .idle: "After idle hours"
+        }
+    }
+
+    static let validHours = 1...720
+    static let hoursError = "Enter a whole number of hours from 1 to \(validHours.upperBound)."
+
+    static func hours(_ value: JSONValue) -> Int? {
+        guard let n = value.double.flatMap(Int.init(exactly:)), validHours.contains(n) else { return nil }
+        return n
+    }
+
+    static func hours(_ text: String) -> Int? {
+        guard text.allSatisfy({ $0.isASCII && $0.isNumber }), let n = Int(text), validHours.contains(n) else { return nil }
+        return n
     }
 }
 

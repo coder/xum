@@ -18,7 +18,7 @@ function providersWithOpenAI(overrides: Partial<ProviderConfigInfo>): ProvidersC
 }
 
 describe("getEffectiveContextLimit", () => {
-  test.each(["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6-luna"])(
+  test.each(["gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6-luna"])(
     "reserves output capacity for %s",
     (model) => {
       for (const id of [`openai:${model}`, `coder:openai/${model}`]) {
@@ -113,6 +113,8 @@ describe("getEffectiveContextLimit", () => {
       // GPT-6.2: assumed from the other GPT-6 rows until the Codex catalog lists it.
       "gpt-6.2-sol": 272_000,
       "gpt-6.2-astra": 272_000,
+      // GPT-6.3 Astra: the Codex catalog's context_window.
+      "gpt-6.3-astra": 272_000,
       "gpt-6.1-sol": 272_000,
       "gpt-6-luna": 272_000,
     } as const;

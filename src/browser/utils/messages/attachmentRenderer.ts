@@ -41,6 +41,21 @@ const COMPLETED_REPORTS_HEADER =
 const COMPLETED_REPORTS_FOOTER =
   '\n\nRe-fetch any full report (reportMarkdown + structuredOutput) with task_await(task_ids: ["<id>"], timeout_secs: 0) instead of re-running the work.';
 
+// Only embed Xum's session directories in shell instructions, not paths from the repository.
+function completedReportsFooter(attachment: CompletedReportsIndexAttachment): string {
+  const files = attachment.reportFiles;
+  if (files == null) return COMPLETED_REPORTS_FOOTER;
+  const { sessionDir, sessionsDir } = files;
+  return (
+    "\n\nRead any full report with bash instead of re-running the work: a task's report " +
+    `(reportMarkdown + structuredOutput) is the JSON file \`${sessionDir}/subagent-reports/<id>/report.json\`, ` +
+    `and a workflow's is the "result" event in \`${sessionDir}/workflows/<id>/events.jsonl\`. A task ` +
+    "sent more work after that report keeps each later report as reportMarkdown in a file of " +
+    `\`${sessionsDir}/*/task-handles/*.json\` whose workspaceId is the task's ID (the newest ` +
+    "updatedAt is its latest)."
+  );
+}
+
 function formatCompletedReportEntryLine(
   report: CompletedReportsIndexAttachment["reports"][number]
 ): string {
@@ -66,7 +81,8 @@ function renderCompletedReportsIndexWithBudget(
   attachment: CompletedReportsIndexAttachment,
   maxChars: number
 ): { content: string | null; omittedReports: number } {
-  const fixedLength = COMPLETED_REPORTS_HEADER.length + COMPLETED_REPORTS_FOOTER.length;
+  const footer = completedReportsFooter(attachment);
+  const fixedLength = COMPLETED_REPORTS_HEADER.length + footer.length;
   if (maxChars <= fixedLength) {
     return { content: null, omittedReports: attachment.reports.length };
   }
@@ -90,7 +106,7 @@ function renderCompletedReportsIndexWithBudget(
   }
 
   return {
-    content: `${COMPLETED_REPORTS_HEADER}${lines.join("\n")}${COMPLETED_REPORTS_FOOTER}`,
+    content: `${COMPLETED_REPORTS_HEADER}${lines.join("\n")}${footer}`,
     omittedReports: attachment.reports.length - lines.length,
   };
 }

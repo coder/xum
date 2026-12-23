@@ -285,19 +285,12 @@ struct PluginSettingsTests {
         #expect(counts.added == 1 && counts.removed == 1)
     }
 
-    @Test func numbersFormatAsJavaScriptDoes() {
-        let cases: [(Double, String)] = [(1, "1"), (0.5, "0.5"), (1e21, "1e+21"), (1e-7, "1e-7"), (123_456_789_012, "123456789012"),
-                                         (-2.5, "-2.5"), (0.000001, "0.000001"), (1e16, "10000000000000000"), (1.5e300, "1.5e+300"),
-                                         (100, "100"), (0.1 + 0.2, "0.30000000000000004"), (0, "0")]
-        for (value, js) in cases { #expect(PluginSettings.jsNumber(value) == js) }
-    }
-
     @Test func hookInputPrettyPrintsWhileSmallAndStaysCompactWhenLarge() {
         let input: JSONValue = ["b": 1, "a": ["x", true, .null]]
         #expect(PluginSettings.formatHookInput(input) == "{\n  \"a\": [\n    \"x\",\n    true,\n    null\n  ],\n  \"b\": 1\n}")
         let large: JSONValue = ["text": .string(String(repeating: "x", count: 3000))]
         #expect(PluginSettings.formatHookInput(large) == "{\"text\":\"\(String(repeating: "x", count: 3000))\"}")
-        #expect(PluginSettings.jsQuote("a\"\\\n\u{1}") == "\"a\\\"\\\\\\n\\u0001\"")
+        #expect(JSONValue.jsQuote("a\"\\\n\u{1}") == "\"a\\\"\\\\\\n\\u0001\"")
     }
 
     @Test func hookDetailShowsTheWholeEntryWithInvisibleControlsMarked() {

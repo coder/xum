@@ -60,6 +60,7 @@ struct StreamFailure: Hashable, Sendable {
         case "rate_limit": "Rate limited"
         case "context_exceeded", "context_budget_blocked": "Context window is full"
         case "model_refusal": "The model refused"
+        case "nothing_to_send": "Nothing to send"
         default: "Something went wrong"
         }
     }
@@ -83,13 +84,19 @@ struct ChatActivity: Equatable {
     /// The streaming message has produced nothing yet (or no stream has started).
     var hasOutput = false
 
-    /// Nil when no turn runs: the line is hidden.
-    var phrase: String? {
+    /// Takes priority over both the status line and a background group’s running tool.
+    var lifecyclePhrase: String? {
         guard turnActive else { return nil }
         if reconnecting { return "Reconnecting…" }
         if interrupting { return "Stopping…" }
         if compacting { return "Compacting the conversation" }
         if let d = runtimeDetail, !d.isEmpty { return d }
+        return nil
+    }
+
+    var phrase: String? {
+        guard turnActive else { return nil }
+        if let lifecyclePhrase { return lifecyclePhrase }
         if let tool = runningToolName { return workspaceStatusMessage ?? "Running \(tool)" }
         if isReasoning { return "Thinking…" }
         if isStreamingText { return "Writing…" }

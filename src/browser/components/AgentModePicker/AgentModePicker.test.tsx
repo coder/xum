@@ -190,6 +190,34 @@ describe("AgentModePicker", () => {
     });
   });
 
+  test("a bash-only chat shows an agent it cannot run disabled with the reason, and never selects it", async () => {
+    const reason = "Bash-only mode has no plan mode: the plan agent cannot run in this chat.";
+    const view = renderPicker({
+      showAgentId: true,
+      agents: [BUILT_INS[0], { ...BUILT_INS[1], bashOnlyRefusal: reason }, CUSTOM_AGENT],
+    });
+    fireEvent.click(view.getByLabelText("Select agent"));
+    await waitFor(() => expect(view.getAllByTestId("agent-option").length).toBe(3));
+    const planRow = view
+      .getAllByTestId("agent-option")
+      .find((row) => row.getAttribute("data-agent-id") === "plan");
+    expect(planRow?.getAttribute("aria-disabled")).toBe("true");
+
+    fireEvent.pointerMove(planRow!);
+    await waitFor(() => expect(document.body.textContent).toContain(reason));
+
+    // Click, Enter on the highlighted row and its number shortcut all leave the agent alone.
+    fireEvent.click(planRow!);
+    fireEvent.mouseEnter(planRow!);
+    fireEvent.keyDown(planRow!, { key: "Enter" });
+    fireEvent.keyDown(document.body, { key: "2", ctrlKey: true });
+    expect(view.getByTestId("agentId").textContent).toBe("exec");
+    expect(view.getAllByTestId("agent-option").length).toBe(3);
+
+    fireEvent.click(view.getByText("Review"));
+    await waitFor(() => expect(view.getByTestId("agentId").textContent).toBe("review"));
+  });
+
   test("numbered guest shortcuts do not select a host agent", async () => {
     const view = renderPicker({ showAgentId: true });
     fireEvent.click(view.getByLabelText("Select agent"));

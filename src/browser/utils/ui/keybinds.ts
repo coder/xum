@@ -486,8 +486,10 @@ export const KEYBINDS = {
   STOP_WORKSPACE_RUNTIME: { key: "x", code: "KeyX", ctrl: true, alt: true, shift: true },
   /** Mark a workspace unread (only in its actions menu: the selected workspace is always read) */
   MARK_WORKSPACE_UNREAD: { key: "m", code: "KeyM", ctrl: true, alt: true, shift: true },
-  /** Show or hide a workspace's completed sub-agents (only in its actions menu) */
-  TOGGLE_COMPLETED_SUB_AGENTS: { key: "a", code: "KeyA", ctrl: true, alt: true, shift: true },
+  /** Show or hide a workspace's sub-agents in the sidebar (only in its actions menu) */
+  TOGGLE_SUB_AGENTS: { key: "a", code: "KeyA", ctrl: true, alt: true, shift: true },
+  /** Fold every workspace's sub-agents in the sidebar, or unfold all when none are open */
+  FOLD_ALL_SUB_AGENTS: { key: "c", code: "KeyC", ctrl: true, alt: true, shift: true },
 
   /** Jump to bottom of chat */
   JUMP_TO_BOTTOM: { key: "G", shift: true },
@@ -594,12 +596,16 @@ export const KEYBINDS = {
   OPEN_TODO_PANEL: { key: "o", code: "KeyO", ctrl: true, alt: true },
   OPEN_SUB_AGENTS_PANEL: { key: "a", code: "KeyA", ctrl: true, alt: true },
   OPEN_REVIEWS_PANEL: { key: "r", code: "KeyR", ctrl: true, alt: true },
+  // K for "kept alive": Safari binds Cmd+Option+W to closing the other tabs.
+  OPEN_WATCHERS_PANEL: { key: "k", code: "KeyK", ctrl: true, alt: true },
   // Scoped to a focused row of the background processes strip.
   BACKGROUND_PROCESS_NEXT: { key: "ArrowDown" },
   BACKGROUND_PROCESS_PREV: { key: "ArrowUp" },
   BACKGROUND_PROCESS_VIEW_OUTPUT: { key: "Enter" },
   // Backspace, not Delete: macOS keyboards' delete key reports Backspace.
   BACKGROUND_PROCESS_TERMINATE: { key: "Backspace" },
+  // Scoped to a focused row of the watchers panel.
+  WATCHER_STOP: { key: "Backspace" },
 
   /** Focus chat input from anywhere */
   // Works even when focus is already in an input field

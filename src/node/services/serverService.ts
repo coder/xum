@@ -60,6 +60,11 @@ export interface TailscaleBindHost {
 
 const TAILSCALE_IP_COMMAND_TIMEOUT_MS = 1_000;
 
+function resolveBindHost(host: string | undefined): string {
+  const trimmed = typeof host === "string" ? host.trim() : "";
+  return trimmed || "127.0.0.1";
+}
+
 function isLoopbackHost(host: string): boolean {
   const normalized = host.trim().toLowerCase();
 
@@ -384,8 +389,7 @@ export class ServerService {
       );
     }
 
-    const bindHost =
-      typeof options.host === "string" && options.host.trim() ? options.host.trim() : "127.0.0.1";
+    const bindHost = resolveBindHost(options.host);
 
     this.apiAuthToken = options.authToken;
 
@@ -434,8 +438,9 @@ export class ServerService {
     const server = await createOrpcServer(serverOptions);
     const networkBaseUrls = computeNetworkBaseUrls({ bindHost, port: server.port });
 
-    // Acquire the lockfile - clean up server if this fails
+    // Discovery is a publication: never advertise an endpoint before winning root ownership.
     try {
+      await options.context.workspaceCli?.attach(server.baseUrl);
       await lockfile.acquire(server.baseUrl, options.authToken, {
         bindHost,
         port: server.port,

@@ -19,16 +19,22 @@ struct ModelNameTests {
         #expect(ModelName.formatName("custom-model-name") == "Custom Model Name")
     }
 
+    @Test func retiredBuiltInsKeepTheirContextWindows() {
+        #expect(ModelName.contextWindow("anthropic:claude-opus-5-5") == 1_000_000)
+        #expect(ModelName.contextWindow("anthropic:claude-sonnet-5-5") == 1_000_000)
+        #expect(ModelName.contextWindow("openai:gpt-6.2-astra") == 922_000)
+    }
+
     @Test func everyBuiltInShowsTheWebName() {
         let expected: [String: String] = [
-            "anthropic:claude-opus-5-5": "Opus 5.5",
-            "anthropic:claude-sonnet-5-5": "Sonnet 5.5",
+            "anthropic:claude-opus-5-6": "Opus 5.6",
+            "anthropic:claude-sonnet-5-6": "Sonnet 5.6",
             "anthropic:claude-haiku-5-5": "Haiku 5.5",
             "anthropic:claude-fable-5-2": "Fable 5.2",
             "anthropic:claude-mythos-5-2": "Mythos 5.2",
             "openai:gpt-6.2-sol": "GPT-6.2 Sol",
             "openai:gpt-6-luna": "GPT-6 Luna",
-            "openai:gpt-6.2-astra": "GPT-6.2 Astra",
+            "openai:gpt-6.3-astra": "GPT-6.3 Astra",
             "google:gemini-3.1-pro-preview": "Gemini 3.1 Pro Preview",
             "google:gemini-3.8-flash": "Gemini 3.8 Flash",
             "google:gemini-4-argon": "Gemini 4 Argon",
@@ -176,6 +182,7 @@ struct ModelNameTests {
         #expect(ModelName.formatName("qwen2.5:7b") == "Qwen 2.5 (7B)")
         #expect(ModelName.formatName("codellama:7b") == "Codellama (7B)")
         #expect(ModelName.formatName("codellama:13b") == "Codellama (13B)")
+        #expect(ModelName.formatName("fooBar2x3.5:7b") == "FooBar 2x 3.5 (7B)")
         #expect(ModelName.formatName("llama3") == "Llama3")
     }
 

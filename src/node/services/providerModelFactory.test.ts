@@ -2007,6 +2007,8 @@ describe("ProviderModelFactory native OpenAI tiers", () => {
     // OpenAI rejects (and never fall back to the separately billed Fast tier).
     ["gpt-6-luna", "responses", undefined],
     ["gpt-6-sol", "responses", undefined],
+    // GPT-6.3 Astra supports Fast but not Ultrafast.
+    ["gpt-6.3-astra", "responses", undefined],
     // Chat Completions' service_tier enum has no "ultrafast", so the stored wire drops it.
     ["gpt-6.1-sol", "chatCompletions", undefined],
   ] as const)(
@@ -2038,11 +2040,12 @@ describe("ProviderModelFactory native OpenAI tiers", () => {
     }
   );
 
-  // OpenAI's pricing page has no Flex row for GPT-6.2, so a configured Flex tier is
-  // dropped (Standard) for it; the ids the aliases left keep Flex.
+  // OpenAI's pricing page has no Flex row for GPT-6.2 or GPT-6.3 Astra, so a configured
+  // Flex tier is dropped (Standard) for them; the ids the aliases left keep Flex.
   it.each([
     ["gpt-6.2-sol", undefined],
     ["gpt-6.2-astra", undefined],
+    ["gpt-6.3-astra", undefined],
     ["gpt-6.2-sol-2026-11-17", undefined],
     ["gpt-6.1-sol", "flex"],
     ["gpt-6-astra", "flex"],
@@ -3273,6 +3276,8 @@ describe("ProviderModelFactory Anthropic Fast mode", () => {
   });
 
   it.each([
+    ["Opus 5.6", {}, "anthropic:claude-opus-5-6", "priority"],
+    ["Sonnet 5.6", {}, "anthropic:claude-sonnet-5-6", "priority"],
     ["unsupported model", {}, "anthropic:claude-opus-4-7", "priority"],
     // Anthropic removes Fast mode from Opus 4.8 on 2026-11-30 and then rejects it.
     ["Opus 4.8", {}, "anthropic:claude-opus-4-8", "priority"],
@@ -4811,6 +4816,51 @@ describe("ProviderModelFactory Coder", () => {
         expect((result.data as { provider?: unknown }).provider).toBe("openai.responses");
       } finally {
         PROVIDER_REGISTRY.openai = originalOpenAIRegistry;
+      }
+    });
+  });
+
+  it("sends native OpenAI models mapped to Bedrock through Mantle Responses", async () => {
+    await withTempConfig(async (config, factory, oauth) => {
+      saveCoderConfig(config, {
+        discoveredProviders: [{ name: "aws-west", type: "bedrock" }],
+        canonicalRoutes: { openai: "aws-west" },
+        discoveredModels: ["aws-west/openai.gpt-6-luna"],
+      });
+      await saveRoutePriority(config, ["coder"]);
+      oauth.coderOauthService = stubCoderOauthService();
+      const { calls, fakeFetch } = createCapturingFetch();
+      const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(fakeFetch);
+      try {
+        const pinned = await factory.createModelWithPinnedOptions("openai:gpt-6-luna", {
+          thinkingLevel: "high",
+        });
+        if (!pinned.success) throw new Error(pinned.error.type);
+        const { data } = pinned;
+        expect(data.metadataModel).toBe("openai:gpt-6-luna");
+        await generateText({
+          model: data.model,
+          prompt: "hello",
+          maxRetries: 0,
+          providerOptions: buildProviderOptions(
+            data.optionsModelString,
+            "high",
+            undefined,
+            undefined,
+            data.optionsMuxProviderOptions,
+            undefined,
+            undefined,
+            data.optionsProvidersConfig,
+            data.optionsRouteProvider
+          ) as SharedV4ProviderOptions,
+        }).catch(() => undefined);
+        expect(calls[0]?.url).toBe(`${CODER_DEPLOYMENT_URL}/api/v2/aibridge/aws-west/v1/responses`);
+        expect(parseSentBody(calls[0])).toMatchObject({
+          model: "openai.gpt-6-luna",
+          reasoning: { effort: "high", summary: "auto" },
+        });
+      } finally {
+        fetchSpy.mockRestore();
       }
     });
   });

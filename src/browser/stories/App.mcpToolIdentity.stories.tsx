@@ -53,12 +53,7 @@ function notionSnapshot(iconRef: string, version: string, title = "Notion"): MCP
 
 const text = (value: string) => ({ content: [{ type: "text", text: value }] });
 
-function toolCalls(options: {
-  branded: boolean;
-  historical?: boolean;
-  nested?: boolean;
-  longTitle?: boolean;
-}) {
+function toolCalls(options: { branded: boolean; historical?: boolean; longTitle?: boolean }) {
   const search: MuxToolPart = {
     type: "dynamic-tool",
     toolCallId: "notion-search",
@@ -93,32 +88,7 @@ function toolCalls(options: {
     input: { query: "setup" },
     output: text("docs/development.md: bun install; make dev."),
   };
-  const nested: MuxToolPart = {
-    type: "dynamic-tool",
-    toolCallId: "code",
-    toolName: "code_execution",
-    state: "output-available",
-    input: { code: "return await mux.tool('notion_ai_search', { query: 'onboarding' });" },
-    output: { success: true, result: 3, toolCalls: [], consoleOutput: [], duration_ms: 42 },
-    nestedCalls: [
-      {
-        toolCallId: "nested-notion",
-        toolName: NOTION_SEARCH,
-        input: { query: "onboarding" },
-        output: text("Team onboarding checklist."),
-        state: "output-available",
-        mcpServer: notionSnapshot(REF_LIVE, "1.2.0"),
-      },
-      {
-        toolCallId: "nested-local",
-        toolName: LOCAL_SEARCH,
-        input: { query: "onboarding" },
-        output: text("docs/onboarding.md"),
-        state: "output-available",
-      },
-    ],
-  };
-  return [search, fetch, local, ...(options.nested ? [nested] : [])];
+  return [search, fetch, local];
 }
 
 /** One user request, one assistant turn carrying the tool calls, one answer. */
@@ -161,7 +131,6 @@ function setupIdentityChat(options: {
 function setupChat(options: {
   branded: boolean;
   historical?: boolean;
-  nested?: boolean;
   phone?: boolean;
   longTitle?: boolean;
 }) {
@@ -169,13 +138,11 @@ function setupChat(options: {
     ? "long-title"
     : options.phone
       ? "phone"
-      : options.nested
-        ? "nested"
-        : options.historical
-          ? "historical"
-          : options.branded
-            ? "branded"
-            : "plain";
+      : options.historical
+        ? "historical"
+        : options.branded
+          ? "branded"
+          : "plain";
   return setupIdentityChat({
     variant,
     phone: options.phone,
@@ -187,8 +154,8 @@ function setupChat(options: {
 }
 
 /** Header (expand · badge · name · status) and card of a rendered tool call. */
-function toolCard(root: HTMLElement, toolName: string, index = 0) {
-  const name = within(root).getAllByText(toolName, { exact: true })[index];
+function toolCard(root: HTMLElement, toolName: string) {
+  const name = within(root).getAllByText(toolName, { exact: true })[0];
   if (!name?.parentElement?.parentElement) throw new Error(`Tool row ${toolName} not found`);
   return { name, header: name.parentElement, card: name.parentElement.parentElement };
 }
@@ -271,23 +238,6 @@ export const HistoricalDifferentIcons: AppStory = {
   },
 };
 
-export const Nested: AppStory = {
-  ...Branded,
-  render: () => <AppWithMocks setup={() => setupChat({ branded: true, nested: true })} />,
-  play: async ({ canvasElement }) => {
-    await prepareChat(canvasElement);
-    await expectBranded(canvasElement);
-    const nested = toolCard(canvasElement, NOTION_SEARCH, 1);
-    const badge = within(nested.header).getByRole("button", { name: INFO_BUTTON });
-    await waitFor(() => expect(badge.querySelector("img")).toHaveAttribute("src", NOTION_ICON));
-    await expect(
-      within(toolCard(canvasElement, LOCAL_SEARCH, 1).header).queryByRole("button", {
-        name: /Server information/,
-      })
-    ).not.toBeInTheDocument();
-  },
-};
-
 const phoneParameters = { pixel: { matrix: { viewports: ["phone"] } } };
 const phoneGlobals = { viewport: { value: "mobile1", isRotated: false } };
 
@@ -307,9 +257,7 @@ function PhoneFrameDecorator(Story: ComponentType) {
 
 export const Phone: AppStory = {
   ...Branded,
-  render: () => (
-    <AppWithMocks setup={() => setupChat({ branded: true, nested: true, phone: true })} />
-  ),
+  render: () => <AppWithMocks setup={() => setupChat({ branded: true, phone: true })} />,
   globals: phoneGlobals,
   parameters: phoneParameters,
   play: async (context) => {
@@ -403,7 +351,7 @@ function coderSnapshot(key: string, version: string): MCPToolCallDisplay {
   };
 }
 
-function pluginToolCalls(options: { nested?: boolean }): MuxToolPart[] {
+function pluginToolCalls(): MuxToolPart[] {
   const createChat: MuxToolPart = {
     type: "dynamic-tool",
     toolCallId: "coder-create-chat",
@@ -448,42 +396,17 @@ function pluginToolCalls(options: { nested?: boolean }): MuxToolPart[] {
     output: text("Found: UAT checklist."),
     mcpServer: notionSnapshot(REF_LIVE, "1.2.0"),
   };
-  const nested: MuxToolPart = {
-    type: "dynamic-tool",
-    toolCallId: "coder-code",
-    toolName: "code_execution",
-    state: "output-available",
-    input: { code: "return await mux.tool('coder_create_chat', { task: 'retry' });" },
-    output: { success: true, result: "ok", toolCalls: [], consoleOutput: [], duration_ms: 42 },
-    nestedCalls: [
-      {
-        toolCallId: "nested-coder",
-        toolName: CODER_A_CREATE_CHAT,
-        input: { task: "retry" },
-        output: text("Created chat 7c2d…"),
-        state: "output-available",
-        mcpServer: coderSnapshot(CODER_A_KEY, "2.0.0"),
-      },
-      {
-        toolCallId: "nested-legacy",
-        toolName: CODER_A_LEGACY,
-        input: { workspace: "uat-runner" },
-        output: text("uat-runner: running"),
-        state: "output-available",
-      },
-    ],
-  };
-  return [createChat, listTemplates, legacy, long, notion, ...(options.nested ? [nested] : [])];
+  return [createChat, listTemplates, legacy, long, notion];
 }
 
-function setupPluginChat(options: { nested?: boolean; phone?: boolean }) {
+function setupPluginChat(options: { phone?: boolean }) {
   return setupIdentityChat({
-    variant: `plugin-${options.phone ? "phone" : options.nested ? "nested" : "desktop"}`,
+    variant: `plugin-${options.phone ? "phone" : "desktop"}`,
     phone: options.phone,
     request: "Kick off a UAT chat on Coder and pull the checklist from Notion.",
     lookup: "I’ll use the installed Coder plugin and the Notion connection.",
     answer: "UAT chat created; the checklist is attached above.",
-    toolCalls: pluginToolCalls(options),
+    toolCalls: pluginToolCalls(),
   });
 }
 
@@ -556,23 +479,6 @@ export const PluginServerDetails: AppStory = {
     await userEvent.click(create.name);
     await expect(create.card).toHaveTextContent("Arguments");
     await expect(create.card).toHaveTextContent("Run the UAT round on the pushed SHA");
-  },
-};
-
-export const PluginNested: AppStory = {
-  ...PluginTools,
-  render: () => <AppWithMocks setup={() => setupPluginChat({ nested: true })} />,
-  play: async ({ canvasElement }) => {
-    await preparePluginChat(canvasElement);
-    await expectPluginLabels(canvasElement);
-    // Nested rows go through the same header: shortened with its badge, or raw without one.
-    const nested = toolCard(canvasElement, "coder_create_chat", 1);
-    within(nested.header).getByRole("button", { name: CODER_A_INFO });
-    await expect(nested.header).not.toHaveTextContent(/plugin_[0-9a-f]{16}/);
-    const nestedLegacy = toolCard(canvasElement, CODER_A_LEGACY, 1);
-    await expect(
-      within(nestedLegacy.header).queryByRole("button", { name: /Server information/ })
-    ).not.toBeInTheDocument();
   },
 };
 

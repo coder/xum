@@ -138,6 +138,33 @@ export function buildRegularFileReadCommand(quotedPath: string): string {
 }
 
 /**
+ * A shell condition that fails, before anything is created, when the quoted path names a folder
+ * (or a link to one). `mv` onto a folder moves the temp file into it and succeeds, so the remote
+ * write would report success and leave a stray file, where LocalRuntime's rename fails (EISDIR).
+ */
+export function buildFolderRefusal(quotedPath: string): string {
+  return `{ [ ! -d ${quotedPath} ] || { echo 'Is a directory' >&2; false; }; }`;
+}
+
+/**
+ * A shell command that moves the quoted temp file onto the quoted path, and fails and leaves no
+ * temp file when the path names a folder. buildFolderRefusal's check alone leaves a window: a
+ * plain `mv` onto a folder made after it moves the temp file into the folder. `mv -T` (GNU
+ * coreutils, BusyBox 1.34 and later) renames onto the path itself, and rename(2) fails onto a
+ * folder. When it fails (an `mv` without -T, as on BSD; a folder; any other error), the check runs
+ * again and a plain `mv` repeats any other error with its message. A folder made after that check
+ * takes the temp file, which is then removed from it, since its name is the write's own.
+ */
+export function buildMoveOntoPath(quotedTempPath: string, quotedPath: string): string {
+  const removeTaken = [
+    `TAKEN=${quotedTempPath}`,
+    `TAKEN=${quotedPath}/\${TAKEN##*/}`,
+    `{ [ ! -e "$TAKEN" ] || { rm -f "$TAKEN"; echo 'Is a directory' >&2; false; }; }`,
+  ].join(" && ");
+  return `{ mv -T ${quotedTempPath} ${quotedPath} 2>/dev/null || { ${buildFolderRefusal(quotedPath)} && mv ${quotedTempPath} ${quotedPath} && ${removeTaken}; }; }`;
+}
+
+/**
  * Read file contents as a stream via exec.
  */
 export function readFileViaExec(

@@ -270,6 +270,44 @@ describe("compaction input trim on the wire", () => {
     expect(text).not.toContain(viewText);
   });
 
+  test("a trim that drops the oldest MCP Apps context block keeps the context budget's cut", async () => {
+    // Blocks A and B (40 KB each) passed the 64 KB budget before block C, so the request that
+    // added C sent neither, and every later request starts with C. The trim then drops A's turn:
+    // the compaction request must still leave B out (its run started at C), and send only the
+    // blocks it counted against its budget, C and the live D.
+    const [a, b] = ["a", "b"].map((name) => `<mcp-app-context>${name}${"v".repeat(40_000)}`);
+    const history: MuxMessage[] = [
+      createMuxMessage("viewed-a", "user", `check the map ${"y".repeat(40_000)}`, {
+        mcpAppContext: { before: a },
+      }),
+      createMuxMessage("viewed-a-answer", "assistant", "ok"),
+      createMuxMessage("viewed-b", "user", "zoom in", { mcpAppContext: { before: b } }),
+      createMuxMessage("viewed-b-answer", "assistant", "ok"),
+      createMuxMessage("viewed-c", "user", "zoom out", { mcpAppContext: { before: "VIEW C" } }),
+      createMuxMessage("viewed-c-answer", "assistant", "ok"),
+      HISTORY[HISTORY.length - 1],
+    ];
+    const payload = await assemblePromptPayload({
+      history,
+      systemMessage: "You summarize conversations.",
+      modelString: "openai:gpt-5.2",
+      providerForMessages: "openai",
+      effectiveThinkingLevel: "high",
+      effectiveAgentId: "compact",
+      toolNamesForSentinel: [],
+      workspaceId: "ws",
+      compactionInputBudgetTokens: 5_000,
+      requestContextMessage: createMuxMessage("ctx", "user", "VIEW D"),
+    });
+    const text = JSON.stringify(payload.messages);
+    expect(text).toContain("Compaction input trimmed");
+    expect(text).not.toContain("check the map");
+    expect(text).toContain("zoom in");
+    expect(text).not.toContain(b.slice(0, 40));
+    expect(text).toContain("VIEW C");
+    expect(text).toContain("VIEW D");
+  });
+
   test("sizes the redacted projection: provider-invisible output does not trigger a trim", async () => {
     // Most of this result is ui_only data, which applyToolOutputRedaction removes before send.
     const uiOnlyTurn: MuxMessage[] = [

@@ -287,6 +287,9 @@ async function startScenario(options: {
     await env.orpc.config.updateModelFallbacks({
       modelFallbacks: { [MODEL]: { models: [FALLBACK_MODEL] } },
     });
+  // The bands were measured with every tool loaded. Tool search defers rarely used built-ins
+  // on Anthropic, which trades tool schemas for scratchpad pad at another chars-per-token ratio.
+  await env.config.updateToolSearchEnabled(false);
   await env.services.experimentsService.setOverride(EXPERIMENT_IDS.TOKEN_BUDGET, true);
   await env.services.experimentsService.setOverride(EXPERIMENT_IDS.MEMORY, true);
   // The slider is persisted per model in config.json, as Settings writes it.

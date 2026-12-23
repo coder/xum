@@ -237,6 +237,7 @@ describe("createDisplayUsage", () => {
     test.each([
       ["openai:gpt-6.2-sol", 2, 0.1, 10],
       ["openai:gpt-6.2-astra", 8, 0.4, 40],
+      ["openai:gpt-6.3-astra", 8, 0.4, 40],
       ["openai:gpt-6.1-sol", 2, 0.1, 10],
       ["openai:gpt-6-luna", 0.1, 0.01, 0.5],
     ] as const)(
@@ -1058,6 +1059,19 @@ describe("OpenAI service-tier pricing (#4352)", () => {
     }
   });
 
+  // https://developers.openai.com/api/docs/models/gpt-6.3-astra: "Fast mode costs twice the
+  // Standard rate for the same context length"; it has no Ultrafast or Flex rate. A reported
+  // Ultrafast response still prices at the 6x fallback, so it is never under-counted.
+  test("prices GPT-6.3 Astra Fast at 2x in both bands, Flex at Standard, Ultrafast at 6x", () => {
+    const model = "openai:gpt-6.3-astra";
+    for (const inputTokens of [100_000, 300_000]) {
+      const standard = cost(model, inputTokens);
+      expect(cost(model, inputTokens, "priority")).toBeCloseTo(2 * standard, 9);
+      expect(cost(model, inputTokens, "flex")).toBe(standard);
+      expect(cost(model, inputTokens, "ultrafast")).toBeCloseTo(6 * standard, 9);
+    }
+  });
+
   test("keeps included costs at zero whatever tier was reported", () => {
     const usage = createDisplayUsage(
       { inputTokens: 100_000, outputTokens: 1_000 },
@@ -1083,6 +1097,21 @@ describe("OpenAI service-tier pricing (#4352)", () => {
   });
 });
 
+test.each([
+  ["anthropic:claude-opus-5-6", 0.4, 0.5, 0.02, 2],
+  ["anthropic:claude-sonnet-5-6", 0.2, 0.25, 0.01, 1],
+] as const)("prices 100K tokens in each %s usage class", (model, input, write, read, output) => {
+  const usage = createDisplayUsage(
+    { inputTokens: 300_000, cachedInputTokens: 100_000, outputTokens: 100_000 },
+    model,
+    { anthropic: { cacheCreationInputTokens: 100_000 } }
+  );
+  expect(usage?.input.cost_usd).toBeCloseTo(input, 10);
+  expect(usage?.cacheCreate.cost_usd).toBeCloseTo(write, 10);
+  expect(usage?.cached.cost_usd).toBeCloseTo(read, 10);
+  expect(usage?.output.cost_usd).toBeCloseTo(output, 10);
+});
+
 describe("Anthropic Fast mode pricing", () => {
   const display = (model: string, speed?: string) => {
     const usage = createDisplayUsage(
@@ -1103,6 +1132,7 @@ describe("Anthropic Fast mode pricing", () => {
     for (const model of [
       "anthropic:claude-fable-5-2",
       "anthropic:claude-mythos-5-2",
+      "anthropic:claude-opus-5-6",
       "anthropic:claude-opus-5-5",
       "anthropic:claude-opus-4-8",
     ]) {

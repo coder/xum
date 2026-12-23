@@ -1,3 +1,4 @@
+import type { WorkspaceCliHost } from "@/node/orpc/workspaceCliHost";
 import type { IJSRuntimeFactory } from "@/node/services/ptc/runtime";
 import type { RowTreeClient } from "@/node/orpc/staticWorkspaceView/rowTreeClient";
 import type { IncomingHttpHeaders } from "http";
@@ -39,7 +40,6 @@ import type { SessionTapeFolderService } from "@/node/services/sessionTapes/sess
 import type { MemoryService } from "@/node/services/memoryService";
 import type { MemoryConsolidationService } from "@/node/services/memoryConsolidationService";
 import type { MemoryMetaService } from "@/node/services/memoryMeta";
-import type { RefineService } from "@/node/services/refinement/refineService";
 import type { WorkspaceMcpOverridesService } from "@/node/services/workspaceMcpOverridesService";
 import type { MCPServerManager } from "@/node/services/mcpServerManager";
 import type { AgentPluginInstallService } from "@/node/services/agentPlugins/installService";
@@ -78,6 +78,7 @@ import type { OrpcEffectServices } from "@/node/orpc/effectContext";
 export interface ORPCContext extends WithEffectContext<OrpcEffectServices> {
   /** Only `xum server` sets it: the static workspace view's row trees (workspace.history.tail). */
   rowTreeClient?: RowTreeClient;
+  workspaceCli?: WorkspaceCliHost;
   config: Config;
   sessionLocator: WorkspaceSessionLocator;
   providersConfigStore: ProvidersConfigStore;
@@ -121,7 +122,6 @@ export interface ORPCContext extends WithEffectContext<OrpcEffectServices> {
   memoryService: MemoryService;
   memoryMetaService: MemoryMetaService;
   memoryConsolidationService: MemoryConsolidationService;
-  refineService: RefineService;
   sessionUsageService: SessionUsageService;
   evaluationService: EvaluationService;
   instructionsService: InstructionsService;

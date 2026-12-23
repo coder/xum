@@ -31,6 +31,7 @@ import {
   unreachableError,
   type ArtifactsContext,
 } from "./artifactsOperations";
+import { realpathKeepingBackslash } from "@/node/utils/fs";
 
 /**
  * Pinned workspace files (Artifacts M4, Concept C): the user can open any file in the Artifacts
@@ -223,7 +224,7 @@ function isAbsoluteOn(location: AvailableLocation, filePath: string): boolean {
 /** Real path of a folder where the checkout lives, or null when it is missing. */
 async function realDirOn(location: AvailableLocation, dir: string): Promise<string | null> {
   if (location.kind === "runtime") return resolveRealDirOnRuntime(location.runtime, dir);
-  return fs.realpath(dir).catch(() => null);
+  return realpathKeepingBackslash(dir).catch(() => null);
 }
 
 /**
@@ -376,7 +377,7 @@ function hostReadOptions(location: Extract<CheckoutLocation, { kind: "host" }>) 
  * below the root keep the symlink refusal. A missing root stays as is and reads as missing.
  */
 async function realHostRoot(root: string): Promise<string> {
-  return fs.realpath(root).catch(() => root);
+  return realpathKeepingBackslash(root).catch(() => root);
 }
 
 /**
@@ -488,7 +489,7 @@ export async function unpinFile(
 
 export async function readPinnedFile(
   context: ArtifactsContext,
-  input: { workspaceId: string; path: string }
+  input: { workspaceId: string; path: string; downloadChunk?: number | null }
 ): Promise<ArtifactReadOutcome> {
   assertArtifactsEnabled(context);
   const location = await resolveForPinned(context, input.workspaceId);
@@ -499,7 +500,7 @@ export async function readPinnedFile(
   if (!pinned.includes(input.path)) {
     return { success: false, error: `File is not pinned: ${input.path}` };
   }
-  const options = PINNED_READ_OPTIONS;
+  const options = { ...PINNED_READ_OPTIONS, downloadChunk: input.downloadChunk };
   const { root, relPath } = pinTarget(location, input.path);
   if (location.kind === "runtime") {
     try {
@@ -519,12 +520,10 @@ export async function readPinnedFile(
   }
   return toArtifactReadOutcome(
     input.path,
-    await readArtifactBytesFromDir(
-      await realHostRoot(root),
-      relPath,
-      MAX_ARTIFACT_READ_BYTES,
-      hostReadOptions(location)
-    ),
+    await readArtifactBytesFromDir(await realHostRoot(root), relPath, MAX_ARTIFACT_READ_BYTES, {
+      ...hostReadOptions(location),
+      downloadChunk: input.downloadChunk,
+    }),
     MAX_ARTIFACT_READ_BYTES
   );
 }

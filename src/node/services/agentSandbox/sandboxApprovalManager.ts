@@ -20,9 +20,9 @@ export class SandboxApprovalManager {
   private noUserToAnswer = false;
 
   /**
-   * For a process that no user can answer, such as the `xum run` and `xum workflow` CLIs: their
-   * agents (sub-agents and workflow agents too) get no tool policy that says so, and a request
-   * there would wait forever.
+   * For a process that no user can answer, such as the `xum run` and `xum workflow` CLIs, where a
+   * request would wait forever. Their turns already deny at once (noInteractiveUser); this also
+   * covers a request from outside a turn.
    */
   denyAllRequests(): void {
     this.noUserToAnswer = true;
@@ -77,6 +77,11 @@ export class SandboxApprovalManager {
     const pending = this.pendingByWorkspace.get(workspaceId);
     if (!pending) return [];
     return [...pending.values()].flatMap((entry) => (entry.event ? [entry.event] : []));
+  }
+
+  /** Whether a bash call of the workspace waits for the user's answer. */
+  hasPending(workspaceId: string): boolean {
+    return (this.pendingByWorkspace.get(workspaceId)?.size ?? 0) > 0;
   }
 
   /** Answers a pending request; false when none is pending (already answered, or gone). */

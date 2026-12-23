@@ -1,4 +1,6 @@
 import { spawn } from "node:child_process";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import { RemoteRuntime, type SpawnResult } from "./RemoteRuntime";
 import type { ExecOptions, ExecStream } from "./Runtime";
 
@@ -171,3 +173,22 @@ export const MISSING_CWD_COMMANDS: readonly string[] = [
   'echo line1\npwd\necho "var=$XUM_TEST_VAR"',
   "echo line1\n}\npwd\n{ true",
 ];
+
+/**
+ * Writes an `mv` into `binDir` that runs the shell `lines` and then the real mv, which `lines` can
+ * run as "$REAL_MV". With `binDir` first on PATH, a test acts at the moment a write command moves
+ * its temp file into place.
+ */
+export async function writeMvWrapper(binDir: string, lines: string[]): Promise<void> {
+  const PATH = (process.env.PATH ?? "")
+    .split(path.delimiter)
+    .filter((dir) => dir !== binDir)
+    .join(path.delimiter);
+  const realMv = Bun.which("mv", { PATH });
+  if (realMv == null) throw new Error("mv is not on PATH");
+  await fs.writeFile(
+    path.join(binDir, "mv"),
+    ["#!/bin/sh", `REAL_MV='${realMv}'`, ...lines, 'exec "$REAL_MV" "$@"', ""].join("\n"),
+    { mode: 0o755 }
+  );
+}

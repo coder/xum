@@ -42,7 +42,7 @@ _Automated by the `<workflow-name>` workflow (GitHub Actions)._
 
 - Before opening a PR, check that the branch name fits the work and the base is right; rebase onto `main` when the work started from another PR's branch.
 - Reuse the open PR; never close or recreate it without instruction. Once a branch is on the remote, commit and push each completed change set before you respond. Force-push minor updates; otherwise add a commit so the timeline stays readable.
-- Open a PR ready for review when it is meant to land, not as a draft: drafts skip the PR story lane, and `gh pr ready` reruns every PR job (the `pull_request` types in `.github/workflows/pr.yml`).
+- Open a PR ready for review when it is meant to land, not as a draft: Codex does not review drafts, and `gh pr ready` reruns every PR job (the `pull_request` types in `.github/workflows/pr.yml`).
 - **Never merge, enqueue or enable auto-merge unless the user explicitly asked you to land the PR.**
 - Use `gh stack` for stacked PRs and keep every PR linked in the native stack, not only chained by base branch.
 - Compaction summaries and checkpoints record whether a PR exists and the remote state (CI, reviews, divergence).
@@ -50,6 +50,7 @@ _Automated by the `<workflow-name>` workflow (GitHub Actions)._
 ## Before the first push of a fix
 
 - Find every other code path that reads the same input or makes the same decision: search for the function, the constant, the file name and the error text. Make each one agree with the fix and cover it with a test, or say in the PR body why it does not need the change. For a CI path filter, list every file the job reads (configs, `Makefile`, `package.json`, `bun.lock`, the workflow file) and check that a change to each one triggers the job.
+- For an iOS feature or route change, check **Try the demo**. Follow a badge or setting into its detail, exercise the action, then reopen it. Keep offline fixtures and updates in `ios/Xum/Demo/` consistent and cover the behavior in `ios/XumTests/Demo*`. If the action needs an external service, keep it unavailable and note that limit in the PR.
 - Asked to fix a CI failure: reproduce it locally and get it green there first.
 
 ## Readiness loop

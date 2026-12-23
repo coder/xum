@@ -60,16 +60,6 @@ describe("built-in agent definitions", () => {
     expect(desktop?.frontmatter.tools?.remove ?? []).toContain("task");
   });
 
-  test("plan is workflow-runnable but not a general subagent", () => {
-    const pkgs = getBuiltInAgentDefinitions();
-    const byId = new Map(pkgs.map((pkg) => [pkg.id, pkg] as const));
-
-    const plan = byId.get("plan");
-    expect(plan).toBeTruthy();
-    expect(plan?.frontmatter.subagent?.runnable).toBe(false);
-    expect(plan?.frontmatter.subagent?.workflow_runnable).toBe(true);
-  });
-
   test("explore agent allows skill tools", () => {
     const pkgs = getBuiltInAgentDefinitions();
     const byId = new Map(pkgs.map((pkg) => [pkg.id, pkg] as const));
@@ -124,7 +114,7 @@ describe("built-in agent definitions", () => {
     expect(explore?.frontmatter.tools?.remove ?? []).toContain("task_apply_git_patch");
   });
 
-  test("exec can ask the user questions at top level but not as a sub-agent", () => {
+  test("exec can ask the user questions at top level and as a sub-agent", () => {
     const exec = getBuiltInAgentDefinitions().find((pkg) => pkg.id === "exec");
     expect(exec).toBeTruthy();
     const agents = [{ tools: exec?.frontmatter.tools }];
@@ -136,6 +126,6 @@ describe("built-in agent definitions", () => {
       );
 
     expect(resolveNames(false)).toEqual(["ask_user_question"]);
-    expect(resolveNames(true)).toEqual([]);
+    expect(resolveNames(true)).toEqual(["ask_user_question"]);
   });
 });

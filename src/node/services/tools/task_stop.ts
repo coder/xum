@@ -1,4 +1,5 @@
 import { tool } from "ai";
+import type { z } from "zod";
 
 import { getErrorMessage } from "@/common/utils/errors";
 import type { ToolConfiguration, ToolFactory } from "@/common/utils/tools/tools";
@@ -9,6 +10,11 @@ import { TASK_TERMINATION_TOOL_TIMEOUT_MS } from "@/constants/terminationTimeout
 import { log } from "@/node/services/log";
 import { raceWithAbortAndTimeout } from "@/node/utils/concurrency/withTimeout";
 import { isWorkspaceTurnTaskId } from "@/node/services/taskHandleStore";
+import {
+  endWatcherOfRun,
+  fromWatcherTaskId,
+  toWatcherTaskId,
+} from "@/node/services/watchers/durableWatchers";
 import { fromBashTaskId, isWorkflowRunTaskId } from "./taskId";
 import {
   dedupeStrings,
@@ -83,16 +89,130 @@ async function interruptWorkflowRun(
   };
 }
 
+async function stopBashTask(
+  config: ToolConfiguration,
+  taskService: ReturnType<typeof requireTaskService>,
+  workspaceId: string,
+  taskId: string,
+  processId: string
+) {
+  if (!config.backgroundProcessManager) {
+    return {
+      status: "error" as const,
+      taskId,
+      error: "Background process manager not available",
+    };
+  }
+
+  const proc = await config.backgroundProcessManager.getProcess(processId);
+  if (!proc) {
+    return { status: "not_found" as const, taskId };
+  }
+
+  const inScope =
+    proc.workspaceId === workspaceId ||
+    (config.bashVariant !== "bashOnly" &&
+      (await taskService.isDescendantAgentTask(workspaceId, proc.workspaceId)));
+  if (!inScope) {
+    return { status: "invalid_scope" as const, taskId };
+  }
+
+  const watcher = await endWatcherOfRun(config.watchers, proc);
+  if (watcher != null) {
+    return {
+      status: "stopped" as const,
+      taskId,
+      stoppedTaskIds: [taskId, toWatcherTaskId(watcher)],
+    };
+  }
+
+  const terminateResult = await config.backgroundProcessManager.terminate(processId, {
+    monitorDisposition: "discard",
+  });
+  if (!terminateResult.success) {
+    return { status: "error" as const, taskId, error: terminateResult.error };
+  }
+
+  return { status: "stopped" as const, taskId, stoppedTaskIds: [taskId] };
+}
+
+function agentTaskStopStatus(
+  taskId: string,
+  stopResult: Awaited<ReturnType<ReturnType<typeof requireTaskService>["stopDescendantAgentTask"]>>
+) {
+  if (!stopResult.success) {
+    const msg = stopResult.error;
+    // Exact-match the canonical scope errors: aggregated cleanup failures
+    // may mention "descendant" or "not found" and must stay actionable errors.
+    if (msg === "Task not found") {
+      return { status: "not_found" as const, taskId };
+    }
+    if (msg === "Task is not a descendant of this workspace") {
+      return { status: "invalid_scope" as const, taskId };
+    }
+    return { status: "error" as const, taskId, error: msg };
+  }
+
+  return stopResult.data.stoppedTaskIds.length === 0
+    ? { status: "already_inactive" as const, taskId }
+    : {
+        status: "stopped" as const,
+        taskId,
+        stoppedTaskIds: stopResult.data.stoppedTaskIds,
+      };
+}
+
+async function stopWatcherTask(
+  config: ToolConfiguration,
+  workspaceId: string,
+  taskId: string,
+  name: string
+) {
+  if (config.watchers == null) {
+    return { status: "error" as const, taskId, error: "Durable watchers are not available" };
+  }
+  return (await config.watchers.stop(workspaceId, name))
+    ? { status: "stopped" as const, taskId, stoppedTaskIds: [taskId] }
+    : { status: "not_found" as const, taskId };
+}
+
+async function stopWorkspaceTurn(config: ToolConfiguration, workspaceId: string, taskId: string) {
+  const interruptResult = await requireWorkspaceTurnManager(
+    config,
+    "task_stop"
+  ).interruptWorkspaceTurn(workspaceId, taskId);
+  if (!interruptResult.success) {
+    const msg = interruptResult.error;
+    if (/not found/i.test(msg) || /scope/i.test(msg)) {
+      return { status: "invalid_scope" as const, taskId };
+    }
+    return { status: "error" as const, taskId, error: msg };
+  }
+  return {
+    status: "stopped" as const,
+    taskId,
+    note: "Workspace turn stopped. The workspace is preserved for future messages.",
+  };
+}
+
 export const createTaskStopTool: ToolFactory = (config: ToolConfiguration) => {
-  return tool({
-    description: TOOL_DEFINITIONS.task_stop.description,
-    inputSchema: TOOL_DEFINITIONS.task_stop.schema,
+  const jobsOnly = config.bashVariant === "bashOnly";
+  const { schema } = TOOL_DEFINITIONS.task_stop;
+  const inputSchema = jobsOnly
+    ? schema
+        .omit({ task_ids: true })
+        .extend({ job_ids: schema.shape.task_ids.describe("Job IDs from job_list.") })
+    : schema;
+  return tool<z.infer<typeof inputSchema>, unknown, Record<string, unknown>>({
+    description: jobsOnly
+      ? "Stop background processes (bash:), durable monitors (watch:) or workflow runs. Use xum stop for a workspace."
+      : TOOL_DEFINITIONS.task_stop.description,
+    inputSchema,
     execute: async (args, { abortSignal }): Promise<unknown> => {
       const workspaceId = requireWorkspaceId(config, "task_stop");
       const taskService = requireTaskService(config, "task_stop");
-      const workspaceTurnManager = requireWorkspaceTurnManager(config, "task_stop");
 
-      const uniqueTaskIds = dedupeStrings(args.task_ids);
+      const uniqueTaskIds = dedupeStrings("job_ids" in args ? args.job_ids : args.task_ids);
 
       const results = await Promise.all(
         uniqueTaskIds.map(async (taskId) => {
@@ -110,89 +230,27 @@ export const createTaskStopTool: ToolFactory = (config: ToolConfiguration) => {
                 return await interruptWorkflowRun(config, workspaceId, taskId);
               }
 
-              if (isWorkspaceTurnTaskId(taskId)) {
-                const interruptResult = await workspaceTurnManager.interruptWorkspaceTurn(
-                  workspaceId,
-                  taskId
-                );
-                if (!interruptResult.success) {
-                  const msg = interruptResult.error;
-                  if (/not found/i.test(msg) || /scope/i.test(msg)) {
-                    return { status: "invalid_scope" as const, taskId };
-                  }
-                  return { status: "error" as const, taskId, error: msg };
-                }
-                return {
-                  status: "stopped" as const,
-                  taskId,
-                  note: "Workspace turn stopped. The workspace is preserved for future messages.",
-                };
-              }
-
               const maybeProcessId = fromBashTaskId(taskId);
               if (taskId.startsWith("bash:") && !maybeProcessId) {
                 return { status: "error" as const, taskId, error: "Invalid bash taskId." };
               }
 
               if (maybeProcessId) {
-                if (!config.backgroundProcessManager) {
-                  return {
-                    status: "error" as const,
-                    taskId,
-                    error: "Background process manager not available",
-                  };
-                }
-
-                const proc = await config.backgroundProcessManager.getProcess(maybeProcessId);
-                if (!proc) {
-                  return { status: "not_found" as const, taskId };
-                }
-
-                const inScope =
-                  proc.workspaceId === workspaceId ||
-                  (await taskService.isDescendantAgentTask(workspaceId, proc.workspaceId));
-                if (!inScope) {
-                  return { status: "invalid_scope" as const, taskId };
-                }
-
-                const terminateResult = await config.backgroundProcessManager.terminate(
-                  maybeProcessId,
-                  {
-                    monitorDisposition: "discard",
-                  }
-                );
-                if (!terminateResult.success) {
-                  return { status: "error" as const, taskId, error: terminateResult.error };
-                }
-
-                return {
-                  status: "stopped" as const,
-                  taskId,
-                  stoppedTaskIds: [taskId],
-                };
+                return await stopBashTask(config, taskService, workspaceId, taskId, maybeProcessId);
               }
 
-              const stopResult = await taskService.stopDescendantAgentTask(workspaceId, taskId);
-              if (!stopResult.success) {
-                const msg = stopResult.error;
-                // Exact-match the canonical scope errors: aggregated cleanup failures
-                // may mention "descendant" or "not found" and must stay actionable errors.
-                if (msg === "Task not found") {
-                  return { status: "not_found" as const, taskId };
-                }
-                if (msg === "Task is not a descendant of this workspace") {
-                  return { status: "invalid_scope" as const, taskId };
-                }
-                return { status: "error" as const, taskId, error: msg };
+              const watcherName = fromWatcherTaskId(taskId);
+              if (watcherName != null) {
+                return await stopWatcherTask(config, workspaceId, taskId, watcherName);
               }
 
-              return stopResult.data.stoppedTaskIds.length === 0
-                ? { status: "already_inactive" as const, taskId }
-                : {
-                    status: "stopped" as const,
-                    taskId,
-                    stoppedTaskIds: stopResult.data.stoppedTaskIds,
-                  };
+              if (jobsOnly) return { status: "invalid_scope" as const, taskId };
+              if (isWorkspaceTurnTaskId(taskId))
+                return await stopWorkspaceTurn(config, workspaceId, taskId);
+              return agentTaskStopStatus(
+                taskId,
+                await taskService.stopDescendantAgentTask(workspaceId, taskId)
+              );
             } catch (error: unknown) {
               return { status: "error" as const, taskId, error: getErrorMessage(error) };
             }
@@ -221,7 +279,15 @@ export const createTaskStopTool: ToolFactory = (config: ToolConfiguration) => {
         })
       );
 
-      return parseToolResult(TaskStopToolResultSchema, { results }, "task_stop");
+      const parsed = parseToolResult(TaskStopToolResultSchema, { results }, "task_stop");
+      if (!jobsOnly) return parsed;
+      return {
+        results: parsed.results.map(({ taskId, ...row }) => {
+          if (row.status !== "stopped") return { jobId: taskId, ...row };
+          const { stoppedTaskIds, ...stop } = row;
+          return { jobId: taskId, ...stop, stoppedJobIds: stoppedTaskIds };
+        }),
+      };
     },
   });
 };

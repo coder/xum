@@ -355,7 +355,7 @@ export interface StepApplyDeps {
 
 /**
  * A tool output as the row keeps it: what the turn sent for it, so the next turn's rebuild
- * repeats those bytes (prompt-cache prefix, requestPrefixParity.oracle.ts).
+ * repeats those bytes (prompt-cache prefix, requestPrefixParity.tear.test.ts).
  * - `undefined` went out as JSON null (the AI SDK's toJSONValue). A part without an output is no
  *   readable row (isReadableHistoryMessage), so the whole assistant row vanished from every later
  *   request.
@@ -399,6 +399,24 @@ export class StepApply {
     streamInfo.receivedTerminalEvent = false;
     streamInfo.terminalFinishReason = undefined;
     streamInfo.terminalRawFinishReason = undefined;
+  }
+
+  /**
+   * Discards the parts after the first `keptCount` (a refused response's output). Returns the
+   * stream-rewind window that covers them, or undefined when there are none.
+   */
+  static rewindParts(
+    streamInfo: StepStream,
+    keptCount: number
+  ): TurnState["rewinds"][number] | undefined {
+    // Every part of a running turn carries the timestamp its fold stamped.
+    const fromTimestamp = streamInfo.parts.splice(keptCount)[0]?.timestamp;
+    if (fromTimestamp === undefined) {
+      return undefined;
+    }
+    const rewind = { fromTimestamp, timestamp: nextPartTimestamp(streamInfo) };
+    streamInfo.rewinds.push(rewind);
+    return rewind;
   }
 
   /**
@@ -519,7 +537,7 @@ export class StepApply {
         this.recordStepUsage(workspaceId, streamInfo, intent.usage, intent.providerMetadata);
         return undefined;
       case "RecordInFlightUsage":
-        return this.deps.usageLedger.recordInFlight(workspaceId, streamInfo);
+        return this.recordInFlightUsage(workspaceId, streamInfo);
       case "FlushPartialWrite":
         return this.deps.flushPartialWrite(workspaceId, streamInfo);
       case "Fail":
@@ -616,6 +634,12 @@ export class StepApply {
     });
     streamInfo.currentStepStartIndex = streamInfo.parts.length;
     this.deps.turnEvents.emitTurnEvent(usageEvent);
+  }
+
+  private recordInFlightUsage(workspaceId: WorkspaceId, streamInfo: StepStream): Promise<void> {
+    const recorded = this.deps.usageLedger.recordInFlight(workspaceId, streamInfo);
+    const stepCosts = streamInfo.request.stepCosts;
+    return stepCosts == null ? recorded : recorded.then(() => stepCosts.stepRecorded());
   }
 
   private updateReasoningPart(

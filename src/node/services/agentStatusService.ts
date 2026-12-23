@@ -619,9 +619,8 @@ export class AgentStatusService {
    * - A turn still being persisted (snapshot prefix rows with no user row
    *   after them) and a routed turn that has no committed reply yet — the
    *   turn a pre-dispatch or per-step gate can still refuse and stamp, up to
-   *   a Retry of an unanswered row — are excluded until they settle. That is
-   *   why the idle turn exclusion /refine holds is not needed here: overlap
-   *   with PREPARING or STREAMING never exposes the overlapping turn.
+   *   a Retry of an unanswered row — are excluded until they settle, so
+   *   overlap with PREPARING or STREAMING never exposes the overlapping turn.
    *
    * The caller re-verifies the returned rows right before dispatch
    * (trailingRowsStillEligible) for the remaining case: a settled row refused

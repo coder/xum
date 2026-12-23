@@ -3549,19 +3549,8 @@ describe("WorkflowRunner", () => {
               timeoutMs = limits.timeoutMs;
             },
             registerFunction: noop,
-            registerObject: noop,
-            registerPromiseFunction: noop,
-            registerSyncFunction: noop,
-            setVarsProperty: noop,
-            setKernelRecordBounds: noop,
-            setCaptureResultSanitizer: noop,
-            setPendingJobGate: noop,
-            onEvent: noop,
             abort: noop,
             getAbortSignal() {
-              return undefined;
-            },
-            takeActiveHostCallId() {
               return undefined;
             },
             async eval() {

@@ -4,6 +4,7 @@ import {
 } from "@/common/constants/toolLimits";
 import assert from "@/common/utils/assert";
 import { isPlainObject } from "@/common/utils/isPlainObject";
+import { MCP_ERROR_CONTENT_MARKER } from "@/common/utils/tools/mcpErrorResult";
 import { log } from "@/node/services/log";
 
 /**
@@ -15,6 +16,16 @@ import { log } from "@/node/services/log";
  * pass normal screenshots while preventing pathological payloads.
  */
 export const MAX_IMAGE_DATA_BYTES = 8 * 1024 * 1024; // 8MB guard per image
+
+/**
+ * Per-result bounds on binary parts, so many parts under the per-image guard
+ * cannot multiply it. Clients replay these parts (iOS caches at most 20 cards
+ * and 32 MiB per result), so the server stays inside those budgets.
+ */
+export const MAX_MEDIA_PARTS_PER_RESULT = 20;
+export const MAX_MEDIA_DATA_BYTES_PER_RESULT = 24 * 1024 * 1024;
+// RFC 6838 caps type and subtype at 127 characters each.
+export const MAX_MEDIA_TYPE_CHARS = 255;
 
 /**
  * MCP CallToolResult content types (MCP spec wire shapes)
@@ -165,6 +176,10 @@ function omittedPartsNotice(count: number): string {
   return `[${count} content part(s) omitted: MCP tool result exceeds the ${formatBytesSI(MCP_TOOL_RESULT_MAX_TEXT_BYTES)} text cap]`;
 }
 
+function omittedMediaNotice(count: number): string {
+  return `[${count} media part(s) omitted: an MCP tool result carries at most ${MAX_MEDIA_PARTS_PER_RESULT} media parts and ${formatBytesSI(MAX_MEDIA_DATA_BYTES_PER_RESULT)} of media data, each with a media type of at most ${MAX_MEDIA_TYPE_CHARS} characters.]`;
+}
+
 function omittedValueNotice(kind: string, byteLength: number): string {
   return `[MCP ${kind} omitted: ${formatBytesSI(byteLength)} exceeds the ${formatBytesSI(MCP_TOOL_RESULT_MAX_TEXT_BYTES)} cap. Narrow the query to reduce output size.]`;
 }
@@ -203,6 +218,57 @@ function toGuardedMediaPart(
     };
   }
   return { type: "media", data: data ?? "", mediaType };
+}
+
+/** Media admitted so far in one result, and the parts dropped past its caps. */
+interface MediaBudget {
+  parts: number;
+  bytes: number;
+  omitted: number;
+}
+
+/**
+ * Guard one binary part, then charge it against the result's media caps.
+ * Returns the part to keep (media, or the per-part omission text), or nothing
+ * when it counts toward the result's single omission note.
+ */
+function admitMediaPart(
+  budget: MediaBudget,
+  kind: string,
+  data: string | undefined,
+  mediaType: unknown
+): AISDKContentPart[] {
+  // Server-supplied, so the declared string type is not trusted.
+  if (typeof mediaType !== "string" || mediaType.length > MAX_MEDIA_TYPE_CHARS) {
+    budget.omitted += 1;
+    return [];
+  }
+  const part = toGuardedMediaPart(kind, data, mediaType);
+  if (part.type !== "media") {
+    return [part];
+  }
+  if (
+    budget.parts >= MAX_MEDIA_PARTS_PER_RESULT ||
+    budget.bytes + part.data.length > MAX_MEDIA_DATA_BYTES_PER_RESULT
+  ) {
+    budget.omitted += 1;
+    return [];
+  }
+  budget.parts += 1;
+  budget.bytes += part.data.length;
+  return [part];
+}
+
+function mediaOmissionNotes(budget: MediaBudget): AISDKContentPart[] {
+  if (budget.omitted === 0) {
+    return [];
+  }
+  log.warn("[MCP] tool result media exceeded per-result caps, omitting", {
+    omittedMediaParts: budget.omitted,
+    keptMediaParts: budget.parts,
+    keptMediaBytes: budget.bytes,
+  });
+  return [{ type: "text", text: omittedMediaNotice(budget.omitted) }];
 }
 
 /** Only an object-valued `_meta` is protocol metadata; malformed values pass through. */
@@ -269,8 +335,6 @@ export function omitMCPProtocolMeta(result: unknown): unknown {
   assert(!hasProtocolMeta(stripped), "MCP result still carries protocol _meta after omission");
   return stripped;
 }
-
-const MCP_ERROR_CONTENT_MARKER = "[Tool reported an error]";
 
 /**
  * Transform MCP tool result to AI SDK format.
@@ -361,18 +425,24 @@ export function transformMCPResult(result: unknown): unknown {
     truncated ||= capped.truncated;
     transformedContent.push({ type: "text", text: capped.text });
   };
+  const mediaBudget: MediaBudget = { parts: 0, bytes: 0, omitted: 0 };
   for (const item of typed.content) {
     if (item.type === "text") {
       pushCappedText(item.text);
     } else if (item.type === "image") {
       // Ensure mediaType is present - default to image/png if missing
-      transformedContent.push(toGuardedMediaPart("Image", item.data, item.mimeType || "image/png"));
+      transformedContent.push(
+        ...admitMediaPart(mediaBudget, "Image", item.data, item.mimeType || "image/png")
+      );
     } else if (item.type === "audio") {
-      transformedContent.push(toGuardedMediaPart("Audio", item.data, item.mimeType || "audio/wav"));
+      transformedContent.push(
+        ...admitMediaPart(mediaBudget, "Audio", item.data, item.mimeType || "audio/wav")
+      );
     } else if (item.type === "resource") {
       if (typeof item.resource.blob === "string") {
         transformedContent.push(
-          toGuardedMediaPart(
+          ...admitMediaPart(
+            mediaBudget,
             "Resource",
             item.resource.blob,
             item.resource.mimeType ?? "application/octet-stream"
@@ -396,6 +466,7 @@ export function transformMCPResult(result: unknown): unknown {
       omittedParts: omitted,
     });
   }
+  transformedContent.push(...mediaOmissionNotes(mediaBudget));
 
   // The model-output "content" shape has no error flag, so error results
   // carrying binary payloads get an explicit text marker instead of bypassing
@@ -405,18 +476,6 @@ export function transformMCPResult(result: unknown): unknown {
   }
 
   return { type: "content", value: transformedContent };
-}
-
-/**
- * Whether a tool output is an MCP error result that transformMCPResult rewrote into the content
- * shape (it carried binary parts), where the leading marker text is the only sign of the error.
- */
-export function isMCPErrorContentOutput(output: unknown): boolean {
-  if (!isPlainObject(output) || output.type !== "content" || !Array.isArray(output.value)) {
-    return false;
-  }
-  const first: unknown = output.value[0];
-  return isPlainObject(first) && first.type === "text" && first.text === MCP_ERROR_CONTENT_MARKER;
 }
 
 /**

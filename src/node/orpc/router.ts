@@ -108,6 +108,7 @@ import {
   createWorkspace,
   forkWorkspace,
   getBackgroundBashOutput,
+  stopWatcher,
   getWorkspaceGoal,
   getWorkspaceGoalBoard,
   getWorkspacePlanContent,
@@ -142,8 +143,10 @@ import {
   subscribeDevTools,
   subscribeReviewState,
   subscribeDrafts,
+  subscribeGoalBoardChanges,
   subscribeLogs,
   subscribeBackgroundBashes,
+  subscribeWatchers,
   subscribeMemoryChanges,
   subscribeMetadata,
   subscribeOpenSettings,
@@ -1716,6 +1719,21 @@ export const router = (authToken?: string) => {
             context.projectService.setIdleCompactionHours(input.projectPath, input.hours)
           ),
       },
+
+      idleCleanup: {
+        get: t
+          .input(schemas.projects.idleCleanup.get.input)
+          .output(schemas.projects.idleCleanup.get.output)
+          .handler(({ context, input }) =>
+            context.projectService.getIdleCleanupPolicy(input.projectPath)
+          ),
+        set: t
+          .input(schemas.projects.idleCleanup.set.input)
+          .output(schemas.projects.idleCleanup.set.output)
+          .handler(({ context, input }) =>
+            context.projectService.setIdleCleanupPolicy(input.projectPath, input.hours, input.mode)
+          ),
+      },
       subProjects: {
         assignWorkspace: t
           .input(schemas.projects.subProjects.assignWorkspace.input)
@@ -1953,22 +1971,6 @@ export const router = (authToken?: string) => {
           )
         ),
     },
-    refinements: {
-      // /refine trajectory distillation (RLM r11). Gating lives in the
-      // service: it refuses when the rlm-mode machine overrides are off.
-      run: t
-        .input(schemas.refinements.run.input)
-        .output(schemas.refinements.run.output)
-        .handler(({ context, input }) => context.refineService.run(input.workspaceId)),
-      // Explicit approval step: applies the staged edits from the last run
-      // through the same journaled tool paths (rollback keeps working).
-      apply: t
-        .input(schemas.refinements.apply.input)
-        .output(schemas.refinements.apply.output)
-        .handler(({ context, input }) =>
-          context.refineService.apply(input.workspaceId, input.approvedProposalHash)
-        ),
-    },
     workspace: {
       list: t
         .input(schemas.workspace.list.input)
@@ -2157,7 +2159,11 @@ export const router = (authToken?: string) => {
           context.workspaceService.archive(
             input.workspaceId,
             input.acknowledgedUntrackedPaths ?? undefined,
-            { acknowledgedSubagentUntrackedPaths: input.acknowledgedSubagentUntrackedPaths }
+            {
+              acknowledgedSubagentUntrackedPaths: input.acknowledgedSubagentUntrackedPaths,
+              acknowledgedUnknownProcessRecords: input.acknowledgedUnknownProcessRecords,
+              stopActiveDescendants: true,
+            }
           )
         ),
       unarchive: t
@@ -2183,6 +2189,18 @@ export const router = (authToken?: string) => {
         .output(schemas.workspace.getRuntimeStatuses.output)
         .handler(async ({ context, input }) =>
           context.workspaceService.getRuntimeStatuses(input.workspaceIds)
+        ),
+      runCleanup: t
+        .input(schemas.workspace.runCleanup.input)
+        .output(schemas.workspace.runCleanup.output)
+        .handler(async ({ context, input }) =>
+          context.workspaceService.runKeptWorktreeCleanup(input.workspaceId)
+        ),
+      getStorageStatuses: t
+        .input(schemas.workspace.getStorageStatuses.input)
+        .output(schemas.workspace.getStorageStatuses.output)
+        .handler(async ({ context, input, signal }) =>
+          context.workspaceService.getStorageStatuses(input.workspaceIds, signal)
         ),
       getProjectGitStatuses: t
         .input(schemas.workspace.getProjectGitStatuses.input)
@@ -2271,7 +2289,9 @@ export const router = (authToken?: string) => {
       clearQueue: t
         .input(schemas.workspace.clearQueue.input)
         .output(schemas.workspace.clearQueue.output)
-        .handler(({ context, input }) => context.workspaceService.clearQueue(input.workspaceId)),
+        .handler(({ context, input }) =>
+          context.workspaceService.clearQueue(input.workspaceId, { composerOnly: true })
+        ),
       getSendStatus: t
         .input(schemas.workspace.getSendStatus.input)
         .output(schemas.workspace.getSendStatus.output)
@@ -2446,9 +2466,11 @@ export const router = (authToken?: string) => {
           .input(schemas.workspace.history.loadMore.input)
           .output(schemas.workspace.history.loadMore.output)
           .handler(async ({ context, input }) =>
-            context.workspaceService.getHistoryLoadMore(input.workspaceId, input.cursor, {
-              windowed: input.windowed === true,
-            })
+            context.workspaceService.getHistoryLoadMoreWithBridgeCalls(
+              input.workspaceId,
+              input.cursor,
+              { windowed: input.windowed === true }
+            )
           ),
         // The static first view's read: bounded and cheap, no replay (see workspaceViewTail.ts).
         tail: t
@@ -2466,6 +2488,18 @@ export const router = (authToken?: string) => {
         .input(schemas.workspace.getPlanContent.input)
         .output(schemas.workspace.getPlanContent.output)
         .handler(({ context, input }) => getWorkspacePlanContent(context, input.workspaceId)),
+      watchers: {
+        subscribe: t
+          .input(schemas.workspace.watchers.subscribe.input)
+          .output(schemas.workspace.watchers.subscribe.output)
+          .handler(({ context, input, signal }) =>
+            subscribeWatchers(context, input.workspaceId, signal)
+          ),
+        stop: t
+          .input(schemas.workspace.watchers.stop.input)
+          .output(schemas.workspace.watchers.stop.output)
+          .handler(({ context, input }) => stopWatcher(context, input.workspaceId, input.name)),
+      },
       backgroundBashes: {
         subscribe: t
           .input(schemas.workspace.backgroundBashes.subscribe.input)
@@ -2536,6 +2570,12 @@ export const router = (authToken?: string) => {
         .input(schemas.workspace.getGoalBoard.input)
         .output(schemas.workspace.getGoalBoard.output)
         .handler(({ context, input }) => getWorkspaceGoalBoard(context, input.workspaceId)),
+      onGoalBoardChanged: t
+        .input(schemas.workspace.onGoalBoardChanged.input)
+        .output(schemas.workspace.onGoalBoardChanged.output)
+        .handler(({ context, input, signal }) =>
+          subscribeGoalBoardChanges(context, input.workspaceId, signal)
+        ),
       addUpcomingGoal: t
         .input(schemas.workspace.addUpcomingGoal.input)
         .output(schemas.workspace.addUpcomingGoal.output)

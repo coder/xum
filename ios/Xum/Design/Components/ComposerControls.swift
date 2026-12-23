@@ -37,7 +37,8 @@ struct ComposerRoundModifier: ViewModifier {
             .foregroundStyle(isProminent ? XumColor.contentInvert : XumColor.contentPrimary)
             .frame(width: diameter, height: diameter)
             .background(isProminent ? XumColor.contentPrimary : XumColor.overlay(0.1), in: Circle())
-            .contentShape(ComposerHitShape(outset: max((XumMetrics.touchTarget - diameter) / 2, 0)))
+            .frame(minWidth: XumMetrics.touchTarget, minHeight: XumMetrics.touchTarget)
+            .contentShape(Rectangle())
     }
 
     private var diameter: CGFloat { min(size, ComposerMetrics.roundButton * ComposerMetrics.maxGlyphScale) }
@@ -64,7 +65,8 @@ struct ComposerChipModifier: ViewModifier {
             .frame(height: height)
             .background(background, in: RoundedRectangle(cornerRadius: height / 2))
             .glassEffect(floating ? .regular : .identity, in: RoundedRectangle(cornerRadius: height / 2))
-            .contentShape(ComposerHitShape(outset: 0))
+            // Floating chips share the gap between them: it would open the row behind.
+            .contentShape(ComposerHitShape(outset: floating ? ComposerMetrics.spacing / 2 : 0))
     }
 
     private var background: Color {

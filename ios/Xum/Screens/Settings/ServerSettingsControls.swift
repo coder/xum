@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// A server settings page: loads `config.getConfig` for the current server, shows loading and
-/// error states, and reports a failed write above the rows.
+/// error states, and reports a failed write in an alert.
 struct ServerSettingsPage<Content: View>: View {
     @Environment(AppModel.self) private var model
     let title: String
@@ -10,29 +10,21 @@ struct ServerSettingsPage<Content: View>: View {
     @ViewBuilder let content: (ServerSettingsStore) -> Content
     /// Try Again restarts the page's load task, so a server switch also cancels it.
     @State private var attempt = 0
+    /// Bumped once after the page's first loads land: a landing offered at appear may name a row
+    /// (e.g. a provider card) that was not in the List yet, so the offer is repeated data-ready.
+    @State private var loadsLanded = 0
+    @State private var offeredInitialLanding = false
 
     var body: some View {
         let store = model.serverSettings
         Group {
-            if store.config != nil, store.loadedServerID == model.servers.currentID {
-                List {
-                    if let error = store.saveError {
-                        Section {
-                            ErrorAlertBox(message: "Couldn't save the setting", detail: error) {
-                                Button("Dismiss") { store.saveError = nil }
-                                    .buttonStyle(.plain)
-                                    .textStyle(.callout)
-                                    .foregroundStyle(XumColor.contentLink)
-                            }
-                            .listRowBackground(Color.clear)
-                            .listRowInsets(EdgeInsets())
-                        }
-                    }
-                    content(store)
-                }
-                .listStyle(.insetGrouped)
-                .scrollContentBackground(.hidden)
-                .refreshable { await reload() }
+            if store.config != nil {
+                List { content(store) }
+                    .listStyle(.insetGrouped)
+                    .scrollContentBackground(.hidden)
+                    .refreshable { await reload() }
+                    .saveErrorAlert(store)
+                    .settingsLanding(readiness: loadsLanded)
             } else if let error = store.loadError {
                 ContentUnavailableView {
                     Label("Couldn't load \(title)", systemImage: "exclamationmark.triangle")
@@ -56,6 +48,40 @@ struct ServerSettingsPage<Content: View>: View {
     private func reload() async {
         await model.serverSettings.load(serverID: model.servers.currentID)
         await load?()
+        // A page that opens with a search-result focus re-offers once its loads landed: the row
+        // (e.g. a provider card) may not have been in the List when the offer was first made.
+        // Pull-to-refresh goes through here too and must not re-offer: no yanking back.
+        if !offeredInitialLanding {
+            offeredInitialLanding = true
+            loadsLanded += 1
+        }
+    }
+}
+
+/// A failed settings write as an alert on the page that made it: the reason may scroll far
+/// below the row that failed, and the iOS-native display for a failed action is an alert.
+extension View {
+    func saveErrorAlert(_ store: ServerSettingsStore) -> some View {
+        alert("Couldn't Save Setting", isPresented: Binding(
+            get: { store.saveError != nil },
+            set: { if !$0 { store.saveError = nil } }
+        ), actions: {
+            Button("OK") { store.saveError = nil }
+        }, message: {
+            Text(store.saveError ?? "")
+        })
+    }
+
+    /// The same alert for a view whose failed write keeps its own `@State` error.
+    func saveErrorAlertBinding(_ error: Binding<String?>) -> some View {
+        alert("Couldn't Save Setting", isPresented: Binding(
+            get: { error.wrappedValue != nil },
+            set: { if !$0 { error.wrappedValue = nil } }
+        ), actions: {
+            Button("OK") { error.wrappedValue = nil }
+        }, message: {
+            Text(error.wrappedValue ?? "")
+        })
     }
 }
 

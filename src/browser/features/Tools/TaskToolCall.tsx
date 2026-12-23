@@ -30,7 +30,11 @@ import {
   useOptionalWorkspaceContext,
   toWorkspaceSelection,
 } from "@/browser/contexts/WorkspaceContext";
-import { useTaskToolLiveTaskIds } from "@/browser/stores/WorkspaceStore";
+import {
+  useTaskToolLiveTaskIds,
+  useTaskToolParallelSlotWait,
+} from "@/browser/stores/WorkspaceStore";
+import { formatParallelSlotWait } from "@/common/utils/tools/parallelSlotWait";
 import { useCopyToClipboard } from "@/browser/hooks/useCopyToClipboard";
 import { useBackgroundProcesses } from "@/browser/stores/BackgroundBashStore";
 import type { FrontendWorkspaceMetadata } from "@/common/types/workspace";
@@ -977,6 +981,17 @@ const TaskToolCandidateCard: React.FC<{
   );
 };
 
+/** A task call's place in line while it waits for a parallel slot; nothing otherwise. */
+const ParallelSlotWaitLine: React.FC<{ workspaceId?: string; toolCallId?: string }> = (props) => {
+  const wait = useTaskToolParallelSlotWait(props.workspaceId, props.toolCallId);
+  if (wait == null) return null;
+  return (
+    <div className="text-muted counter-nums mt-1 text-[10px] break-words">
+      {formatParallelSlotWait(wait)}
+    </div>
+  );
+};
+
 export const TaskToolCall: React.FC<TaskToolCallProps> = ({
   workspaceId,
   args,
@@ -1140,6 +1155,8 @@ export const TaskToolCall: React.FC<TaskToolCallProps> = ({
           {getStatusDisplay(effectiveStatus)}
         </StatusIndicator>
       </ToolHeader>
+
+      <ParallelSlotWaitLine workspaceId={workspaceId} toolCallId={toolCallId} />
 
       {transcriptTaskId && (
         <SubagentTranscriptDialog
@@ -1783,6 +1800,8 @@ const MESSAGE_DELIVERY: Record<
   error: { status: "failed", label: "Not sent" },
   refused: { status: "failed", label: "Refused" },
   rate_limited: { status: "failed", label: "Rate limited" },
+  // Only `xum tool task_send_message` (bash-only) waits for the report.
+  reported: { status: "completed", label: "Reported" },
 };
 
 // Results persisted before the dispatch mode was recorded have no mode ("unknown").

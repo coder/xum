@@ -1,3 +1,4 @@
+import type { SshCredentialPromptRequest } from "@/common/orpc/schemas/ssh";
 import { log } from "@/node/services/log";
 import type { SshPromptResolutionReason, SshPromptService } from "@/node/services/sshPromptService";
 import { createAskpassSession, parseHostKeyPrompt, type AskpassSession } from "./sshAskpass";
@@ -11,6 +12,8 @@ export interface MediatedAskpassOptions {
   };
   /** Identity key for host-key deduplication (e.g., formatSshEndpoint(host, port)). */
   dedupeKey?: string;
+  /** SSH server of the clone this session serves, attached to its credential prompts. */
+  cloneEndpoint?: SshCredentialPromptRequest["cloneEndpoint"];
   /**
    * Provides extra stderr context accumulated before the prompt arrived.
    * Used to extract host/keyType/fingerprint from OpenSSH output preceding the askpass prompt.
@@ -38,8 +41,14 @@ export function classifyAskpassPrompt(promptText: string): "host-key" | "credent
 export async function createMediatedAskpassSession(
   options: MediatedAskpassOptions
 ): Promise<MediatedAskpassSession> {
-  const { sshPromptService, promptPolicy, dedupeKey, getStderrContext, onHostKeyPromptStarted } =
-    options;
+  const {
+    sshPromptService,
+    promptPolicy,
+    dedupeKey,
+    cloneEndpoint,
+    getStderrContext,
+    onHostKeyPromptStarted,
+  } = options;
 
   let lastPromptOutcome: MediatedPromptOutcome | null = null;
 
@@ -78,6 +87,7 @@ export async function createMediatedAskpassSession(
       kind: "credential",
       prompt: promptText.trim(),
       secret: true,
+      cloneEndpoint,
     });
 
     lastPromptOutcome = {

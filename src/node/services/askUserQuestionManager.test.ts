@@ -42,6 +42,22 @@ describe("AskUserQuestionManager", () => {
     expect(manager.getLatestPending("ws")).toBeNull();
   });
 
+  it("reports when a question starts and stops waiting, with the state already updated", async () => {
+    const manager = new AskUserQuestionManager();
+    const states: boolean[] = [];
+    manager.onPendingChange = (workspaceId) =>
+      states.push(manager.getLatestPending(workspaceId) != null);
+
+    const answered = manager.registerPending("ws", "tool-1", [...QUESTIONS]);
+    manager.answer("ws", "tool-1", { "What should we do?": "A" });
+    await answered;
+    const canceled = manager.registerPending("ws", "tool-2", [...QUESTIONS]).catch(() => undefined);
+    manager.cancel("ws", "tool-2", "User canceled");
+    await canceled;
+
+    expect(states).toEqual([true, false, true, false]);
+  });
+
   it("tracks latest pending per workspace", async () => {
     const manager = new AskUserQuestionManager();
 

@@ -42,7 +42,7 @@ import { renderAttachmentsToContentWithBudget } from "./attachmentRenderer";
  * content: a request with thinking off drops a row of thinking alone that a resume's note
  * followed, and every later request still sends that note. The MCP Apps context blocks the row
  * records after it (MuxMetadata.mcpAppContext) stay the same way, among the moved notes where
- * they went out (decision 10 of tests/oracles/requestPrefixParity.oracle.ts).
+ * they went out (decision 10 of src/node/services/requestPrefixParity.tear.test.ts).
  *
  * @param messages - The messages to filter
  * @param preserveReasoningOnly - If true, keep reasoning-only messages (for Extended Thinking)

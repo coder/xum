@@ -42,10 +42,7 @@ struct AppModelRoutingTests {
         let secrets = MemorySecrets()
         secrets.items["a"] = "token"
         secrets.items["b"] = "token"
-        let net = HTTPTransport { req in
-            let (code, body) = await backend.answer(req)
-            return (Data(body.utf8), HTTPURLResponse(url: req.url!, statusCode: code, httpVersion: nil, headerFields: nil)!)
-        }
+        let net = fakeNet { await backend.answer($0) }
         let store = ServerStore(fileURL: file, secrets: secrets, defaults: UserDefaults(suiteName: "xum-tests-\(UUID().uuidString)")!,
                                 transport: net, routeClients: true)
         store.currentID = "a"
@@ -84,6 +81,18 @@ struct AppModelRoutingTests {
         await archive.value
         #expect(backend.sent("http://a.test/api/workspace/archive") == 1)
         #expect(backend.sent("http://b.test/api/workspace/archive") == 0)
+    }
+
+    @Test func runningSubagentsAreConfirmedBeforeTheArchive() async throws {
+        let backend = TwoServers()
+        let m = model(backend)
+        let w = try #require(Workspace(json: workspaceJSON("w1")))
+        let archive = Task { await m.requestArchive(w) }
+        await wait { backend.preflightHeld }
+        backend.releasePreflight(#"{"success":true,"data":{"kind":"ready","runningSubagents":[{"workspaceId":"s1","title":"Verifier"}]}}"#)
+        await archive.value
+        #expect(m.workspaceDialog?.id == "archive-w1")
+        #expect(backend.sent("http://a.test/api/workspace/archive") == 0)
     }
 
     @Test func aLatePreflightAsksNothingOnTheNewServer() async throws {

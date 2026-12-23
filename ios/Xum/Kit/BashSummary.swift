@@ -32,8 +32,18 @@ enum BashCollapsedSummary: Equatable {
     }
 
     static func of(_ t: ToolCall, mode: BashSummaryMode) -> BashCollapsedSummary {
-        build(script: t.input["script"]?.string ?? t.input["command"]?.string ?? "",
-              modelIntent: t.input["model_intent"]?.string, displayName: t.input["display_name"]?.string, mode: mode)
+        let description = t.input["description"]?.string
+        // bashInput.ts bashIntent: a bash-only call's description is its intent. A flat call's
+        // `description` is only an alias of display_name.
+        let intent = isBashOnlyInput(t.input) ? description : t.input["model_intent"]?.string
+        return build(script: StepText.command(t),
+                     modelIntent: intent, displayName: t.input["display_name"]?.string ?? description, mode: mode)
+    }
+
+    /// bashInput.ts StoredBashOnlyArgsSchema: exactly `{command, description, async_after_ms?}`.
+    static func isBashOnlyInput(_ input: JSONValue) -> Bool {
+        guard let o = input.object, o["command"]?.string != nil, o["description"]?.string != nil else { return false }
+        return Set(o.keys).isSubset(of: ["command", "description", "async_after_ms"])
     }
 }
 
@@ -61,7 +71,7 @@ enum BashIntent {
             if intent == before { break }
         }
         intent = intent.trimmingCharacters(in: .whitespacesAndNewlines)
-        return intent.isEmpty ? nil : capitalize(intent)
+        return intent.isEmpty ? nil : intent.capitalizingFirst
     }
 
     /// The sanitized intent, or nil when it only restates the command.
@@ -72,7 +82,7 @@ enum BashIntent {
 
     static func intentOnlyFallback(_ displayName: String?, command: String) -> String {
         let name = displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !name.isEmpty, normalized(name) != normalized(command) { return capitalize(name) }
+        if !name.isEmpty, normalized(name) != normalized(command) { return name.capitalizingFirst }
         return "Bash command"
     }
 
@@ -104,6 +114,4 @@ enum BashIntent {
     }
 
     private static func normalized(_ s: String) -> String { collapse(s).lowercased() }
-
-    private static func capitalize(_ s: String) -> String { s.prefix(1).uppercased() + s.dropFirst() }
 }

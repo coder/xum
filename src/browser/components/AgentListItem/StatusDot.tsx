@@ -1,5 +1,3 @@
-import React from "react";
-
 import { SIDEBAR_LEADING_SLOT_SIZE_PX } from "@/browser/components/sidebarItemLayout";
 import { cn } from "@/common/lib/utils";
 
@@ -12,7 +10,16 @@ import { cn } from "@/common/lib/utils";
 // border must stay a near-background surface tint (like the green dot's) so
 // only the small core reads as colored — a colored/translucent border makes
 // the whole 12px circle read as the dot.
-export type VisualState = "active" | "waiting" | "idle" | "seen" | "hidden" | "error" | "question";
+// "queued" = a sub-agent that has not started: a hollow ring, so it reads apart from finished ones.
+export type VisualState =
+  | "active"
+  | "waiting"
+  | "queued"
+  | "idle"
+  | "seen"
+  | "hidden"
+  | "error"
+  | "question";
 
 export const LEADING_SLOT_CONTAINER_STYLE = {
   width: SIDEBAR_LEADING_SLOT_SIZE_PX,
@@ -41,12 +48,7 @@ export function isStatusDotVisible(
   return true;
 }
 
-export function StatusDot(props: {
-  state: VisualState;
-  isDraft?: boolean;
-  isSubAgent?: boolean;
-  overlay?: React.ReactNode;
-}) {
+export function StatusDot(props: { state: VisualState; isDraft?: boolean; isSubAgent?: boolean }) {
   const hasVisibleDot = isStatusDotVisible(props.state, props.isDraft, props.isSubAgent);
   const usesSubAgentConnectorDot =
     props.isSubAgent === true && (props.state === "idle" || props.state === "seen");
@@ -54,6 +56,8 @@ export function StatusDot(props: {
     <span className="border-border-subtle block h-3 w-3 rounded-full border border-dashed" />
   ) : !hasVisibleDot ? (
     <span className="block h-3 w-3 opacity-0" />
+  ) : props.state === "queued" ? (
+    <span className="border-border-medium bg-surface-primary block h-[9px] w-[9px] rounded-full border-[1.5px]" />
   ) : (
     <span
       className={cn(
@@ -83,11 +87,6 @@ export function StatusDot(props: {
       style={LEADING_SLOT_CONTAINER_STYLE}
     >
       {dot}
-      {props.overlay && (
-        <span className="pointer-events-none absolute inset-0 flex items-center justify-center">
-          {props.overlay}
-        </span>
-      )}
     </div>
   );
 }

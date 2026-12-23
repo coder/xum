@@ -74,6 +74,19 @@ extension DemoServer {
             guard let i = state.projects.firstIndex(where: { $0.path == path }) else { return .failure(.string("Project not found: \(path)")) }
             state.projects[i].config = state.projects[i].config.setting("idleCompactionHours", orRemoving: hours)
             return .success()
+        case "projects/idleCleanup/get":
+            guard let path = body?["projectPath"]?.string else { return .badRequest }
+            guard let project = state.projects.first(where: { $0.path == path }) else { return .failure(.string("Project not found: \(path)")) }
+            let mode = project.config["worktreeCleanupMode"]?.string.flatMap(WorktreeCleanupMode.init(rawValue:)) ?? .manual
+            return .ok(["hours": project.config["idleCleanupHours"] ?? .null, "mode": .string(mode.rawValue)])
+        case "projects/idleCleanup/set":
+            guard let path = body?["projectPath"]?.string, let hours = body?["hours"],
+                  hours.isNull || WorktreeCleanupMode.hours(hours) != nil,
+                  let mode = body?["mode"]?.string, WorktreeCleanupMode(rawValue: mode) != nil else { return .badRequest }
+            guard let i = state.projects.firstIndex(where: { $0.path == path }) else { return .failure(.string("Project not found: \(path)")) }
+            state.projects[i].config = state.projects[i].config.setting("idleCleanupHours", orRemoving: hours)
+                .setting("worktreeCleanupMode", .string(mode))
+            return .success()
         case "projects/setDefaultProjectDir":
             guard let path = body?["path"] else { return .badRequest }
             state.reads["projects/getDefaultProjectDir"] = path
@@ -108,9 +121,8 @@ extension DemoServer {
             })
             return .ok(state.limits)
 
-        // The server's answer while the Artifacts experiment is off.
-        case "artifacts/list", "artifacts/read": return .error(status: 400, code: "BAD_REQUEST", message: "Artifacts are disabled")
         default:
+            if procedure.hasPrefix("artifacts/") { return artifacts(procedure, body) }
             if procedure.hasPrefix("memory/") { return memory(procedure, body) }
             if procedure.hasPrefix("config/") || procedure == "experiments/set" { return configWrite(procedure, body) }
             return nil

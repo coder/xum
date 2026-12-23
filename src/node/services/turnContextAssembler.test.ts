@@ -9,6 +9,7 @@ import { sliceMessagesFromLatestCompactionBoundary } from "@/common/utils/messag
 import {
   createMuxMessage,
   type MuxMessage,
+  type MuxMessageMetadata,
   type VolatileSystemTailRecord,
 } from "@/common/types/message";
 import type { WorkspaceMetadata } from "@/common/types/workspace";
@@ -118,6 +119,7 @@ async function buildSystemContextForTest(args: {
   tokenBudgetEnabled?: boolean;
   workspaceMemoryWritable?: boolean;
   instructionSources?: Parameters<typeof buildStreamSystemContext>[0]["instructionSources"];
+  toolMode?: Parameters<typeof buildStreamSystemContext>[0]["toolMode"];
 }) {
   return buildStreamSystemContext({
     runtime: args.runtime,
@@ -139,6 +141,7 @@ async function buildSystemContextForTest(args: {
     workspaceMemoryWritable: args.workspaceMemoryWritable,
     instructionSources: args.instructionSources,
     runtimeFactory,
+    toolMode: args.toolMode,
   });
 }
 
@@ -471,7 +474,10 @@ describe("prepareProviderRequestMessages", () => {
     expect(countContextBoundarySlicedRows(rows, prepared.activeContextMessages)).toBe(0);
   });
 
-  test("excludes the stamped keep-recent tail from RLM compaction summarization requests", () => {
+  test("a compaction request stamped by the removed RLM keep-recent floor summarizes the whole epoch", () => {
+    // Old builds stamped keepRecentTail on compaction requests in RLM mode. The stamp is now
+    // ignored, so an in-flight request from such a build compacts like any other: whole epoch,
+    // no preserved tail.
     const head = createMuxMessage("head-user", "user", "old context", { historySequence: 1 });
     const headReply = createMuxMessage("head-assistant", "assistant", "old reply", {
       historySequence: 2,
@@ -480,14 +486,15 @@ describe("prepareProviderRequestMessages", () => {
     const tailReply = createMuxMessage("tail-assistant", "assistant", "recent reply", {
       historySequence: 4,
     });
+    const legacyStampedRequest: Record<string, unknown> = {
+      type: "compaction-request",
+      rawCommand: "/compact",
+      parsed: {},
+      keepRecentTail: { startHistorySequence: 3 },
+    };
     const stampedRequest = createMuxMessage("compact-req", "user", "/compact", {
       historySequence: 5,
-      muxMetadata: {
-        type: "compaction-request",
-        rawCommand: "/compact",
-        parsed: {},
-        keepRecentTail: { startHistorySequence: 3 },
-      },
+      muxMetadata: legacyStampedRequest as unknown as MuxMessageMetadata,
     });
 
     const prepared = prepareProviderRequestMessages(
@@ -499,57 +506,8 @@ describe("prepareProviderRequestMessages", () => {
     expect(prepared.providerRequestMessages.map((message) => message.id)).toEqual([
       "head-user",
       "head-assistant",
-      "compact-req",
-    ]);
-  });
-
-  test("preserves keep-recent selection and excludes content filters from the sliced count", () => {
-    const rows = [
-      createMuxMessage("old", "user", "Before reset", { historySequence: 0 }),
-      createMuxMessage("reset", "assistant", "", {
-        historySequence: 1,
-        contextBoundaryKind: CONTEXT_BOUNDARY_KINDS.RESET,
-        contextBudgetRejected: true,
-      }),
-      createMuxMessage("head", "user", "Summarize this", { historySequence: 2 }),
-      createMuxMessage("display", "assistant", "Workflow card", {
-        historySequence: 3,
-        muxMetadata: { type: "workflow-run-card-display", runId: "wfr_1" },
-      }),
-      createMuxMessage("tail", "user", "Preserve this", { historySequence: 4 }),
-      createMuxMessage("tail-answer", "assistant", "Recent answer", { historySequence: 5 }),
-      createMuxMessage("compact", "user", "/compact", {
-        historySequence: 6,
-        muxMetadata: {
-          type: "compaction-request",
-          rawCommand: "/compact",
-          parsed: {},
-          keepRecentTail: { startHistorySequence: 4 },
-        },
-      }),
-      createMuxMessage("rejected", "user", "Not part of the request", {
-        historySequence: 7,
-        contextBudgetRejected: true,
-      }),
-    ];
-    const prepared = prepareProviderRequestMessages(rows, "openai", "off");
-    expect(prepared.providerRequestMessages.map((row) => row.id)).toEqual(["head", "compact"]);
-    expect(countContextBoundarySlicedRows(rows, prepared.activeContextMessages)).toBe(3);
-  });
-
-  test("keeps whole-epoch summarization for unstamped compaction requests (RLM off)", () => {
-    const head = createMuxMessage("head-user", "user", "old context", { historySequence: 1 });
-    const tail = createMuxMessage("tail-user", "user", "recent context", { historySequence: 2 });
-    const request = createMuxMessage("compact-req", "user", "/compact", {
-      historySequence: 3,
-      muxMetadata: { type: "compaction-request", rawCommand: "/compact", parsed: {} },
-    });
-
-    const prepared = prepareProviderRequestMessages([head, tail, request], "openai", "off");
-
-    expect(prepared.providerRequestMessages.map((message) => message.id)).toEqual([
-      "head-user",
       "tail-user",
+      "tail-assistant",
       "compact-req",
     ]);
   });
@@ -638,7 +596,7 @@ describe("assemblePromptPayload", () => {
     expect(wire.indexOf("NEWEST")).toBeLessThan(wire.indexOf("SVG-BODY"));
   });
 
-  // Decision 10 of tests/oracles/requestPrefixParity.oracle.ts: a block stays where it was first
+  // Decision 10 of src/node/services/requestPrefixParity.tear.test.ts: a block stays where it was first
   // sent, so the next request repeats the bytes the last one sent.
   const contextOrder = (payload: Awaited<ReturnType<typeof assemble>>, texts: string[]) => {
     const wire = JSON.stringify(payload.messages);
@@ -2271,6 +2229,50 @@ describe("buildPlanInstructions", () => {
     expect(outcome).toMatchObject({ type: "network" });
   });
 
+  test("names the task tools a nested workspace cannot call only in flat mode", async () => {
+    using tempRoot = new DisposableTempDir("turn-context-nesting-depth");
+    const projectPath = path.join(tempRoot.path, "project");
+    const xumHome = path.join(tempRoot.path, "mux-home");
+    await fs.mkdir(projectPath, { recursive: true });
+    const metadata: WorkspaceMetadata = {
+      id: "ws-nested",
+      name: "workspace-nested",
+      projectName: "project-nested",
+      projectPath,
+      runtimeConfig: DEFAULT_RUNTIME_CONFIG,
+    };
+    const runtime = new TestRuntime(projectPath, xumHome);
+    const instructionsFor = async (toolMode: "flat" | "bashOnly" | undefined) =>
+      (
+        await buildPlanInstructions({
+          runtime,
+          metadata,
+          planLocation: localPlanLocation(runtime, metadata),
+          workspaceId: metadata.id,
+          workspacePath: projectPath,
+          effectiveMode: "exec",
+          effectiveAgentId: "exec",
+          agentIsPlanLike: false,
+          agentDiscoveryRuntime: runtime,
+          agentDiscoveryPath: projectPath,
+          additionalSystemInstructions: undefined,
+          shouldDisableTaskToolsForDepth: true,
+          taskDepth: 3,
+          taskSettings: DEFAULT_TASK_SETTINGS,
+          requestPayloadMessages: [createMuxMessage("u1", "user", "go")],
+          runtimeFactory,
+          toolMode,
+        })
+      ).effectiveAdditionalInstructions ?? "";
+
+    const flat = await instructionsFor("flat");
+    expect(await instructionsFor(undefined)).toBe(flat);
+    expect(flat).toContain("task_await");
+    // Bash-only: `xum tool list` leaves the task tools out, so the prompt names none.
+    const bashOnly = await instructionsFor("bashOnly");
+    expect(bashOnly).not.toContain("task_await");
+  });
+
   test("prepends runtime plan file guidance ahead of caller additional instructions", async () => {
     using tempRoot = new DisposableTempDir("turn-context-assembler");
 
@@ -2722,6 +2724,56 @@ describe("buildStreamSystemContext", () => {
       expect(memorySections(filtered)).toEqual([offSection]);
       expect(guidanceSection(filtered)).toBeUndefined();
       expect(filtered).toContain(pluginContext);
+    }
+  });
+
+  test("bash-only memory guidance names xum tool commands and leaves with the memory tool", async () => {
+    using tempRoot = new DisposableTempDir("stream-system-context-bash-only-memory");
+
+    const projectPath = path.join(tempRoot.path, "project");
+    const xumHome = path.join(tempRoot.path, "mux-home");
+    await fs.mkdir(projectPath, { recursive: true });
+    await fs.mkdir(xumHome, { recursive: true });
+    const metadata = createWorkspaceMetadata({
+      id: "bash-only-memory-ws",
+      name: "bash-only-memory-workspace",
+      projectName: "project",
+      projectPath,
+    });
+    const build = async (setting: { memoryToolAvailable: boolean; writable: boolean }) =>
+      (
+        await buildSystemContextForTest({
+          runtime: new TestRuntime(projectPath, xumHome),
+          metadata,
+          workspacePath: projectPath,
+          cfg: createProjectsConfig({
+            projectPath,
+            workspaces: [{ id: metadata.id, name: metadata.name }],
+          }),
+          isSubagentWorkspace: false,
+          memoryToolAvailable: setting.memoryToolAvailable,
+          workspaceMemoryWritable: setting.writable,
+          tokenBudgetEnabled: true,
+          toolMode: "bashOnly",
+        })
+      ).systemMessage;
+    const memorySection = (text: string) => text.split("<memory>")[1]?.split("</memory>")[0];
+    const guidanceSection = (text: string) =>
+      text.split("<context-window-guidance>")[1]?.split("</context-window-guidance>")[0];
+
+    const writable = await build({ memoryToolAvailable: true, writable: true });
+    const readOnly = await build({ memoryToolAvailable: true, writable: false });
+    const noMemory = await build({ memoryToolAvailable: false, writable: true });
+
+    // The checkpoint guidance names the commands a bash-only agent runs, not flat tools.
+    expect(guidanceSection(writable)).toContain("`xum tool memory`");
+    expect(guidanceSection(writable)).toContain("`xum tool session_history`");
+    expect(guidanceSection(writable)).not.toContain("the memory tool");
+    // Late middleware that removes the memory tool leaves the bash-only memory-off prompt.
+    for (const systemMessage of [writable, readOnly]) {
+      const filtered = removeMemoryGuidance(systemMessage, false);
+      expect(memorySection(filtered)).toBe(memorySection(noMemory));
+      expect(guidanceSection(filtered)).toBeUndefined();
     }
   });
 

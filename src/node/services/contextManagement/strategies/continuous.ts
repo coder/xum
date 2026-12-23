@@ -6,10 +6,11 @@ import { getEffectiveContextLimit } from "@/common/utils/compaction/contextLimit
 import { resolveModelForMetadata } from "@/common/utils/providers/modelEntries";
 import { isAnthropic1MEffectivelyEnabled } from "@/common/utils/ai/providerOptions";
 import { injectPostCompactionAttachments } from "@/browser/utils/messages/modelMessageTransform";
-import { estimateMuxMessageTokens } from "@/common/utils/messages/keepRecentTail";
+import { estimateMuxMessageTokens } from "@/common/utils/messages/messageTokenEstimate";
 import { extractEditedFileDiffs } from "@/common/utils/messages/extractEditedFiles";
 import { extractReadFilePaths, mergeReadFilePaths } from "@/common/utils/messages/extractReadFiles";
 import { nodeClock } from "@/node/utils/hostClock";
+import { streamContinuationMuxMetadata } from "@/node/config/delegatedWork";
 import {
   extractLoadedSkillSnapshotsFromMessages,
   mergeLoadedSkillSnapshots,
@@ -181,7 +182,10 @@ export class ContinuousStrategy {
       loadedSkills: mergeLoadedSkillSnapshots([
         ...(warm?.loadedSkills ?? []),
         ...(pending?.loadedSkills ?? []),
-        ...extractLoadedSkillSnapshotsFromMessages(head),
+        ...extractLoadedSkillSnapshotsFromMessages(
+          head,
+          await this.deps.historyService.readBridgedCalls(this.host.workspaceId)
+        ),
       ]),
       readFilePaths: mergeReadFilePaths(warm?.readFiles ?? [], [
         ...(pending?.readFiles ?? []),
@@ -208,7 +212,7 @@ export class ContinuousStrategy {
     this.lastThreshold = { model, threshold };
     const providersConfig = this.host.state.providersConfig;
     const selection = resolveContextStrategy({
-      isEnabled: (id) => this.deps.aiService.isExperimentEnabled(id),
+      isEnabled: (id) => this.host.isWindowExperimentEnabled(id),
       isCompactionRequest: isCompactionRequestMetadata(options?.muxMetadata),
     });
     return {
@@ -409,7 +413,7 @@ export class ContinuousStrategy {
       goalKind: context.goalKind,
       goalId: context.goalId,
       taskTurnKind: context.taskTurnKind,
-      muxMetadata: context.workspaceTurnMetadata,
+      muxMetadata: streamContinuationMuxMetadata(context),
       // The continuation streams on the routed options with the folded
       // history (tail copies, post-compaction attachments): it inherits the
       // stream's consent obligation, durably — the fast-apply dispatch or a

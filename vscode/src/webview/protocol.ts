@@ -20,15 +20,26 @@ export type UiWorkspaceAiState = Pick<
   "agentId" | "agentType" | "parentWorkspaceId" | "aiSettings" | "aiSettingsByAgent"
 >;
 
-/** Task fields the sub-agent tasks strip reads (#5109); sent for sub-agent workspaces only. */
+/**
+ * Task fields the sub-agent tasks strip reads (#5109); sent for every workspace another one
+ * created (sub-agents and task(kind: "workspace") targets), whose creator nests it in the strip.
+ */
 export type UiWorkspaceTaskState = Pick<
   FrontendWorkspaceMetadata,
-  "title" | "taskStatus" | "taskExecutionStatus" | "workflowTask" | "reportedAt" | "archivedAt"
+  | "title"
+  | "creatorWorkspaceId"
+  | "taskStatus"
+  | "taskExecutionStatus"
+  | "workflowTask"
+  | "reportedAt"
+  | "archivedAt"
 >;
 
 /** One workspace's slice of workspace.activity for the dock (#4971, #5109). */
 export interface UiWorkspaceActivity {
   activeBashMonitorCount: number;
+  /** Bash-only background jobs whose exit wakes the workspace (WorkspaceActivitySnapshot). */
+  activeBashExitWakeCount: number;
   streaming: boolean;
   activeWorkflowRunIds: string[];
 }

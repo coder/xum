@@ -15,11 +15,9 @@ export const MODEL_FALLBACK_CHAIN_LIMIT = 3;
  * configs. Fable safeguards may refuse requests the Opus tier can serve, so
  * retrying on Opus is the sensible out-of-the-box behavior.
  *
- * The target is pinned to the literal Opus 5 id rather than KNOWN_MODELS.OPUS.id:
- * Opus 5.5 (the current `opus` alias) ships the same safeguard classifiers as
- * Fable 5.1, so it is not a proven refusal-recovery target, and pinning keeps
- * fresh installs and already-seeded configs on identical bytes without a
- * chain-target migration. Revisit once Opus 5.5 refusal behavior is known.
+ * Pin Opus 5 instead of following the `opus` alias. A new Opus can share
+ * Fable's classifiers, and moving the target would leave existing configs
+ * with a different chain than fresh installs.
  * Opus 5 is also one of Anthropic's permitted server-side fallback targets for
  * Fable 5.2 (https://platform.claude.com/docs/en/models/fable-5-2/whats-new-fable-5-2).
  *

@@ -5,7 +5,7 @@ import type { CoderWorkspaceArchiveBehavior } from "@/common/config/coderArchive
 import type { WorktreeArchiveBehavior } from "@/common/config/worktreeArchiveBehavior";
 import type { ExperimentId } from "@/common/constants/experiments";
 import type { GoalSyntheticMessageKind, TaskTurnKind } from "@/constants/goals";
-import type { ArchivePreflightResult, ArchiveWorkspaceResult } from "@/common/orpc/schemas/api";
+import type { ArchivePreflightResult, ArchiveWorkspaceResponse } from "@/common/orpc/schemas/api";
 import type { FilePart, SendMessageOptions, WorkspaceChatMessage } from "@/common/orpc/types";
 import type { SendMessageAccepted, SendMessageError } from "@/common/types/errors";
 import type {
@@ -15,8 +15,15 @@ import type {
 } from "@/common/types/message";
 import type { Result } from "@/common/types/result";
 import type { LeftoverProcesses } from "@/node/runtime/leftoverProcesses";
+import type {
+  ExitWakeScope,
+  RunningExitWakeProcess,
+} from "@/node/services/backgroundProcessManager";
+import type { JobActivity } from "@/node/utils/processGroupActivity";
+import type { RetiredExitWake } from "@/node/services/bashMonitorWakeReconciler";
 import type { StreamErrorRecoveryOutcome } from "@/node/services/agentSession";
 import type { TurnId } from "@/node/services/turnCoordinator";
+import type { TurnStreamHandle } from "./streamManager";
 import type { SendIdentity } from "@/node/services/sendIds";
 import type { RuntimeConfig } from "@/common/types/runtime";
 import type {
@@ -51,7 +58,10 @@ import type {
   TaskIsolation,
   TaskWorkspaceLifecycleToolTargetResultSchema,
 } from "@/common/utils/tools/toolDefinitions";
-import type { WorkspaceTurnTaskStatus } from "@/node/services/taskHandleStore";
+import type {
+  WorkspaceTurnTaskHandleRecord,
+  WorkspaceTurnTaskStatus,
+} from "@/node/services/taskHandleStore";
 
 /**
  * One-directional service ports keep task and workspace orchestration from depending on each
@@ -303,15 +313,37 @@ export interface RemovalCheckoutOptions {
 export interface ArchiveCascadePreflight {
   targetPaths: string[];
   subagents: Array<{ workspaceId: string; title: string; paths: string[] }>;
+  /**
+   * Sub-agents whose checkout the "delete" policy deletes, with the branch that keeps their
+   * commits. Present only for a forced archive: otherwise the preflight refuses instead.
+   */
+  deletedCheckouts?: Array<{ workspaceId: string; title: string; branch: string }>;
 }
 
 export interface ArchiveWorkspaceOptions {
+  /** User-reviewed record paths only. Never supplied by automatic or model-facing archives. */
+  acknowledgedUnknownProcessRecords?: string[];
+  /** Refuse if archiving the named workspace would also archive descendants or discard side chats. */
+  singleWorkspaceOnly?: boolean;
+  /**
+   * Stop the descendants that still run, then archive them with the workspace. Only the user's
+   * archive sets it: an automatic or model-facing archive must refuse instead of ending work
+   * nobody asked it to end.
+   */
+  stopActiveDescendants?: boolean;
   /**
    * Per sub-agent workspace ID, the untracked paths the user confirmed losing to its snapshot
    * archive. Only the user's archive sets it: no tool acknowledgement can approve losing a
    * sub-agent's work (#4930).
    */
   acknowledgedSubagentUntrackedPaths?: Record<string, string[]>;
+  /**
+   * The sub-agent workspace IDs whose checkout the "delete" behavior may delete although
+   * forbidWorktreeCheckoutDeletion is off. A forced archive lists them under its locks, so a
+   * sub-agent that appears later (another backend created it) is refused, like the untracked
+   * files nobody acknowledged. Without a list, forbidWorktreeCheckoutDeletion alone decides.
+   */
+  acknowledgedSubagentCheckoutDeletions?: string[];
   /**
    * Refuse to archive when the effective worktree archive behavior would delete the checkout
    * ("delete"). Model-facing callers set this so a concurrent settings flip cannot turn an
@@ -386,7 +418,19 @@ export interface WorkspaceLiveActivity {
 /** Who requested acceptance, independent of transcript visibility and provider billing. */
 export type TurnAcceptanceOrigin = "manual" | "automatic";
 
+export interface CliSendReceipt {
+  requestId: string;
+  /** Wait inside the accepted preparation, where a Stop or disposal can still cancel startup. */
+  beforeStart?: (signal: AbortSignal) => Promise<void>;
+  /** Legacy task guidance settles with the task. New sends follow their own engine turn. */
+  onDispatch?: (handle: TurnStreamHandle) => Promise<void>;
+}
+
 export interface SendMessageInternalOptions {
+  /** Recheck submission authority at handoff. A queued turn outlives its submitting connection. */
+  assertSubmissionActive?: () => void;
+  /** A receipted send owns one dispatch, never a composer draft. Observe its exact engine handle. */
+  cliReceipt?: CliSendReceipt;
   /**
    * True when this send is a QUEUE-DISPATCHED entry (sendQueuedMessages):
    * pre-stream gate rejections preserve the user row only then — the
@@ -425,6 +469,12 @@ export interface SendMessageInternalOptions {
   taskTurnKind?: TaskTurnKind;
   /** Force Copilot billing classification to "agent" for internal sends. */
   agentInitiated?: boolean;
+  /**
+   * This send launches its turn: a user's send, a task's start or a delegated turn's start, where
+   * a principal chose the agent (launchToolPolicy.ts). Every other send runs with at most the
+   * tools of the workspace's last launch.
+   */
+  launchesTurn?: boolean;
   onAccepted?: () => Promise<void> | void;
   onCanceled?: (reason: string) => Promise<void> | void;
   onAcceptedPreStreamFailure?: (error: SendMessageError) => Promise<void> | void;
@@ -454,7 +504,7 @@ export interface SendMessageInternalOptions {
   turnAdmission?: TurnAdmissionToken;
   /**
    * Synthetic assistant rows persisted just before the turn's user row
-   * (family-message payloads). Delivered atomically with the message —
+   * (agent message payloads). Delivered atomically with the message —
    * queued alongside it when the workspace is busy — so they never land
    * inside another turn's PREPARING window (see AgentSession.sendMessage).
    */
@@ -542,16 +592,6 @@ export interface WorkspaceTurnHost {
   ): Result<void>;
   /** Cancel the session's scheduled or starting auto-retry, as a user Stop does. Never throws. */
   abandonAutoRetry(workspaceId: string, reason: string): void;
-  replaceHistory(
-    workspaceId: string,
-    summaryMessage: MuxMessage,
-    options?: {
-      mode?: "destructive" | "append-compaction-boundary" | null;
-      deletePlanFile?: boolean;
-      /** See WorkspaceService.replaceHistory. */
-      admitsAppend?: () => boolean;
-    }
-  ): Promise<Result<void>>;
   waitForIdleAndNoQueuedMessages(workspaceId: string): Promise<void>;
   /** See WorkspaceService.refuseUnavailableGoalTurnAgent (#5402). */
   refuseUnavailableGoalTurnAgent(
@@ -656,6 +696,17 @@ export interface TurnAdmissionHost {
    */
   getActiveTurnGeneration(workspaceId: string): symbol | undefined;
   /**
+   * The workspace's context-mutation epoch: it advances on every reset, clear, destructive
+   * replace or rollover, so text built from history before an advance names a context the
+   * conversation no longer has.
+   */
+  getContextMutationEpoch(workspaceId: string): number;
+  /**
+   * A context-discarding mutation (reset, full clear, destructive replace) of the workspace is in
+   * flight: a row written now could land in the context it is replacing.
+   */
+  isContextMutating(workspaceId: string): boolean;
+  /**
    * Fires when an admitted turn generation ends for good (finished, preempted, or failed before
    * any stream), emitted by the owning session's coordinator transition — the authoritative
    * settlement of that turn, never inferred from an idle probe.
@@ -759,12 +810,12 @@ export interface WorkspaceLifecycleHost {
     workspaceId: string,
     acknowledgedUntrackedPaths?: string[],
     options?: ArchiveWorkspaceOptions
-  ): Promise<Result<ArchiveWorkspaceResult>>;
+  ): Promise<ArchiveWorkspaceResponse>;
   archiveWhileTaskTreeLocked(
     workspaceId: string,
     acknowledgedUntrackedPaths?: string[],
     options?: ArchiveWorkspaceOptions
-  ): Promise<Result<ArchiveWorkspaceResult>>;
+  ): Promise<ArchiveWorkspaceResponse>;
   unarchiveWhileTaskTreeLocked(workspaceId: string): Promise<Result<void>>;
   preflightArchive(
     workspaceId: string,
@@ -772,7 +823,8 @@ export interface WorkspaceLifecycleHost {
   ): Promise<Result<ArchivePreflightResult>>;
   preflightArchiveCascade(
     workspaceId: string,
-    worktreeArchiveBehavior: WorktreeArchiveBehavior
+    worktreeArchiveBehavior: WorktreeArchiveBehavior,
+    options?: { forced?: boolean }
   ): Promise<Result<ArchiveCascadePreflight>>;
   acquirePreInterruptionArchiveHold(
     workspaceId: string,
@@ -786,6 +838,26 @@ export interface WorkspaceLifecycleHost {
   getStoppablePreparingWorkspaceTurn(workspaceId: string): WorkspaceTurnTaskCorrelation | undefined;
   waitForIdle(workspaceId: string): Promise<void>;
   hasRunningBackgroundBashProcesses(workspaceId: string): Promise<boolean>;
+  /**
+   * Background processes that wake this workspace when they exit (bash-only `&` and moved calls),
+   * only those in `scope` when given.
+   */
+  listRunningExitWakeProcesses(
+    workspaceId: string,
+    scope?: ExitWakeScope
+  ): RunningExitWakeProcess[];
+  /** What each of these processes shows now: CPU time and written files (processGroupActivity.ts). */
+  readProcessActivity(
+    workspaceId: string,
+    processes: readonly RunningExitWakeProcess[]
+  ): Promise<JobActivity[]>;
+  /**
+   * Ends every exit wake of this workspace's processes, running or exited with the wake
+   * undelivered, as a Stop does. Called as a sub-agent reports: a wake after its report would only
+   * start a stale late report. Returns the ended wakes of the processes that exited on their own,
+   * whose result the report then names. With `scope`, only the wakes of the processes in it.
+   */
+  retireExitWakes(workspaceId: string, scope?: ExitWakeScope): RetiredExitWake[];
   hasUntrackableExternalAppOpen(workspaceId: string): Promise<boolean>;
   isSnapshotArchiveEligibilityMutationSensitive(
     workspaceId: string,
@@ -823,8 +895,12 @@ export interface WorkspaceProvisioningHost {
       awaitMaterialization?: boolean;
       defaultUnrelatedConsent?: "after-setup" | "caller-finalizes" | "none";
       delegatedCreation?: { handleId: string; ownerWorkspaceId: string };
+      /** Run no .xum/init hook (the turn's agent sets subagent.skip_init_hook). */
+      skipInitHook?: boolean;
     }
-  ): Promise<Result<{ metadata: FrontendWorkspaceMetadata; createdBranch?: boolean }>>;
+  ): Promise<
+    Result<{ metadata: FrontendWorkspaceMetadata; createdBranch?: boolean; branchName?: string }>
+  >;
   /** Project-less create for scratch owners; same consent/crash-binding options as create(). */
   createScratch(
     title?: string,
@@ -832,6 +908,21 @@ export interface WorkspaceProvisioningHost {
     options?: {
       defaultUnrelatedConsent?: "caller-finalizes" | "none";
       delegatedCreation?: { handleId: string; ownerWorkspaceId: string };
+    }
+  ): Promise<Result<{ metadata: FrontendWorkspaceMetadata }>>;
+  /**
+   * A new workspace that shares the owner's checkout (isolation "none"): no checkout, no init,
+   * and no removal path deletes that directory. Same consent/crash-binding options as create().
+   */
+  createSharedCheckout(
+    ownerWorkspaceId: string,
+    options: {
+      title: string;
+      tags: Record<string, string>;
+      /** The owner's branch, which the shared checkout stays on. */
+      trunkBranch: string;
+      defaultUnrelatedConsent: "caller-finalizes" | "none";
+      delegatedCreation: { handleId: string; ownerWorkspaceId: string };
     }
   ): Promise<Result<{ metadata: FrontendWorkspaceMetadata }>>;
   /** Grant or clear a "caller-finalizes" creation's pending default (#4453). Never throw. */
@@ -886,6 +977,11 @@ export interface AgentTaskIntegration {
   withTaskTreeLifecycleLock<T>(workspaceId: string, operation: () => Promise<T>): Promise<T>;
   hasDescendantAgentTasks(workspaceId: string): boolean;
   listWorkspaceRemovalDescendants(workspaceId: string): WorkspaceRemovalDescendant[];
+  /**
+   * Every creator descendant an archive cascades over, deepest first: sub-agents and the
+   * workspaces task(kind: "workspace") created, with theirs.
+   */
+  listArchiveCascadeDescendants(workspaceId: string): WorkspaceRemovalDescendant[];
   /** gatedIds: workspaces whose mutation gate the caller holds (#4477). */
   removeAcknowledgedDescendantsWhileTaskTreeLocked(
     workspaceId: string,
@@ -900,6 +996,12 @@ export interface AgentTaskIntegration {
   resetAutoResumeCount(workspaceId: string): void;
   /** The workspace left the config: drop the task's in-memory marks (#5028). */
   noteWorkspaceRemoved(workspaceId: string): void;
+  /**
+   * Resolves once this process's patch jobs that need the workspace settled: its own patch (a
+   * workspace turn's target's, kept in its owner's store) and the patches generating into its
+   * store (its own workspace turns' targets'). Never throws.
+   */
+  waitForPatchJobsOf(workspaceId: string): Promise<void>;
   backgroundForegroundWaitsForWorkspace(workspaceId: string): number;
   markInterruptedTaskRunning(workspaceId: string): Promise<boolean>;
   /**
@@ -944,6 +1046,13 @@ export interface AgentTaskIntegration {
     expectedAttemptId?: string
   ): Promise<void>;
   markParentWorkspaceInterrupted(workspaceId: string): void;
+  /**
+   * Writes a hard Stop on the workspace's row (Workspace.hardStoppedAt), after any earlier stamp
+   * write of it; a write that fails deletes the key. Never rejects.
+   */
+  persistHardStop(workspaceId: string): Promise<void>;
+  /** Deletes the row's hard Stop, after any earlier stamp write of it: the Stop failed. */
+  liftHardStop(workspaceId: string): Promise<void>;
   latchHardInterruptCascade(workspaceId: string): (() => void) | undefined;
   terminateAllDescendantAgentTasks(
     workspaceId: string,
@@ -954,14 +1063,31 @@ export interface AgentTaskIntegration {
        * called synchronously as the cascade latches the descendant, before any await.
        */
       retireBashMonitorAttention?: (taskId: string) => void;
+      /** A hard Stop: the owners it stops stay quiet as the root does (TaskService). */
+      quietStoppedOwners?: boolean;
     }
   ): Promise<string[]>;
   noteWorkspaceUnarchived(workspaceId: string): Promise<void>;
+  /**
+   * An exit wake of this workspace's processes ended without waking it (a Terminate, a signal,
+   * a cleanup): a sub-agent that holds its report for that wake must be resumed by Xum.
+   */
+  noteExitWakeEndedWithoutWake(workspaceId: string): void;
+  /**
+   * The delegated turn a sub-agent's report hold keeps open: its reply waits for the sub-agent's
+   * own background jobs, so a wake of one continues that turn. Undefined when none is held.
+   */
+  heldWorkspaceTurnCorrelation(workspaceId: string): WorkspaceTurnTaskCorrelation | undefined;
   /**
    * Settle a child goal pause owed by a closing write made outside TaskService (the archive of a
    * shared-desktop child, #5411). A no-op when nothing is owed; never throws.
    */
   settleOwedChildGoalPause(workspaceId: string): Promise<void>;
+  /**
+   * The archive of an active sub-agent stops it as task_stop does: interrupted, its waiters
+   * answered. A no-op for any other workspace. The caller holds the workspace's task-tree lock.
+   */
+  stopAgentTaskForArchiveWhileTaskTreeLocked(workspaceId: string): Promise<void>;
   /**
    * Admission barrier: true while a stop cascade holds this workspace's latch (from its epoch
    * bump until the stopped execution has authoritatively settled and cleanup finished). Every
@@ -994,9 +1120,22 @@ export interface AgentTaskIntegration {
     prompt: string,
     send: WorkspaceTurnHost["sendMessage"]
   ): Promise<Result<void, string> | null>;
+  /**
+   * Run a user's answer to the question of a REPORTED sub-agent (no live continuation) as a
+   * late parent-owned continuation, as a bash-monitor wake runs: the turn's reply reaches the
+   * parent as a late report from the same child. `send` performs the answer's own send and is
+   * invoked at most once. Resolves null when the workspace is not such a child, so the caller
+   * sends the answer the plain way.
+   */
+  reactivateReportedAgentTaskForQuestionAnswer(
+    workspaceId: string,
+    prompt: string,
+    send: WorkspaceTurnHost["sendMessage"]
+  ): Promise<Result<void, string> | null>;
 }
 
 export interface WorkspaceTurnTaskHost {
+  settleCliTaskTurn?(record: WorkspaceTurnTaskHandleRecord): Promise<void>;
   acquireTaskCreationLock(): Promise<AsyncDisposable>;
   backgroundForegroundWaitIfQueued(
     shouldBackgroundOnQueuedMessage: boolean,
@@ -1014,15 +1153,16 @@ export interface WorkspaceTurnTaskHost {
   /**
    * The workspace's live delegated-turn registration was released (the turn settled, or recovery
    * or stale cleanup dropped it). TaskService then delivers peer messages that waited for that
-   * turn to finish (#4997). Called synchronously from the release; implementations only schedule.
+   * turn to finish (#4997), and ends the report hold of that turn (`handleId`). Called
+   * synchronously from the release; implementations only schedule or update memory.
    */
-  onWorkspaceTurnRegistrationReleased(workspaceId: string): void;
+  onWorkspaceTurnRegistrationReleased(workspaceId: string, handleId?: string): void;
   /**
    * A new delegated turn registered on the workspace (not an update of the live one). TaskService
-   * counts registrations so a peer message that waited for an earlier turn is dropped (#5271).
-   * Synchronous.
+   * counts registrations so a peer message that waited for an earlier turn is dropped (#5271), and
+   * ends the report hold of the turn it replaced (`replacedHandleId`). Synchronous.
    */
-  onWorkspaceTurnRegistered(workspaceId: string): void;
+  onWorkspaceTurnRegistered(workspaceId: string, replacedHandleId?: string): void;
   countActiveAgentTasks(config: ReturnType<Config["loadConfigOrDefault"]>): number;
   editWorkspaceEntry(
     workspaceId: string,
@@ -1050,6 +1190,11 @@ export interface WorkspaceTurnTaskHost {
     taskId: string
   ): boolean;
   isForegroundAwaiting(workspaceId: string): boolean;
+  /**
+   * Whether `agentId` is plan-like (has propose_plan in its chain) as the workspace resolves it:
+   * the probe a sub-agent's stream end uses, applied to the agent a delegated turn's stream ran.
+   */
+  isPlanLikeAgentInWorkspace(workspaceId: string, agentId: string): Promise<boolean>;
   latchWorkspaceStopsInProgress(workspaceIds: readonly string[]): () => void;
   listActiveBackgroundWorkflowRunIds(
     workspaceId: string,
@@ -1067,12 +1212,35 @@ export interface WorkspaceTurnTaskHost {
   markTaskForegroundRelevant(taskId: string): void;
   maybeStartPatchGenerationForReportedTask(
     workspaceId: string,
-    options?: { refreshForContinuation?: boolean }
+    options?: {
+      refreshForContinuation?: boolean;
+      /**
+       * The store a workspace with no parent (a target a workspace turn created) keeps its patch
+       * in: its owner's. A sub-agent's patch stays in its parent's store.
+       */
+      ownerWorkspaceId?: string;
+      /**
+       * The agent the turn ran, which decides whether it makes a patch. A workspace turn's
+       * per-turn agent is never saved on its target, so the target's saved one can differ.
+       */
+      agentId?: string;
+    }
   ): Promise<void>;
+  /** Resolves once the workspace's patch generation in this process settled (none: at once). */
+  waitForPatchGeneration(workspaceId: string): Promise<void>;
   registerBackgroundableForegroundWaiter(
     workspaceId: string,
     waiter: BackgroundableForegroundWaiter
   ): void;
+  /**
+   * The workspace's plan for a successful propose_plan: the non-empty file at the workspace's own
+   * canonical plan path (never `proposedPlanPath`, the model's claim), or null without one. The
+   * read a plan sub-agent's report uses.
+   */
+  readProposedPlan(
+    workspaceId: string,
+    proposedPlanPath: string
+  ): Promise<{ content: string; path: string } | null>;
   releaseRetainedStopLatches(workspaceId: string): void;
   resolveWorkspaceAISettings(
     workspace: {
@@ -1090,7 +1258,10 @@ export interface WorkspaceTurnTaskHost {
   ): void;
 }
 
-export type WorkspaceTurnManagerHost = Pick<AgentTaskIntegration, "withTaskTreeLifecycleLock"> &
+export type WorkspaceTurnManagerHost = Pick<
+  AgentTaskIntegration,
+  "withTaskTreeLifecycleLock" | "heldWorkspaceTurnCorrelation" | "getWorkspaceStopEpoch"
+> &
   WorkspaceTurnTaskHost;
 
 export function normalizeArchiveUntrackedPaths(paths: readonly string[]): string[] {

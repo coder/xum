@@ -83,7 +83,7 @@ function rootRuleError(
  * `requireObjectSchema` (workflow agent output schemas) also requires an object root without a
  * root anyOf/oneOf, rejects what strict mode cannot send (a node holding both anyOf and oneOf,
  * a composition beside properties whose branches declare properties, an object that requires a
- * property it does not declare), and
+ * property it does not declare, itself or through a property-less anyOf/oneOf branch), and
  * applies OpenAI's size limits. Returns a result for any value; it never throws.
  */
 export function validateJsonSchemaSubsetSchema(
@@ -319,7 +319,7 @@ function unionBranches(node: Record<string, unknown>): unknown[] {
 }
 
 /** Whether a composition branch declares properties, itself or in a nested anyOf/oneOf. */
-export function branchDeclaresProperties(branch: unknown): boolean {
+function branchDeclaresProperties(branch: unknown): boolean {
   return (
     declaresProperties(branch) ||
     (isPlainRecord(branch) && unionBranches(branch).some(branchDeclaresProperties))
@@ -350,11 +350,28 @@ function declaredPropertyNames(node: Record<string, unknown>): Set<string> {
   return names;
 }
 
-/** A name a strict object requires (itself or through allOf) that it does not declare. */
+/**
+ * Names a node's property-less anyOf/oneOf branches require, theirs nested included. Such a
+ * branch constrains the node's own object, which strict mode closes (#8525).
+ */
+function branchRequiredNames(node: Record<string, unknown>): string[] {
+  return unionBranches(node).flatMap((branch) =>
+    isPlainRecord(branch) && !declaresProperties(branch)
+      ? [...requiredPropertyNames(branch), ...branchRequiredNames(branch)]
+      : []
+  );
+}
+
+/**
+ * A name a strict object requires (itself, through allOf or through a property-less anyOf/oneOf
+ * branch) that it does not declare.
+ */
 function undeclaredRequiredName(node: Record<string, unknown>): string | undefined {
   if (!objectTyped(node) && !declaresProperties(node)) return undefined;
   const declared = declaredPropertyNames(node);
-  return [...requiredPropertyNames(node)].find((name) => !declared.has(name));
+  return [...requiredPropertyNames(node), ...branchRequiredNames(node)].find(
+    (name) => !declared.has(name)
+  );
 }
 
 interface StructureWalk {

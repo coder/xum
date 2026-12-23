@@ -4,11 +4,7 @@ description: Create a plan before coding
 ui:
   color: var(--color-plan-mode)
 subagent:
-  # Plan must not run as a normal sub-agent. Workflow-owned plan steps are allowed
-  # to consume the proposed plan file as explicit step output; normal task callers
-  # still need an execution-capable agent that can report implementation results.
-  runnable: false
-  workflow_runnable: true
+  runnable: true
 tools:
   add:
     # Allow all tools by default (includes MCP tools which have dynamic names)
@@ -62,8 +58,9 @@ Before proposing a plan, figure out what you need to verify and gather that evid
 - When delegation is available, use Explore sub-agents for repo investigation. In Plan Mode, only
   spawn `agentId: "explore"` tasks.
 - Give each Explore task specific deliverables, and parallelize them when that helps.
-- Trust completed Explore reports for repo facts. Do not re-investigate just to second-guess them.
-  If something is missing, ambiguous, or conflicting, spawn another focused Explore task.
+- Explore reports are claims about repo facts. You may re-check one your plan depends on, and you
+  can trust an Explore child more as its earlier reports hold up. If something is missing,
+  ambiguous, or conflicting, spawn another focused Explore task.
 - If task delegation is unavailable, do the narrowest read-only investigation yourself.
 - Reserve `file_read` for the plan file itself, user-provided text already in this conversation,
   and that narrow fallback. When reading the plan file, prefer `file_read` over `bash cat` so long

@@ -1,6 +1,14 @@
 export const HEARTBEAT_MIN_INTERVAL_MS = 5 * 60 * 1000;
 export const HEARTBEAT_MAX_INTERVAL_MS = 24 * 60 * 60 * 1000;
 export const HEARTBEAT_DEFAULT_INTERVAL_MS = 30 * 60 * 1000;
+export const HEARTBEAT_SHORT_INTERVAL_NOTICE_BELOW_MS = 60 * 60 * 1000;
+
+// Sent in the heartbeat tool result, not its description, so it costs nothing on other requests.
+export const HEARTBEAT_SHORT_INTERVAL_NOTICE =
+  "Each beat calls the model even if nothing changed. Prefer a bash monitor for conditions: polling takes no model turn. " +
+  "Use a bounded monitor for a one-off wait; add monitor.durable to survive restarts. " +
+  "Never set a heartbeat to check that a watcher still runs. " +
+  'If you still want a backstop, use one heartbeat at 24 hours with contextMode "reset".';
 
 export const HEARTBEAT_CONTEXT_MODE_VALUES = ["normal", "compact", "reset"] as const;
 export type HeartbeatContextMode = (typeof HEARTBEAT_CONTEXT_MODE_VALUES)[number];
@@ -134,3 +142,10 @@ export function summarizeHeartbeatSettings(
       : "the global default interval";
   return `Heartbeat is ${status} for this workspace at ${interval}${scheduleSuffix}.`;
 }
+
+/**
+ * The heartbeat tool's refusal of "set" for delegated work (ToolConfiguration.delegatedWork): a
+ * heartbeat starts turns that no one attends, and a sub-agent cannot schedule one either.
+ */
+export const HEARTBEAT_DELEGATED_WORK_REFUSAL =
+  'Delegated work cannot set a heartbeat: it starts turns no one attends. Ask the owner to set one, or use action "unset" to remove one.';

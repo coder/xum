@@ -85,14 +85,15 @@ struct DemoServerTests {
         #expect(try await client.call("projects/list").array?.count == 3)
         let listed = try await client.call("workspace/list", [:]).array ?? []
         #expect(listed.compactMap(Workspace.init(json:)).map(\.id).contains(workspaceId))
-        #expect(listed.count == 5)
+        #expect(listed.count == 6)
         let archived = try await client.call("workspace/list", ["archived": true]).array?.compactMap(Workspace.init(json:)) ?? []
         #expect(archived.map(\.id) == ["a91c0e55d7"] && archived.allSatisfy(\.isArchived))
         let activity = try await client.call("workspace/activity/list").object ?? [:]
         #expect(Set(activity.keys) == Set(listed.compactMap { $0["id"]?.string }))
         let config = try await client.call("config/getConfig")
         let providers = try await client.call("providers/getConfig")
-        #expect(config["defaultModel"]?.string.map(ModelName.catalog(providers: providers).contains) == true)
+        let builtIns = ModelSettings.catalogPage(try await client.call(ModelCalls.builtIns.procedure, ModelCalls.builtIns.body)).models.filter(\.builtIn).map(\.id)
+        #expect(config["defaultModel"]?.string.map(ModelName.catalog(providers: providers, builtIn: builtIns).contains) == true)
         let scope: JSONValue = ["workspaceId": .string(workspaceId)]
         #expect(try await client.call("agents/list", scope).array?.compactMap(AgentDescriptor.init(json:)).contains { $0.id == "exec" } == true)
         #expect(!InvocableSkill.list(try await client.call("agentSkills/list", scope)).isEmpty)
@@ -155,7 +156,7 @@ struct DemoServerTests {
         for _ in 0..<2 {
             for try await event in client.subscribe("workspace/onMetadata", [:]) {
                 #expect(event["type"]?.string == "snapshot")
-                #expect(event["workspaces"]?.array?.count == 5)
+                #expect(event["workspaces"]?.array?.count == 6)
                 break
             }
             for try await event in client.subscribe("drafts/subscribe") {
@@ -204,5 +205,117 @@ struct DemoServerTests {
         await demoWait { desktop.text.isEmpty }
         #expect(desktop.text.isEmpty)
         desktop.stop()
+    }
+
+    /// The demo must hydrate the review state like the real server does (#8623): the empty
+    /// snapshot opens the stream, a write lands in the state and comes back on the channel.
+    @Test func theDemoReviewStateOpensEmptyAndTakesWrites() async throws {
+        let client = demoClient()
+        let store = ReviewStateStore(workspaceId: workspaceId, client: client)
+        let follow = Task { await store.follow() }
+        await demoWait { store.hydrated }
+        #expect(store.hydrated)
+        #expect(store.attached.isEmpty)
+        // A hydrated state answers a send's read immediately, without the load wait.
+        let started = Date()
+        #expect(await store.attachedForSend()?.isEmpty == true)
+        #expect(Date().timeIntervalSince(started) < 1)
+        // Review state counts its own revisions: a review write must not move the draft's.
+        let draftScope: JSONValue = ["scope": ["kind": "workspace", "workspaceId": .string(workspaceId)]]
+        let draftRevisionBefore = try await client.call("drafts/get", draftScope)["revision"]?.double
+
+        let added = await store.add(["filePath": "a.swift", "lineRange": "+2", "selectedCode": "x()", "userNote": "rename"])
+        #expect(added)
+        await demoWait { !store.attached.isEmpty }
+        #expect(store.attached.count == 1)
+        #expect(store.attached[0].status == .attached)
+
+        let checked = await store.setStatus(store.attached.map(\.id), .checked)
+        #expect(checked)
+        await demoWait { store.attached.isEmpty }
+        #expect(store.notes(for: "a.swift").count == 1)
+        #expect(store.notes(for: "a.swift")[0].status == .checked)
+        #expect(try await client.call("drafts/get", draftScope)["revision"]?.double == draftRevisionBefore)
+        follow.cancel()
+    }
+}
+
+extension DemoServerTests {
+    /// The creation draft's routes, the ones the "new workspace" composer on the phone saves
+    /// through, in their wire shapes.
+    @Test func theCreationDraftRoutesRoundTripThroughTheDemo() async throws {
+        let client = demoClient()
+        let scope: JSONValue = ["kind": "creation", "draftId": "ios-abc123"]
+        // No record yet: null, not a refusal.
+        #expect(try await client.call("drafts/getCreation", ["scope": scope]) == .null)
+        // A create carries every required field and answers the summary and the record with the
+        // content fields left out.
+        let create: JSONValue = ["scope": scope, "projectPath": "/p/app", "createdAt": .number(1_000), "manualName": "",
+                                 "text": .string("hello"), "attachments": [], "ai": .object([:]), "intent": .object([:]),
+                                 "auto": .object([:]), "execution": .null]
+        let created = try #require(try await client.call("drafts/updateCreation", create))
+        #expect(created["summary"]?["draftId"]?.string == "ios-abc123")
+        #expect(created["summary"]?["preview"]?.string == "hello")
+        #expect(created["summary"]?["projectPath"]?.string == "/p/app")
+        #expect(created["summary"]?["manualName"]?.string == "")
+        #expect(created["record"]?["id"]?.string == "ios-abc123")
+        #expect(created["record"]?["text"] == nil && created["record"]?["attachments"] == nil)
+        #expect(created["record"]?["manualName"]?.string == "")
+        // A partial update merges its fields only.
+        _ = try await client.call("drafts/updateCreation", ["scope": scope, "text": .string("hello\n\nmore")])
+        let view = try await client.call("drafts/getCreation", ["scope": scope])
+        #expect(view["text"]?.string == "hello\n\nmore")
+        #expect(view["projectPath"]?.string == "/p/app")
+        // A create for a record the server already holds is refused when a required field is missing.
+        do {
+            _ = try await client.call("drafts/updateCreation", ["scope": ["kind": "creation", "draftId": "ios-new"], "text": .string("x")])
+            Issue.record("a required-field-less create answered")
+        } catch let error as APIError {
+            guard case .http(400, _) = error else { Issue.record("\(error)"); return }
+        }
+        // So is one whose projectPath is empty (the schema's z.string().min(1)).
+        do {
+            _ = try await client.call("drafts/updateCreation", ["scope": ["kind": "creation", "draftId": "ios-fresh"], "projectPath": "",
+                                                                "createdAt": .number(1_000), "manualName": "", "ai": .object([:]),
+                                                                "intent": .object([:]), "auto": .object([:]), "execution": .null])
+            Issue.record("an empty projectPath answered")
+        } catch let error as APIError {
+            guard case .http(400, _) = error else { Issue.record("\(error)"); return }
+        }
+        // A first delete removes whatever the record holds; a conditioned retry that no longer
+        // matches is a no-op success, so another client's newer draft survives.
+        _ = try await client.call("drafts/deleteCreation", ["scope": scope])
+        #expect(try await client.call("drafts/getCreation", ["scope": scope]) == .null)
+        _ = try await client.call("drafts/updateCreation", create)
+        let stale = try #require(try await client.call("drafts/getCreation", ["scope": scope]))
+        _ = try await client.call("drafts/updateCreation", ["scope": scope, "text": .string("rewritten elsewhere")])
+        _ = try await client.call("drafts/deleteCreation", ["scope": scope, "ifStored": stale])
+        #expect(try await client.call("drafts/getCreation", ["scope": scope])["text"]?.string == "rewritten elsewhere")
+        // A delete whose record still matches removes it.
+        let current = try #require(try await client.call("drafts/getCreation", ["scope": scope]))
+        _ = try await client.call("drafts/deleteCreation", ["scope": scope, "ifStored": current])
+        #expect(try await client.call("drafts/getCreation", ["scope": scope]) == .null)
+    }
+
+    /// `workspace.stageAttachment` saves a non-image file into the workspace and names it.
+    @Test func stageAttachmentAnswersTheStagedFileFacts() async throws {
+        let client = demoClient()
+        let data = Data("hello".utf8)
+        let out = try #require(try await client.call("workspace/stageAttachment",
+            ["workspaceId": .string(workspaceId), "filename": "notes.txt", "mediaType": .null,
+             "sizeBytes": .number(Double(data.count)), "dataBase64": .string(data.base64EncodedString())])["data"])
+        #expect(out["filename"]?.string == "notes.txt")
+        #expect(out["mediaType"]?.string == "application/octet-stream")
+        #expect(out["sizeBytes"]?.int == 5)
+        #expect(out["stagedPath"]?.string?.contains("staged/") == true)
+        // A byte count that does not match the payload is refused, and so is an unknown workspace.
+        do {
+            _ = try await client.call("workspace/stageAttachment",
+                ["workspaceId": .string(workspaceId), "filename": "notes.txt", "mediaType": .null,
+                 "sizeBytes": .number(3), "dataBase64": .string(data.base64EncodedString())])
+            Issue.record("a mismatched size answered")
+        } catch let error as APIError {
+            guard case .http(400, _) = error else { Issue.record("\(error)"); return }
+        }
     }
 }

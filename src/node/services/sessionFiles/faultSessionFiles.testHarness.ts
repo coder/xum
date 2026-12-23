@@ -82,6 +82,7 @@ type FileHandle = Awaited<ReturnType<SessionFiles["promises"]["open"]>>;
 const PROMISE_APIS = Object.keys({
   access: 0,
   appendFile: 0,
+  lstat: 0,
   mkdir: 0,
   open: 0,
   readdir: 0,
@@ -103,6 +104,7 @@ const MEMBER_APIS = {
   writeFileAtomic: "async",
   fsyncParentDirectory: "async",
   ensurePrivateDir: "async",
+  realpathKeepingBackslash: "async",
 } satisfies Record<Exclude<FaultApi, keyof SessionFiles["promises"]>, "sync" | "async">;
 
 const eio = (target: string) => errnoError("EIO", "write", target);

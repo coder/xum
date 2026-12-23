@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import assert from "@/common/utils/assert";
 import type { MuxMessage, MuxMessageMetadata } from "@/common/types/message";
 import { createMuxMessage } from "@/common/types/message";
+import { getAuthenticAgentPeerPayload } from "@/common/utils/agentMessageEnvelope";
 import type { HistoryService } from "@/node/services/historyService";
 import type { Result } from "@/common/types/result";
 import { Ok, Err } from "@/common/types/result";
@@ -211,6 +212,15 @@ interface ActiveStream {
   lastEventTimestamp: number;
   /** Set when a tool-start holds the stream; released by the test or by cancellation. */
   toolCallRelease?: ReturnType<typeof Promise.withResolvers<void>>;
+}
+
+/**
+ * The finish reason of a reply that played to its end: one that ends in its text finished cleanly,
+ * and a provider reports that as "stop" (delegated work reads only an explicit "stop" with final
+ * text as its final response). A reply that ends at a tool part keeps no finish reason.
+ */
+function cleanTextFinish(parts: readonly CompletedMessagePart[]): { finishReason?: "stop" } {
+  return parts.at(-1)?.type === "text" ? { finishReason: "stop" } : {};
 }
 
 export class MockAiStreamPlayer {
@@ -443,7 +453,7 @@ export class MockAiStreamPlayer {
       return Err({ type: "unknown", raw: "Mock AI expected a user message" });
     }
 
-    const latestText = this.extractText(latest);
+    const latestText = this.extractAnsweredText(latest, messages);
 
     this.recordLastPrompt(workspaceId, messages);
     // Always update last model to avoid stale state between requests
@@ -1143,12 +1153,14 @@ export class MockAiStreamPlayer {
           active.partialWriteTimer = null;
         }
         const completedParts = this.buildCompletedParts(active, event.parts);
+        const finish = cleanTextFinish(completedParts);
         const payload: StreamEndEvent = {
           type: "stream-end",
           workspaceId,
           messageId,
           metadata: {
             model: event.metadata.model,
+            ...finish,
             ...(active.mode && { mode: active.mode }),
             ...(active.agentId && { agentId: active.agentId }),
             ...(active.thinkingLevel && { thinkingLevel: active.thinkingLevel }),
@@ -1173,6 +1185,7 @@ export class MockAiStreamPlayer {
               metadata: {
                 ...existingMessage.metadata,
                 model: event.metadata.model,
+                ...finish,
                 systemMessageTokens: event.metadata.systemMessageTokens,
               },
             };
@@ -1234,6 +1247,22 @@ export class MockAiStreamPlayer {
 
     // Clear event queue to prevent any pending events from processing
     active.eventQueue = [];
+  }
+
+  /**
+   * The text a model answers: an agent message's own text when the user row is its trigger
+   * (the trigger names its payload row, which the request replays as a tool result), else the
+   * row's text. Mock markers inside a message sent with task_send_message keep working.
+   */
+  private extractAnsweredText(latest: MuxMessage, messages: MuxMessage[]): string {
+    const text = this.extractText(latest);
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      const row = messages[index];
+      if (row.role !== "assistant" || !text.includes(row.id)) continue;
+      const delivered = getAuthenticAgentPeerPayload(row);
+      if (delivered != null) return delivered.envelope.message;
+    }
+    return text;
   }
 
   private extractText(message: MuxMessage): string {

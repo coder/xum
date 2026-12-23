@@ -1,93 +1,5 @@
 import SwiftUI
 
-/// The MCP page's server data: the list, test results and the remote servers' OAuth state.
-@MainActor
-@Observable
-final class MCPSettingsModel {
-    var servers: [MCPServer] = []
-    var listError: String?
-    var tests: [String: MCPTestOutcome] = [:]
-    var testing: Set<String> = []
-    var secretKeys: Set<String> = []
-    var viewDomains: [String: [(projectPath: String, origins: [String])]] = [:]
-    var oauth: [String: Bool] = [:]
-    var actionError: String?
-
-    func reload(_ s: ServerSettingsStore) async {
-        do {
-            servers = MCPServer.list(try await s.perform(MCPCalls.list))
-            listError = nil
-        } catch {
-            if !APIClient.isCancellation(error) { listError = error.localizedDescription }
-        }
-        if let secrets = try? await s.perform(SettingsCall("secrets/get", .object([:]))) {
-            secretKeys = Set((secrets.array ?? []).compactMap { $0["key"]?.string })
-        }
-        if let domains = try? await s.perform(MCPCalls.listViewDomains) {
-            var byServer: [String: [(String, [String])]] = [:]
-            for d in domains.array ?? [] {
-                guard let name = d["serverName"]?.string, let path = d["projectPath"]?.string else { continue }
-                byServer[name, default: []].append((path, d["origins"]?.array?.compactMap(\.string) ?? []))
-            }
-            viewDomains = byServer.mapValues { $0.map { (projectPath: $0.0, origins: $0.1) } }
-        }
-        for server in servers where server.isRemote {
-            if let st = try? await s.perform(MCPCalls.authStatus(url: server.target, name: server.name)) {
-                oauth[server.name] = st["isLoggedIn"]?.bool == true
-            }
-        }
-    }
-
-    /// MCPSettingsSection.tsx:1111.
-    func test(_ name: String, _ s: ServerSettingsStore) async {
-        testing.insert(name)
-        tests[name] = nil
-        defer { testing.remove(name) }
-        do {
-            tests[name] = MCPTestOutcome(try await s.performResult(MCPCalls.test(name: name)))
-        } catch {
-            tests[name] = .failed(error.localizedDescription, oauth: false)
-        }
-    }
-
-    /// Runs a Result write, then re-lists; the web refreshes after each.
-    func run(_ call: SettingsCall, _ s: ServerSettingsStore) async -> Bool {
-        do {
-            _ = try await s.perform(call)
-            actionError = nil
-            await reload(s)
-            return true
-        } catch {
-            actionError = error.localizedDescription
-            return false
-        }
-    }
-
-    func server(_ name: String) -> MCPServer? { servers.first { $0.name == name } }
-
-    /// ToolAllowlistSection's optimistic allowlist, by server, while its save runs.
-    private var pendingAllowlists: [String: [String]] = [:]
-    private(set) var savingAllowlist: Set<String> = []
-
-    /// The allowlist to show: the one being saved, else the saved one (none: every tool).
-    func allowlist(_ server: MCPServer, tools: [String]) -> [String] {
-        pendingAllowlists[server.name] ?? server.toolAllowlist ?? tools
-    }
-
-    /// ToolAllowlistSection: shows the write at once and refuses another until it and the reload
-    /// end (the web disables the controls); a failure shows the saved list again.
-    func setAllowlist(_ name: String, _ tools: [String], _ s: ServerSettingsStore) async {
-        guard !savingAllowlist.contains(name) else { return }
-        pendingAllowlists[name] = tools
-        savingAllowlist.insert(name)
-        defer {
-            pendingAllowlists[name] = nil
-            savingAllowlist.remove(name)
-        }
-        _ = await run(MCPCalls.setToolAllowlist(name, tools), s)
-    }
-}
-
 /// Server > MCP (src/browser/features/Settings/Sections/MCPSettingsSection.tsx).
 struct MCPSettingsView: View {
     @State private var mcp = MCPSettingsModel()
@@ -99,8 +11,9 @@ struct MCPSettingsView: View {
             Section {
                 // MCPSettingsSection.tsx:874
                 SettingSwitch(title: "Tool search",
-                              detail: "Defer MCP tool definitions until the model discovers them.",
+                              detail: "Defer MCP and rarely used built-in tool definitions until the model discovers them.",
                               isOn: s.bool(.toolSearchEnabled)) { await s.setToggle(.toolSearchEnabled, $0) }
+                .settingsAnchor(.mcpToolSearch)
             }
             if let error = mcp.actionError ?? mcp.listError {
                 Section { SettingsFooter(error).foregroundStyle(XumColor.destructive) }
@@ -119,7 +32,8 @@ struct MCPSettingsView: View {
                 }
                 Button { adding = true } label: { Label("Add server", systemImage: "plus") }
                     .surfaceListRow()
-            } header: { SettingsHeader("MCP servers") }
+                    .settingsAnchor(.mcpAddServer)
+            } header: { SettingsHeader("MCP servers").settingsAnchor(.mcpServers) }
         }
         .sheet(isPresented: $adding) {
             NavigationStack { MCPServerForm(mcp: mcp, editing: nil) }
@@ -170,9 +84,7 @@ struct MCPServerDetailView: View {
                 ContentUnavailableView("Server removed", systemImage: "powerplug")
             }
         }
-        .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
-        .background(XumColor.surfacePrimary.ignoresSafeArea())
+        .surfaceList()
         .navigationTitle(name)
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $editing) {

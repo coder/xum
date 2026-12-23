@@ -22,6 +22,8 @@ actor DemoServer {
     /// What a request the demo does not serve fails with.
     nonisolated static let unavailableMessage = "Not available in the demo."
 
+    nonisolated static func nowMs() -> Double { (Date().timeIntervalSince1970 * 1000).rounded() }
+
     /// The waits between a scripted turn's frames.
     nonisolated struct Pace: Sendable {
         var frame: Duration = .milliseconds(35)
@@ -46,6 +48,8 @@ actor DemoServer {
         case timeline(String)
         case workflows(String)
         case backgroundBashes(String)
+        case watchers(String)
+        case reviewState(String)
     }
 
     /// One open event stream.
@@ -142,6 +146,8 @@ actor DemoServer {
         case "workspace/timeline/subscribe": known(body).map(Channel.timeline)
         case "workflows/subscribe": known(body).map(Channel.workflows)
         case "workspace/backgroundBashes/subscribe": known(body).map(Channel.backgroundBashes)
+        case "workspace/watchers/subscribe": known(body).map(Channel.watchers)
+        case "workspace/reviewState/subscribe": known(body).map(Channel.reviewState)
         default: nil
         }
     }
@@ -159,9 +165,12 @@ actor DemoServer {
         case .chat(let id): chatReplay(id)
         case .stats(let id): [state.stats(id)]
         case .timeline(let id): [state.timelineSnapshot(id)]
-        // The demo's chats start no workflows.
-        case .workflows: [["type": "snapshot", "runs": []]]
-        case .backgroundBashes: [["processes": [], "foregroundToolCallIds": []]]
+        case .workflows(let id): [["type": "snapshot", "runs": .array(state.checkoutRun(id).map { [$0] } ?? [])]]
+        case .backgroundBashes(let id): [state.buildProcesses(id)]
+        case .watchers(let id): [state.watcherList(id)]
+        // The real server opens with the snapshot, empty sections included, so a send never
+        // waits for notes that cannot load (#8623).
+        case .reviewState(let id): [state.reviewStateEvent(id)]
         }
     }
 
@@ -170,6 +179,10 @@ actor DemoServer {
         case "projects/list": return .ok(state.projectList())
         case "workspace/list": return .ok(.array(body?["archived"]?.bool == true ? state.archivedWorkspaces : state.activeWorkspaces))
         case "workspace/activity/list": return .ok(.object(state.activity))
+        case "workflows/interrupt", "workflows/resume":
+            return updateCheckoutRun(body, resume: procedure == "workflows/resume")
+        case "workspace/backgroundBashes/getOutput", "workspace/backgroundBashes/terminate":
+            return buildMonitor(body, terminate: procedure == "workspace/backgroundBashes/terminate")
         case "config/getConfig": return .ok(state.config)
         case "providers/getConfig": return .ok(state.providers)
         case "agents/list": return .ok(state.fixtures.agents)
@@ -189,12 +202,20 @@ actor DemoServer {
             guard let id = body?["workspaceId"]?.string, let tier = body?["serviceTier"]?.string else { return .badRequest }
             // Only a running turn accepts a nudge; the next send carries the pick either way.
             return .success(["accepted": .bool(state.turns[id] != nil)])
+        case "workspace/setActiveTurnThinkingLevel":
+            guard let id = body?["workspaceId"]?.string, body?["thinkingLevel"]?.string != nil else { return .badRequest }
+            // Only a running turn accepts a nudge; the next send carries the pick either way.
+            return .success(["accepted": .bool(state.turns[id] != nil)])
         case "workspace/resumeStream": return .success(["started": false])
         case "drafts/get": return draftScope(body).map { .ok(state.draftView($0)) } ?? .badRequest
+        case "drafts/getCreation": return creationDraft(body).map { record in record.map { .ok($0) } ?? .ok(.null) } ?? .badRequest
+        case "drafts/updateCreation": return creationDraftUpdate(body)
+        case "drafts/deleteCreation": return creationDraftDelete(body)
         case "drafts/update": return draftUpdate(body)
         case "drafts/beginSend": return draftBeginSend(body)
         case "drafts/setSendReceiver": return draftSetSendReceiver(body)
         case "drafts/resolveSends": return draftResolveSends(body)
+        case "workspace/reviewState/update": return reviewStateUpdate(body)
         default: return workspaceReply(procedure, body) ?? projectsReply(procedure, body) ?? goalReply(procedure, body) ?? settingsReply(procedure, body) ?? state.reads[procedure].map(Reply.ok) ?? .unavailable
         }
     }
@@ -230,6 +251,80 @@ actor DemoServer {
     private func draftScope(_ body: JSONValue?) -> String? {
         guard body?["scope"]?["kind"]?.string == "workspace" else { return nil }
         return body?["scope"]?["workspaceId"]?.string
+    }
+
+    /// The creation scope's stored record, nil when the scope is not one.
+    private func creationDraft(_ body: JSONValue?) -> JSONValue?? {
+        guard body?["scope"]?["kind"]?.string == "creation", let id = body?["scope"]?["draftId"]?.string else { return nil }
+        return state.creationDrafts[id].map { .some($0) } ?? .some(nil)
+    }
+
+    /// `drafts.updateCreation`: a record's create (its content fields absent) or a partial
+    /// merge of the fields it carries, answered with the summary and the record without them.
+    /// A refusal covers the schema's required fields, a draftId that does not match the scope,
+    /// and an unknown mediaType, as the server's CreationDraftRejectedError does.
+    private func creationDraftUpdate(_ body: JSONValue?) -> Reply {
+        guard body?["scope"]?["kind"]?.string == "creation", let id = body?["scope"]?["draftId"]?.string else { return .badRequest }
+        let exists = state.creationDrafts[id] != nil
+        let creates = !exists
+        if creates {
+            // The schema's projectPath is z.string().min(1): a create without one is refused.
+            guard let pp = body?["projectPath"]?.string, !pp.isEmpty else {
+                return .error(status: 400, code: "BAD_REQUEST", message: "Creation draft refused: projectPath is missing")
+            }
+            for key in ["createdAt", "manualName", "ai", "intent", "auto", "execution"] {
+                guard body?[key] != nil else { return .error(status: 400, code: "BAD_REQUEST", message: "Creation draft refused: \(key) is missing") }
+            }
+        }
+        for part in body?["attachments"]?.array ?? [] {
+            let kind = part["kind"]?.string
+            let ok = kind == "provider" && part["url"]?.string != nil
+                || kind == "staged" && part["stagedPath"]?.string != nil
+                || kind == "pending-file" && part["dataBase64"]?.string != nil
+            guard ok, part["mediaType"]?.string != nil else {
+                return .error(status: 400, code: "BAD_REQUEST", message: "Creation draft refused: an attachment's shape or mediaType is not one the schema allows")
+            }
+        }
+        var record: [String: JSONValue] = state.creationDrafts[id]?.object ?? [:]
+        for (key, value) in body?.object ?? [:] {
+            guard key != "scope", !(creates && key == "id") else { continue }
+            record[key] = value
+        }
+        if let text = record["text"]?.string, text.isEmpty { record.removeValue(forKey: "text") }
+        else if record["text"]?.string == nil { record["text"] = .string("") }
+        record["id"] = .string(id)
+        if record["createdAt"]?.double == nil { record["createdAt"] = .number(DemoServer.nowMs()) }
+        let stored = JSONValue.object(record)
+        state.creationDrafts[id] = stored
+        return .ok(Self.creationDraftWriteOutput(id, stored))
+    }
+
+    /// `drafts.deleteCreation`: a first request removes whatever the record holds; a retry
+    /// conditioned on `ifStored` is a no-op success unless the record still matches, so it
+    /// cannot remove what another client saved since.
+    private func creationDraftDelete(_ body: JSONValue?) -> Reply {
+        guard body?["scope"]?["kind"]?.string == "creation", let id = body?["scope"]?["draftId"]?.string else { return .badRequest }
+        if let ifStored = body?["ifStored"], let record = state.creationDrafts[id], record != ifStored { return .success() }
+        state.creationDrafts[id] = nil
+        return .success()
+    }
+
+    /// CreationDraftUpdateOutput: the summary fields and the record with the content fields
+    /// (`CREATION_DRAFT_CONTENT_FIELDS`) left out.
+    static func creationDraftWriteOutput(_ id: String, _ record: JSONValue) -> JSONValue {
+        let preview = record["text"]?.string ?? ""
+        var summary: [String: JSONValue] = [
+            "draftId": .string(id),
+            "projectPath": record["projectPath"] ?? .null,
+            "subProjectPath": record["subProjectPath"] ?? .null,
+            "createdAt": record["createdAt"] ?? .number(DemoServer.nowMs()),
+            "manualName": record["manualName"] ?? .string(""),
+            "preview": .string(String(preview.prefix(200)).replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")),
+        ]
+        for key in ["ai", "intent", "auto", "execution"] { summary[key] = record[key] ?? [:] }
+        var stripped = record.object ?? [:]
+        for key in ["text", "attachments"] { stripped[key] = nil }
+        return .object(["summary": .object(summary), "record": .object(stripped)])
     }
 
     private func persist(_ id: String, _ draft: DemoDraft) -> Double {
@@ -332,6 +427,19 @@ actor DemoServer {
         return .ok(["receiverId": .string(state.receiverId), "statuses": .array(statuses)])
     }
 
+    // MARK: - Review state
+
+    /// `workspace.reviewState.update` (ReviewStateService.applyDelta): per-entry set/delete per
+    /// section, in memory; the channel emits the change like the backend's event does. The reply
+    /// is ReviewStateUpdateOutput: the snapshot right after the write, with its revision.
+    private func reviewStateUpdate(_ body: JSONValue?) -> Reply {
+        guard let id = body?["workspaceId"]?.string, let delta = body?["delta"] else { return .badRequest }
+        guard state.workspace(id) != nil else { return .ok(state.reviewStateReply(id)) }
+        state.applyReviewDelta(id, delta)
+        publish(.reviewState(id), state.reviewStateEvent(id))
+        return .ok(state.reviewStateReply(id))
+    }
+
     // MARK: - Wire
 
     /// `(procedure, body)` of `POST <base>/api/<namespace>/<procedure>`.
@@ -381,8 +489,13 @@ nonisolated struct DemoState: Sendable {
     let fixtures: DemoFixtures
     var workspaces: [JSONValue]
     var activity: [String: JSONValue]
+    let openedAt = Date()
+    var checkoutUpdatedAt: Date?
+    var artifactPins: [DemoShelf: JSONValue] = [:]
     var histories: [String: [JSONValue]]
     var drafts: [String: DemoDraft] = [:]
+    /// Creation-draft records (`drafts/creation-drafts/<id>.json`), by draft id.
+    var creationDrafts: [String: JSONValue] = [:]
     /// The backend process sends go to (`workspace.getSendStatus`).
     let receiverId = UUID().uuidString.lowercased()
     private var revisions: [String: Double] = [:]
@@ -420,9 +533,12 @@ nonisolated struct DemoState: Sendable {
     var reads: [String: JSONValue]
     /// `workspace.getAdditionalSystemContext`, by workspace.
     var systemContext: [String: JSONValue] = [:]
+    /// `workspace.getRuntimeStatuses` answers, by workspace: devcontainers run at first and
+    /// `workspace.stopRuntime` stops them; other runtimes answer "unsupported".
+    var runtimeStatuses: [String: String] = [:]
     /// Replies that `workspace.stats.clear` took out of each workspace's timing.
     var statsCleared: [String: Set<String>] = [:]
-/// The branch a checkout switched to, by workspace, overriding the fixture's current branch.
+    /// Side chats use the checkout owner as the key.
     var branchCheckout: [String: String] = [:]
     /// `workspace.setPostCompactionExclusion` items (`plan`, `file:<path>`), by workspace.
     var postCompactionExcluded: [String: Set<String>] = [:]
@@ -430,6 +546,8 @@ nonisolated struct DemoState: Sendable {
     var goals: [String: JSONValue] = [:]
     var goalBoards: [String: [JSONValue]] = [:]
     var goalOverrides: [String: JSONValue] = [:]
+    /// `workspace.watchers.subscribe`'s rows, by workspace.
+    var watchers: [String: [JSONValue]]
 
     init(fixtures: DemoFixtures) {
         self.fixtures = fixtures
@@ -451,6 +569,28 @@ nonisolated struct DemoState: Sendable {
                                           lastAccessedAt: (Date().timeIntervalSince1970 * 1000).rounded())
         }
         reads = fixtures.reads
+        for w in workspaces where w["runtimeConfig"]?["type"]?.string == "devcontainer" {
+            if let id = w["id"]?.string { runtimeStatuses[id] = "running" }
+        }
+        watchers = Self.demoWatchers(now: Date())
+    }
+
+    func watcherList(_ id: String) -> JSONValue { ["watchers": .array(watchers[id] ?? [])] }
+
+    /// The rate-limit chat's watchers, one per badge, timed from now so the rows read the same
+    /// whenever the demo opens.
+    static func demoWatchers(now: Date) -> [String: [JSONValue]] {
+        func iso(_ secondsFromNow: Double) -> JSONValue { .string(XumTimestamp.string(now.addingTimeInterval(secondsFromNow))) }
+        func row(_ name: String, running: Bool, failures: Double, nextRun: Double?, expires: Double?) -> JSONValue {
+            ["name": .string(name), "taskId": .string("watch:\(name)"), "processId": .string(name), "createdAt": iso(-3600),
+             "running": .bool(running), "failures": .number(failures),
+             "nextRunAt": nextRun.map(iso) ?? .null, "expiresAt": expires.map(iso) ?? .null]
+        }
+        return ["4b1e9a70c2": [
+            row("ci-checks", running: false, failures: 0, nextRun: nil, expires: nil),
+            row("staging-errors", running: true, failures: 0, nextRun: nil, expires: 86400),
+            row("load-test", running: false, failures: 2, nextRun: 60, expires: 21600),
+        ]]
     }
 
     func workspace(_ id: String) -> JSONValue? { workspaces.first { $0["id"]?.string == id } }
@@ -458,7 +598,7 @@ nonisolated struct DemoState: Sendable {
     /// Archived unless unarchived later (src/common/utils/archive.ts).
     static func isArchived(_ workspace: JSONValue) -> Bool {
         func ms(_ key: String) -> Double? {
-            workspace[key]?.string.flatMap { ISO8601DateFormatter.xum.date(from: $0) }?.timeIntervalSince1970
+            workspace[key]?.string.flatMap(XumTimestamp.parseFractional)?.timeIntervalSince1970
         }
         guard let archived = ms("archivedAt") else { return false }
         return ms("unarchivedAt").map { archived > $0 } ?? true
@@ -477,9 +617,11 @@ nonisolated struct DemoState: Sendable {
 
     func queuedMessageChanged(_ id: String) -> JSONValue {
         let queued = queued[id] ?? []
+        let afterTurn = !queued.isEmpty && queued.allSatisfy { $0.options["queueDispatchMode"] == "turn-end" }
         return ["type": "queued-message-changed", "workspaceId": .string(id), "hasQueuedMessages": .bool(!queued.isEmpty),
                 "queuedMessages": .array(queued.map { .string($0.message) }), "displayText": .string(queued.map(\.message).joined(separator: "\n")),
-                "sendIds": .array(queued.compactMap { $0.sendId.map(JSONValue.string) }), "fileParts": [], "queueDispatchMode": "tool-end",
+                "sendIds": .array(queued.compactMap { $0.sendId.map(JSONValue.string) }), "fileParts": [],
+                "queueDispatchMode": afterTurn ? "turn-end" : "tool-end",
                 "hasCompactionRequest": false, "acpPromptIds": []]
     }
 
@@ -504,6 +646,48 @@ nonisolated struct DemoState: Sendable {
         let next = revision(id) + 1
         revisions[id] = next
         return next
+    }
+
+    // MARK: Review state
+
+    /// Review state counts its own revisions (ReviewStateRevisionSchema): sharing the drafts'
+    /// would make a review write look like a draft change and the other way round.
+    var reviewRevisions: [String: Double] = [:]
+    func reviewRevision(_ id: String) -> Double { reviewRevisions[id] ?? initialRevision }
+
+    /// `workspace.reviewState`, by workspace: the sections the backend keeps in memory for the
+    /// demo's lifetime (the real server persists them to the session dir).
+    var reviewSections: [String: JSONValue] = [:]
+
+    /// ReviewStateSnapshot: an empty sections object until a write lands, exactly the shape
+    /// createEmptyReviewStateSnapshot makes.
+    func reviewSnapshot(_ id: String) -> JSONValue {
+        ["sections": reviewSections[id] ?? .object([:])]
+    }
+
+    /// ReviewStateEvent: a subscription's initial event, and each change's push.
+    func reviewStateEvent(_ id: String) -> JSONValue {
+        ["type": "snapshot", "snapshot": reviewSnapshot(id), "revision": .number(reviewRevision(id))]
+    }
+
+    /// ReviewStateUpdateOutput: the snapshot itself with the revision on top, not an event.
+    func reviewStateReply(_ id: String) -> JSONValue {
+        ["sections": reviewSections[id] ?? .object([:]), "revision": .number(reviewRevision(id))]
+    }
+
+    /// Applies a ReviewStateDelta's per-entry set/delete per section (applyReviewStateDelta
+    /// without the backend's caps) and bumps the workspace's revision.
+    mutating func applyReviewDelta(_ id: String, _ delta: JSONValue) {
+        var sections = reviewSections[id]?.object ?? [:]
+        for section in ["reviews", "readState", "firstSeen", "hunkExpand", "readMore"] {
+            guard let change = delta[section] else { continue }
+            var entries = sections[section]?.object ?? [:]
+            for key in change["delete"]?.array?.compactMap(\.string) ?? [] { entries.removeValue(forKey: key) }
+            for (key, value) in change["set"]?.object ?? [:] { entries[key] = value }
+            sections[section] = .object(entries)
+        }
+        reviewSections[id] = .object(sections)
+        reviewRevisions[id] = reviewRevision(id) + 1
     }
 
     private func pendingSends(_ draft: DemoDraft) -> [String: JSONValue] {

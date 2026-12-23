@@ -24,8 +24,8 @@ extension EnvironmentValues {
 extension View {
     /// Measures `topBarRoom` for the bars of the views inside. With the horizontal status bar on
     /// the Duo's outer display the clock sits in the navigation bar's row, and a Live Activity
-    /// (music playing) widens the status items from 200 to 253 pt. The bar then folds every item
-    /// into one "..." menu unless they fit, so the server menu sizes itself to this room.
+    /// (music playing) widens the status items from 200 to 253 pt. The chat toolbar folds its
+    /// actions to fit the remaining space.
     func measuresTopBarRoom() -> some View { modifier(TopBarRoomReader()) }
 }
 
@@ -35,34 +35,48 @@ struct TopBarRoomReader: ViewModifier {
     func body(content: Content) -> some View {
         content
             .environment(\.topBarRoom, room)
-            .background { Reader { room = $0 } }
+            .background { WindowMetricReader(metric: .topBarRoom) { room = $0 } }
+    }
+}
+
+struct WindowMetricReader: UIViewRepresentable {
+    enum Metric { case topBarRoom, height }
+    let metric: Metric
+    let onChange: (CGFloat) -> Void
+
+    func makeUIView(context: Context) -> ReaderView {
+        let view = ReaderView()
+        view.isUserInteractionEnabled = false
+        return view
     }
 
-    private struct Reader: UIViewRepresentable {
-        var onChange: (CGFloat) -> Void
-
-        func makeUIView(context: Context) -> ReaderView {
-            let v = ReaderView()
-            v.isUserInteractionEnabled = false
-            v.onChange = onChange
-            return v
-        }
-
-        func updateUIView(_ uiView: ReaderView, context: Context) { uiView.onChange = onChange }
+    func updateUIView(_ view: ReaderView, context: Context) {
+        view.onChange = onChange
+        view.metric = metric
     }
 
     final class ReaderView: UIView {
         var onChange: ((CGFloat) -> Void)?
-        private let probe = Probe()
+        var metric: Metric = .height {
+            didSet { if metric != oldValue { updateProbe() } }
+        }
+        private var probe: Probe?
         private var last: CGFloat?
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
-            probe.removeFromSuperview()
-            if #available(iOS 27.1, *), let window {
+            updateProbe()
+        }
+
+        private func updateProbe() {
+            probe?.removeFromSuperview()
+            probe = nil
+            if #available(iOS 27.1, *), metric == .topBarRoom, let window {
                 // The status items' change reaches the region's guide, not any bounds of ours,
                 // so a view pinned to the guide relays out when the Live Activity comes or goes.
                 let guide = window.layoutGuide(for: Self.region)
+                let probe = Probe()
+                self.probe = probe
                 probe.isHidden = true
                 probe.translatesAutoresizingMaskIntoConstraints = false
                 probe.onLayout = { [weak self] in self?.report() }
@@ -85,8 +99,9 @@ struct TopBarRoomReader: ViewModifier {
         @available(iOS 27.1, *)
         private static var region: UIView.LayoutRegion { .bar(onEdge: UIRectEdge.top, extent: 48) }
 
-        func measuredRoom() -> CGFloat? {
+        func measurement() -> CGFloat? {
             guard let window else { return nil }
+            if metric == .height { return window.bounds.height }
             let frame = convert(bounds, to: window)
             var bar = window.bounds
             if #available(iOS 27.1, *) { bar = bar.inset(by: window.edgeInsets(for: Self.region)) }
@@ -96,10 +111,9 @@ struct TopBarRoomReader: ViewModifier {
         }
 
         private func report() {
-            guard let room = measuredRoom(), room != last else { return }
-            last = room
-            let callback = onChange
-            DispatchQueue.main.async { callback?(room) }
+            guard let onChange, let value = measurement(), value != last else { return }
+            last = value
+            DispatchQueue.main.async { onChange(value) }
         }
     }
 

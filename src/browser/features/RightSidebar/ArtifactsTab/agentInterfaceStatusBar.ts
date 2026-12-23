@@ -3,6 +3,7 @@ import type { HeldInput } from "@/common/orpc/types";
 import type { DisplayedMessage, DisplayedUserMessage, QueuedMessage } from "@/common/types/message";
 import type { RuntimeStatusEvent } from "@/common/types/stream";
 import { parseAgentMessageEnvelope } from "@/common/utils/agentMessageEnvelope";
+import { bashInput } from "@/common/utils/tools/bashInput";
 
 /** The longest preview kept per line; the bar truncates visually well before this. */
 const PREVIEW_MAX_CHARS = 160;
@@ -17,7 +18,11 @@ function oneLine(text: string): string {
 }
 
 /** A short plain-text name for what a tool call works on (bash display_name, file path, task title). */
-export function toolCallDetail(args: unknown): string | undefined {
+export function toolCallDetail(toolName: string, args: unknown): string | undefined {
+  // A bash input in any stored shape names itself in its internal view (a bash-only call's
+  // description, a native call's command).
+  const bashName = toolName === "bash" ? bashInput(args)?.display_name.trim() : undefined;
+  if (bashName) return oneLine(bashName);
   if (args == null || typeof args !== "object") return undefined;
   for (const key of TOOL_DETAIL_KEYS) {
     const value: unknown = Reflect.get(args, key);
@@ -87,7 +92,11 @@ function streamingActivity(messages: readonly DisplayedMessage[]): StatusActivit
   // one, so without a started call the newest running call stands.
   const tool = running.findLast((call) => call.executionStartedAt != null) ?? running.at(-1);
   if (tool != null) {
-    return { kind: "tool", label: `Running ${tool.toolName}`, detail: toolCallDetail(tool.args) };
+    return {
+      kind: "tool",
+      label: `Running ${tool.toolName}`,
+      detail: toolCallDetail(tool.toolName, tool.args),
+    };
   }
   if (turn.some((message) => isStreamingRow(message, "reasoning"))) {
     return { kind: "thinking", label: "Thinking…" };
@@ -279,7 +288,7 @@ const ROW_BUILDERS: RowBuilders = {
     id: message.id,
     kind: "tool",
     label: `${message.toolName} (${message.status})`,
-    preview: toolCallDetail(message.args) ?? "",
+    preview: toolCallDetail(message.toolName, message.args) ?? "",
   }),
   reasoning: (message) => ({
     id: message.id,

@@ -48,11 +48,12 @@ async function captureMcpToolSurface(
     } => typeof arg === "object" && arg !== null && "tools" in arg
   );
   if (!request) throw new Error("startStream was not reached");
+  // Built-in tools can defer too (Anthropic native tool search), so both lists keep only this
+  // server's tools.
+  const fromServer = (name: string) => name.startsWith(`${SERVER_NAME}_`);
   return {
-    tools: Object.keys(request.tools)
-      .filter((name) => name.startsWith(`${SERVER_NAME}_`) || name === "tool_catalog_search")
-      .sort(),
-    deferred: [...(request.toolSearchState?.deferredToolNames ?? [])].sort(),
+    tools: Object.keys(request.tools).filter(fromServer).sort(),
+    deferred: [...(request.toolSearchState?.deferredToolNames ?? [])].filter(fromServer).sort(),
   };
 }
 

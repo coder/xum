@@ -30,17 +30,25 @@ export function sanitizeToolResultOutput(output: unknown): unknown {
   return value === output.value ? output : { ...output, value };
 }
 
+/**
+ * A tool result's model output as an in-turn step sends it: without the workflow run record and
+ * `ui_only`, sanitized. Also what `xum tool` prints for a bridged call.
+ */
+export function modelFacingToolOutput(toolName: string, output: unknown): unknown {
+  const withoutRunRecord = stripWorkflowRunRecordForModel(toolName, output);
+  return sanitizeToolResultOutput(
+    getToolOutputUiOnly(withoutRunRecord) === undefined
+      ? withoutRunRecord
+      : stripToolOutputUiOnly(withoutRunRecord)
+  );
+}
+
 function stripToolResultPart<P extends { type: string }>(part: P, onChange: () => void): P {
   if (part.type !== "tool-result") {
     return part;
   }
   const toolResult = part as P & ToolResultPart;
-  const withoutRunRecord = stripWorkflowRunRecordForModel(toolResult.toolName, toolResult.output);
-  const strippedOutput = sanitizeToolResultOutput(
-    getToolOutputUiOnly(withoutRunRecord) === undefined
-      ? withoutRunRecord
-      : stripToolOutputUiOnly(withoutRunRecord)
-  );
+  const strippedOutput = modelFacingToolOutput(toolResult.toolName, toolResult.output);
   if (strippedOutput === toolResult.output) {
     return part;
   }

@@ -1,5 +1,6 @@
 import { eventSpine } from "../../events/eventSpine";
 import { log } from "../../log";
+import { streamContinuationMuxMetadata } from "@/node/config/delegatedWork";
 import { buildAutoCompactionFollowUp } from "../compactionRequests";
 import type { SessionContextHost } from "../sessionContextHost";
 import type { ContinuousStrategy } from "./continuous";
@@ -56,7 +57,7 @@ export class SummarizeStrategy {
         goalId: streamContext.goalId,
         taskTurnKind: streamContext.taskTurnKind,
         modelForStream: streamContext.modelString,
-        muxMetadata: streamContext.workspaceTurnMetadata,
+        muxMetadata: streamContinuationMuxMetadata(streamContext),
         // The post-compaction "Continue" streams on the routed options and can
         // still carry the routed turn's project content (tail copies,
         // post-compaction skill attachments): it inherits the obligation.

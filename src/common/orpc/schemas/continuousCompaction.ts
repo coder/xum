@@ -37,7 +37,11 @@ export const PostCompactionAttachmentSchema: z.ZodType<PostCompactionAttachment>
     z.object({
       type: z.literal("todo_list"),
       todos: z.array(
-        z.object({ content: z.string(), status: z.enum(["pending", "in_progress", "completed"]) })
+        z.object({
+          content: z.string(),
+          status: z.enum(["pending", "in_progress", "completed"]),
+          waitingOn: z.string().nullish(),
+        })
       ),
     }),
     z.object({
@@ -115,11 +119,18 @@ export const ContinuousCompactionJournalSchema = z
       toolNamesForSentinel: z.array(z.string()),
       effectiveThinkingLevel: ThinkingLevelSchema,
       modelString: z.string(),
+      // The provider the live request's messages were prepared for (StreamRequestConfig). Older
+      // journals hold the model string's prefix instead (openrouter for Claude behind OpenRouter),
+      // which is harmless for the same reason as toolCallReplayNamespace below.
       providerForMessages: z.string(),
       anthropicCacheTtl: z.enum(["5m", "1h"]).optional(),
       deferLoadingToolNames: z.array(z.string()).optional(),
+      // The namespace the live request's messages were converted for (StreamRequestConfig).
+      // Older journals lack it, which is harmless: recovery folds a journal read back, never
+      // rebuilds its prefix.
+      toolCallReplayNamespace: z.string().optional(),
     }),
-    requestProviderOptions: z.json().optional(),
+    // preparation.providerForMessages again. No reader; older versions require it.
     providerFamily: z.string(),
     parentModel: z.string(),
     summaryModel: z.string(),

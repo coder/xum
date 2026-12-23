@@ -16,7 +16,11 @@ import {
 } from "react";
 import { useLocation } from "react-router-dom";
 import type { FrontendWorkspaceMetadata, WorkspaceRemoveResult } from "@/common/types/workspace";
-import type { ArchivePreflightResult, ArchiveWorkspaceResult } from "@/common/orpc/schemas/api";
+import type {
+  ArchivePreflightResult,
+  ArchiveWorkspaceResponse,
+  ArchiveWorkspaceResult,
+} from "@/common/orpc/schemas/api";
 import type { WorkspaceSelection } from "@/browser/components/ProjectSidebar/ProjectSidebar";
 import type { RuntimeConfig } from "@/common/types/runtime";
 import type { DeepLinkPayload } from "@/common/types/deepLink";
@@ -115,6 +119,8 @@ const WorkspaceMetadataContext = createContext<WorkspaceMetadataContextValue | u
 
 // ─── Actions context (stable unless selection/drafts change) ─────────────────
 
+type ArchiveOptions = Omit<Parameters<APIClient["workspace"]["archive"]>[0], "workspaceId">;
+
 export interface WorkspaceContext extends WorkspaceMetadataContextValue {
   // UI-only draft workspace promotions (draftId -> created workspace).
   // This is intentionally ephemeral: it makes the sidebar feel like the draft
@@ -163,11 +169,8 @@ export interface WorkspaceContext extends WorkspaceMetadataContextValue {
   ) => Promise<{ success: boolean; error?: string; data?: ArchivePreflightResult }>;
   archiveWorkspace: (
     workspaceId: string,
-    options?: {
-      acknowledgedUntrackedPaths?: string[];
-      acknowledgedSubagentUntrackedPaths?: Record<string, string[]>;
-    }
-  ) => Promise<{ success: boolean; error?: string; data?: ArchiveWorkspaceResult }>;
+    options?: ArchiveOptions
+  ) => Promise<ArchiveWorkspaceResponse>;
   unarchiveWorkspace: (workspaceId: string) => Promise<{ success: boolean; error?: string }>;
   /**
    * Workspaces with an archive preflight or archive request in flight. Archive can take tens
@@ -1417,13 +1420,7 @@ export function WorkspaceProvider(props: WorkspaceProviderProps) {
   );
 
   const archiveWorkspace = useCallback(
-    async (
-      workspaceId: string,
-      options?: {
-        acknowledgedUntrackedPaths?: string[];
-        acknowledgedSubagentUntrackedPaths?: Record<string, string[]>;
-      }
-    ): Promise<{ success: boolean; error?: string; data?: ArchiveWorkspaceResult }> => {
+    async (workspaceId: string, options?: ArchiveOptions): Promise<ArchiveWorkspaceResponse> => {
       if (!liveApi) return { success: false, error: "API not connected" };
 
       try {
@@ -1469,8 +1466,7 @@ export function WorkspaceProvider(props: WorkspaceProviderProps) {
           return { success: true, data: archiveResult };
         }
 
-        console.error("Failed to archive workspace:", result.error);
-        return { success: false, error: result.error };
+        return result;
       } catch (error) {
         const errorMessage = getErrorMessage(error);
         console.error("Failed to archive workspace:", errorMessage);

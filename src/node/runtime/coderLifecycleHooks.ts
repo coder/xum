@@ -176,7 +176,13 @@ export function createCoderUnarchiveHook(options: {
 }): AfterUnarchiveHook {
   const timeoutMs = options.timeoutMs ?? DEFAULT_START_TIMEOUT_MS;
 
-  return async ({ workspaceId, workspaceMetadata }): Promise<Result<void>> => {
+  return async ({
+    workspaceId,
+    workspaceMetadata,
+    forbidCoderWorkspaceStart,
+  }): Promise<Result<void>> => {
+    // A runtime or policy change after the CLI access check must not authorize a remote start.
+    if (forbidCoderWorkspaceStart) return Ok(undefined);
     const runtimeConfig = workspaceMetadata.runtimeConfig;
     if (!isSSHRuntime(runtimeConfig) || !runtimeConfig.coder) {
       return Ok(undefined);

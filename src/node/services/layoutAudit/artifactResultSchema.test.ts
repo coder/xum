@@ -1,8 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { tool } from "ai";
-import { z } from "zod";
+import type { z } from "zod";
 import { ArtifactToolResultSchema } from "@/common/utils/tools/toolDefinitions";
-import { generateXumTypes } from "@/node/services/ptc/typeGenerator";
 
 /**
  * The `artifact` result is stored in chat history and read back by the chat card, by builds
@@ -66,16 +64,5 @@ describe("ArtifactToolResultSchema layout", () => {
     expect(
       ArtifactToolResultSchema.safeParse({ success: false, error: "no", layout }).success
     ).toBe(false);
-  });
-});
-
-describe("PTC result types", () => {
-  test("the generated artifact result type declares layout", async () => {
-    const artifact = tool({ inputSchema: z.object({ path: z.string() }), execute: () => ({}) });
-    const types = await generateXumTypes({ artifact });
-    expect(types).toContain("type ArtifactResult =");
-    expect(types).toContain("layout?:");
-    expect(types).toContain("notChecked:");
-    expect(types).toContain('"no-agent-browser"');
   });
 });

@@ -207,6 +207,42 @@ describe("collectDescendantAgents", () => {
     ]);
   });
 
+  test("lists the workspaces a workspace created, and what those created", () => {
+    const workspaces = [
+      workspace("creator"),
+      // A task(kind: "workspace") target: a creator and no parent.
+      workspace("target", { creatorWorkspaceId: "creator" }),
+      workspace("target-sub-agent", {
+        parentWorkspaceId: "target",
+        creatorWorkspaceId: "target",
+        taskStatus: "running",
+      }),
+      workspace("unrelated", { creatorWorkspaceId: "other" }),
+    ];
+
+    const { subAgents, descendantWorkspaceIds } = collectDescendantAgents(workspaces, "creator");
+    expect(subAgents.map(({ workspace, depth }) => ({ id: workspace.id, depth }))).toEqual([
+      { id: "target", depth: 1 },
+      { id: "target-sub-agent", depth: 2 },
+    ]);
+    expect(descendantWorkspaceIds).toEqual(["target", "target-sub-agent"]);
+  });
+
+  test("a created workspace without task state presents its live turn as running", () => {
+    // Its delegated turns live in the creator's handle records, so its row carries no status.
+    const target = workspace("target", { creatorWorkspaceId: "creator" });
+    const live = { hasActiveBashMonitor: false, hasArmedExitWake: false, isLiveActive: true };
+    const running = workspace("running", { parentWorkspaceId: "creator", taskStatus: "running" });
+
+    expect(isSubAgentActive(target, live)).toBe(true);
+    expect(getSubAgentStatusPresentation(target, live)).toEqual(
+      getSubAgentStatusPresentation(running)
+    );
+    expect(getSubAgentStatusPresentation(target)).not.toEqual(
+      getSubAgentStatusPresentation(running)
+    );
+  });
+
   test("classifies actionable base and continuation statuses as active", () => {
     expect(isSubAgentActive(workspace("queued", { taskStatus: "queued" }))).toBe(true);
     expect(isSubAgentActive(workspace("finishing", { taskStatus: "awaiting_report" }))).toBe(true);
@@ -254,6 +290,7 @@ describe("descendant activity hints", () => {
       agentStatus: undefined,
       activeWorkflowRunCount: 0,
       activeBashMonitorCount: 0,
+      activeBashExitWakeCount: 0,
       terminalActiveCount: 0,
       terminalSessionCount: 0,
       ...overrides,
@@ -270,7 +307,11 @@ describe("descendant activity hints", () => {
     const hints = decodeDescendantActivity(
       encodeDescendantActivity([reported.id], () => sidebarState({ canInterrupt: true }))
     ).get(reported.id);
-    expect(hints).toEqual({ hasActiveBashMonitor: false, isLiveActive: true });
+    expect(hints).toEqual({
+      hasActiveBashMonitor: false,
+      hasArmedExitWake: false,
+      isLiveActive: true,
+    });
     expect(isSubAgentActive(reported, hints)).toBe(false);
     expect(getSubAgentStatusPresentation(reported, hints).label).toBe("Completed");
     expect(isSubAgentActive(completed, hints)).toBe(false);
@@ -304,6 +345,40 @@ describe("descendant activity hints", () => {
     // Monitoring is a distinct settled-but-armed presentation, not a spinner.
     expect(steps[1].presentation.icon).not.toBe(steps[0].presentation.icon);
     expect(steps[1].presentation.iconClassName).not.toContain("animate-spin");
+  });
+
+  // A bash-only child's own job wakes it on exit: held (running, no stream) or released
+  // (reported) while it runs, the child waits to be woken and must not read as finished.
+  test("a child whose own background bash job will wake it is active and reads as waiting", () => {
+    const held = workspace("held", { taskStatus: "running" });
+    for (const child of [held, reported, completed]) {
+      const encode = (exitWakes: number) =>
+        encodeDescendantActivity([child.id], () =>
+          sidebarState({ activeBashExitWakeCount: exitWakes })
+        );
+      const hints = decodeDescendantActivity(encode(1)).get(child.id);
+      expect(encode(1)).not.toBe(encode(0));
+      expect(isSubAgentActive(child, hints)).toBe(true);
+      const presentation = getSubAgentStatusPresentation(child, hints);
+      expect(presentation.label).toBe("Waiting");
+      expect(presentation.iconClassName).not.toContain("animate-spin");
+    }
+    // Calibration: once the job ends, the reported child is finished again.
+    const ended = decodeDescendantActivity(
+      encodeDescendantActivity([reported.id], () => sidebarState())
+    ).get(reported.id);
+    expect(isSubAgentActive(reported, ended)).toBe(false);
+    expect(getSubAgentStatusPresentation(reported, ended).label).toBe("Completed");
+  });
+
+  test("a streaming child with an exit-wake job keeps its running presentation", () => {
+    const streaming = workspace("streaming", { taskStatus: "running" });
+    const hints = decodeDescendantActivity(
+      encodeDescendantActivity([streaming.id], () =>
+        sidebarState({ activeBashExitWakeCount: 1, canInterrupt: true })
+      )
+    ).get(streaming.id);
+    expect(getSubAgentStatusPresentation(streaming, hints).label).toBe("Running");
   });
 
   test("counts monitored children, not monitors, and partial retirement stays active", () => {
@@ -371,7 +446,11 @@ describe("descendant activity hints", () => {
       id === reported.id ? monitors(1) : null
     );
     const hints = decodeDescendantActivity(key);
-    expect(hints.get("gone")).toEqual({ hasActiveBashMonitor: false, isLiveActive: false });
+    expect(hints.get("gone")).toEqual({
+      hasActiveBashMonitor: false,
+      hasArmedExitWake: false,
+      isLiveActive: false,
+    });
     expect(hints.get(reported.id)?.hasActiveBashMonitor).toBe(true);
     expect(decodeDescendantActivity(encodeDescendantActivity([], () => null)).size).toBe(0);
     // A descendant absent from the snapshot (undefined hints) falls back to metadata alone.

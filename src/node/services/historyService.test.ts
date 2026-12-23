@@ -17,7 +17,6 @@ import { createMuxMessage, type MuxMessage } from "@/common/types/message";
 import assert from "node:assert";
 import { createHash } from "node:crypto";
 import * as fs from "fs/promises";
-import { readFileSync } from "node:fs";
 import * as atomicWrite from "@/node/utils/writeFileAtomic";
 import * as fileLock from "@/node/utils/concurrency/fileLock";
 import { workspaceFileLocks } from "@/node/utils/concurrency/workspaceFileLocks";
@@ -309,114 +308,6 @@ describe("HistoryService", () => {
       };
 
       expect(persisted.workspaceId).toBe(workspaceId);
-    });
-  });
-
-  describe("appendToHistoryIfTailMatches", () => {
-    it("appends when the expected tail is still current", async () => {
-      const workspaceId = "workspace1";
-      await service.appendToHistory(workspaceId, createMuxMessage("msg1", "user", "Hello"));
-      await service.appendToHistory(workspaceId, createMuxMessage("msg2", "assistant", "Hi"));
-
-      const result = await service.appendToHistoryIfTailMatches(
-        workspaceId,
-        createMuxMessage("msg3", "user", "Guarded"),
-        "msg2"
-      );
-
-      expect(result.success).toBe(true);
-      expect(result.success && result.data).toBe("appended");
-      const messages = await collectFullHistory(service, workspaceId);
-      expect(messages.map((m) => m.id)).toEqual(["msg1", "msg2", "msg3"]);
-      expect(messages[2].metadata?.historySequence).toBe(2);
-    });
-
-    it("skips the append when another row landed first", async () => {
-      const workspaceId = "workspace1";
-      await service.appendToHistory(workspaceId, createMuxMessage("msg1", "user", "Hello"));
-      await service.appendToHistory(workspaceId, createMuxMessage("msg2", "assistant", "Hi"));
-
-      const result = await service.appendToHistoryIfTailMatches(
-        workspaceId,
-        createMuxMessage("msg3", "user", "Guarded"),
-        "msg1"
-      );
-
-      expect(result.success).toBe(true);
-      expect(result.success && result.data).toBe("tail-mismatch");
-      const messages = await collectFullHistory(service, workspaceId);
-      expect(messages.map((m) => m.id)).toEqual(["msg1", "msg2"]);
-    });
-
-    it("skips the append when the workspace has no history", async () => {
-      const result = await service.appendToHistoryIfTailMatches(
-        "workspace-empty",
-        createMuxMessage("msg1", "user", "Guarded"),
-        "missing"
-      );
-
-      expect(result.success).toBe(true);
-      expect(result.success && result.data).toBe("tail-mismatch");
-    });
-  });
-
-  describe("appendToHistoryIf", () => {
-    // #4414 case 5: the guard runs under the cross-process write lock, right before the append.
-    it("appends only while the guard admits, deciding while this process holds the write lock", async () => {
-      const workspaceId = "workspace1";
-      await service.appendToHistory(workspaceId, createMuxMessage("msg1", "user", "Hello"));
-      const lockPath = historyWriteLockPath(config.rootDir, workspaceId);
-      const holders: string[] = [];
-      const guard = (admit: boolean) => () => {
-        holders.push(readFileSync(lockPath, "utf-8").split(":")[0]);
-        return admit;
-      };
-
-      const refused = await service.appendToHistoryIf(
-        workspaceId,
-        createMuxMessage("refused-row", "assistant", "Refused"),
-        guard(false)
-      );
-      expect(refused.success && refused.data).toBe("refused");
-      const admitted = await service.appendToHistoryIf(
-        workspaceId,
-        createMuxMessage("admitted-row", "assistant", "Admitted"),
-        guard(true)
-      );
-      expect(admitted.success && admitted.data).toBe("appended");
-
-      expect(holders).toEqual([String(process.pid), String(process.pid)]);
-      const messages = await collectFullHistory(service, workspaceId);
-      expect(messages.map((m) => m.id)).toEqual(["msg1", "admitted-row"]);
-    });
-
-    it("a foreign backend's writer that arrives during the guard waits for the append", async () => {
-      const workspaceId = "workspace1";
-      await service.appendToHistory(workspaceId, createMuxMessage("msg1", "user", "Hello"));
-      const chatPath = path.join(config.sessionsDir, workspaceId, "chat.jsonl");
-      let foreign: Promise<boolean> | undefined;
-      const result = await service.appendToHistoryIf(
-        workspaceId,
-        createMuxMessage("guarded-row", "assistant", "Boundary"),
-        () => {
-          // A foreign backend's history write starts after the check has decided.
-          foreign = fileLock
-            .acquireProcessFileLock({
-              lockPath: historyWriteLockPath(config.rootDir, workspaceId),
-              timeoutMs: 5_000,
-              label: "test foreign backend",
-            })
-            .then(async (lock) => {
-              const guardedRowWritten = readFileSync(chatPath, "utf-8").includes("guarded-row");
-              await lock[Symbol.asyncDispose]();
-              return guardedRowWritten;
-            });
-          return true;
-        }
-      );
-      expect(result.success && result.data).toBe("appended");
-      // The foreign writer acquired the lock only once the guarded row was durable.
-      expect(await foreign).toBe(true);
     });
   });
 
@@ -2090,12 +1981,6 @@ describe("HistoryService", () => {
         }))
       ),
       {
-        name: "matching-tail reset",
-        rows: [row("old")],
-        mutate: () => service.appendToHistoryIfTailMatches(ws, reset(), "old"),
-        expected: ["old", "reset"],
-      },
-      {
         name: "full clear",
         rows: [row("old"), row("tail")],
         mutate: () => service.clearHistory(ws),
@@ -2472,13 +2357,6 @@ describe("HistoryService", () => {
         rows: [reasoning("old"), boundary(), row("tail")],
         mutate: () => service.truncateHistory(ws, 0.1),
         expected: ["sealed", "tail"],
-        success: true,
-      },
-      {
-        name: "mismatched reset",
-        rows: [row("old")],
-        mutate: () => service.appendToHistoryIfTailMatches(ws, reset(), "missing"),
-        expected: ["old"],
         success: true,
       },
       {
@@ -3465,13 +3343,13 @@ describe("HistoryService", () => {
         markScanStarted = resolve;
       });
       const internal = service as unknown as {
-        iterateFullHistoryUnlocked: HistoryService["iterateFullHistory"];
+        iterateFullHistoryUnlocked: (...args: unknown[]) => Promise<unknown>;
       };
       const originalIterateFullHistory = internal.iterateFullHistoryUnlocked.bind(service);
-      internal.iterateFullHistoryUnlocked = async (workspaceIdArg, direction, visitor) => {
+      internal.iterateFullHistoryUnlocked = async (...args) => {
         markScanStarted();
         await scanReleased;
-        return originalIterateFullHistory(workspaceIdArg, direction, visitor);
+        return originalIterateFullHistory(...args);
       };
 
       const scan = service.getMessagesForCompactionEpoch(workspaceId, {
@@ -4220,14 +4098,15 @@ describe("HistoryService", () => {
       await appendNumberedMessages(service, wsId, 3); // seq 0..2
       await service.appendToHistory(wsId, boundaryMessage("boundary-1", 1)); // seq 3
 
-      // Simulate hand-deletion of the active file; archived sequences must not be reused.
+      // Simulate hand-deletion of the active file; archived sequences must not be reused, nor
+      // boundary-1's 3: the rotation it triggered reserved the next sequence in the floor file.
       await fs.rm(chatPath(wsId));
 
       const restarted = new HistoryService(config);
       const msg = createMuxMessage("new-msg", "user", "fresh");
       const appendResult = await restarted.appendToHistory(wsId, msg);
       expect(appendResult.success).toBe(true);
-      expect(msg.metadata?.historySequence).toBe(3);
+      expect(msg.metadata?.historySequence).toBe(4);
     });
 
     it("deduplicates rows when a crash replays the sealed prefix", async () => {
@@ -4499,7 +4378,8 @@ describe("HistoryService", () => {
 
       const msg = createMuxMessage("new-msg", "user", "fresh");
       await restarted.appendToHistory(newWsId, msg);
-      expect(msg.metadata?.historySequence).toBe(3);
+      // The floor file that boundary-1's rotation wrote moves with the session, so 3 stays retired.
+      expect(msg.metadata?.historySequence).toBe(4);
     });
 
     it("keeps the archive intact on a no-op percentage truncation", async () => {
@@ -4770,7 +4650,8 @@ describe("HistoryService", () => {
       const restarted = new HistoryService(config);
       const message = createMuxMessage("new-msg", "user", "fresh");
       expect((await restarted.appendToHistory(wsId, message)).success).toBe(true);
-      expect(message.metadata?.historySequence).toBe(0);
+      // boundary-1's rotation reserved 0..3 in the floor file, which the truncation leaves alone.
+      expect(message.metadata?.historySequence).toBe(4);
       expect((await collectFullHistory(restarted, wsId)).map((item) => item.id)).toEqual([
         "new-msg",
       ]);

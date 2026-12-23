@@ -153,7 +153,7 @@ export function ultrafastModeAvailable(
 
 /**
  * Why getFastModeProvider returned null: "model" when the model has no Fast mode on any route,
- * "route" when the model has one but this route (gateway, custom provider, custom base URL, ...)
+ * "route" when the model has one but this route (gateway, custom provider, beta features off, ...)
  * cannot send it. The shortcut's toast used to blame the route for every model, Gemini included
  * (#5753).
  */

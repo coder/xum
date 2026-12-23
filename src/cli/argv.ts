@@ -19,17 +19,22 @@ export interface CliEnvironment {
 /**
  * Detect CLI environment from process state.
  *
- * | Environment       | isElectron | defaultApp | firstArgIndex |
- * |-------------------|------------|------------|---------------|
- * | bun/node          | false      | undefined  | 2             |
- * | electron dev      | true       | true       | 2             |
- * | packaged electron | true       | undefined  | 1             |
+ * | Environment                        | isElectron | defaultApp | firstArgIndex |
+ * |------------------------------------|------------|------------|---------------|
+ * | bun/node                           | false      | undefined  | 2             |
+ * | electron with ELECTRON_RUN_AS_NODE | false      | undefined  | 2             |
+ * | electron dev                       | true       | true       | 2             |
+ * | packaged electron                  | true       | undefined  | 1             |
+ *
+ * ELECTRON_RUN_AS_NODE makes the Electron binary plain Node (argv = [binary, script, ...args]):
+ * the desktop app's `xum` shim starts the CLI that way.
  */
 export function detectCliEnvironment(
   versions: Record<string, string | undefined> = process.versions,
-  defaultApp: boolean | undefined = process.defaultApp
+  defaultApp: boolean | undefined = process.defaultApp,
+  runAsNode: string | undefined = process.env.ELECTRON_RUN_AS_NODE
 ): CliEnvironment {
-  const isElectron = "electron" in versions;
+  const isElectron = "electron" in versions && (runAsNode === undefined || runAsNode === "");
   const isPackagedElectron = isElectron && !defaultApp;
   const firstArgIndex = isPackagedElectron ? 1 : 2;
   return { isElectron, isPackagedElectron, firstArgIndex };
@@ -112,6 +117,28 @@ export function isElectronLaunchArg(
 
   // Dev mode: "." or any flag launches desktop
   return subcommand === "." || subcommand?.startsWith("-") === true;
+}
+
+export const WORKSPACE_COMMANDS: Record<string, string> = {
+  ls: "List workspaces (unarchived by default)",
+  ps: "List active and queued workspaces",
+  logs: "Read workspace messages or a request result",
+  send: "Send a message to a workspace",
+  stop: "Stop work in a workspace",
+  archive: "Archive an idle workspace",
+  unarchive: "Restore an archived workspace",
+  rm: "Remove a workspace",
+};
+
+export function isWorkspaceCommand(command: string | undefined): boolean {
+  return command != null && Object.hasOwn(WORKSPACE_COMMANDS, command);
+}
+
+// The tool bridge already initialized its home. Workspace shells can inherit a
+// different root, so don't migrate the default home before resolving the binding.
+export function shouldInitializeHome(command: string | undefined, env: NodeJS.ProcessEnv): boolean {
+  if (command === "run") return !env.XUM_WORKSPACE_ROOT && !env.XUM_WORKSPACE_SANDBOX;
+  return command !== "tool" && !isWorkspaceCommand(command);
 }
 
 /**

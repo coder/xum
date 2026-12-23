@@ -2103,6 +2103,7 @@ describe("AgentSession.sendMessage (per-skill model routing)", () => {
       undefined,
       undefined,
       undefined,
+      undefined,
       gate
     );
     expect(prepared).toHaveLength(1);
@@ -2656,9 +2657,8 @@ describe("AgentSession.sendMessage (per-skill model routing)", () => {
 
   it("excludes the whole turn of an outstanding repair key even when its rows never reached the quarantine", async () => {
     // A repair pass that could not read history leaves the key on record but
-    // cannot quarantine the rows in memory; request assembly and the
-    // abandoned-branch summarizer must still drop that turn — prompt and
-    // snapshot prefix — by the key alone.
+    // cannot quarantine the rows in memory; request assembly must
+    // still drop that turn — prompt and snapshot prefix — by the key alone.
     const workspacePath = await createWorkspaceWithSkill({ skillName: "done" });
     const { session } = await createRoutingHarness({ workspacePath });
     const internals = session as unknown as {
@@ -3131,9 +3131,9 @@ describe("AgentSession.sendMessage (per-skill model routing)", () => {
           carriesProjectSkillContent: options?.excludeProjectSkillContent !== true,
         })
     );
-    (
-      session as unknown as { aiService: Record<string, unknown> }
-    ).aiService.buildMemorySessionContext = build;
+    const { aiService } = session as unknown as { aiService: Record<string, unknown> };
+    aiService.buildMemorySessionContext = build;
+    aiService.isExperimentEnabled = (id: string) => id === EXPERIMENT_IDS.MEMORY;
     const result = await session.sendMessage(
       "Use skill done",
       skillSendOptions({

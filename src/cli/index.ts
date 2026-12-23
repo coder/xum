@@ -28,13 +28,17 @@ import { Command } from "commander";
 import { VERSION } from "../version";
 import {
   CLI_GLOBAL_FLAGS,
+  type CliEnvironment,
+  WORKSPACE_COMMANDS,
   detectCliEnvironment,
   getParseOptions,
   getSubcommand,
   isCommandAvailable,
   isElectronLaunchArg,
+  isWorkspaceCommand,
+  shouldInitializeHome,
 } from "./argv";
-import { exitAfterStdoutFlush } from "./processExit";
+import { exitAfterStdoutFlush, trackStdioWrites } from "./processExit";
 import { warnIfUnsupportedNode } from "./nodeVersion";
 
 import { cleanupObsoleteXumBinArtifacts } from "@/common/constants/paths";
@@ -47,12 +51,40 @@ async function bootstrapCli(): Promise<void> {
     // One stderr line on a Node older than xum server supports (#6968) or affected by
     // CVE-2026-111497. It never exits.
     warnIfUnsupportedNode();
-    const transition = await initializeXumHomeTransition();
-    cleanupObsoleteXumBinArtifacts(transition.activePath);
+    if (shouldInitializeHome(getSubcommand(), process.env)) {
+      const transition = await initializeXumHomeTransition();
+      cleanupObsoleteXumBinArtifacts(transition.activePath);
+    }
   } catch {
     // Startup-time compatibility work must never stop the CLI or corrupt command output.
   }
   startCli();
+}
+
+interface CliModule {
+  main: () => Promise<number>;
+}
+
+/** Runs a subcommand module's main() and exits with its code. */
+function runMain(cli: CliModule, flushTimeoutMs?: number): void {
+  trackStdioWrites();
+  void cli
+    .main()
+    .then((code) => exitAfterStdoutFlush(code, flushTimeoutMs))
+    .catch((error: unknown) => {
+      console.error(error instanceof Error ? error.message : String(error));
+      exitAfterStdoutFlush(1);
+    });
+}
+
+// These modules define their own command name and parse only the remaining args.
+function prepareHeadlessCommand(command: "run" | "workflow" | "trust", env: CliEnvironment): void {
+  if (!isCommandAvailable(command, env)) {
+    console.error(`The '${command}' command is only available via the CLI (bun xum ${command}).`);
+    console.error("It is not bundled in Electron.");
+    process.exit(1);
+  }
+  process.argv.splice(env.firstArgIndex, 1);
 }
 
 function startCli(): void {
@@ -67,46 +99,25 @@ function startCli(): void {
   // Route known subcommands to their dedicated entry points (each has its own Commander instance)
 
   if (subcommand === "run") {
-    if (!isCommandAvailable("run", env)) {
-      console.error("The 'run' command is only available via the CLI (bun xum run).");
-      console.error("It is not bundled in Electron.");
-      process.exit(1);
-    }
-    process.argv.splice(env.firstArgIndex, 1); // Remove "run" since run.ts defines .name("xum run")
+    prepareHeadlessCommand("run", env);
+    // Standalone NDJSON can include megabytes of attached images. Allow a long flush.
     // eslint-disable-next-line @typescript-eslint/no-require-imports
-    require("./run");
+    runMain(require("./runCommand") as CliModule, 30_000);
+  } else if (isWorkspaceCommand(subcommand)) {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    runMain(require("./workspaceCommands") as CliModule);
   } else if (subcommand === "workflow" || subcommand === "wf") {
-    if (!isCommandAvailable("workflow", env)) {
-      console.error("The 'workflow' command is only available via the CLI (bun xum workflow).");
-      console.error("It is not bundled in Electron.");
-      process.exit(1);
-    }
-    process.argv.splice(env.firstArgIndex, 1); // Remove "workflow"/"wf" since workflow.ts defines .name("xum workflow")
+    prepareHeadlessCommand("workflow", env);
     // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const workflowCli = require("./workflow") as { main: () => Promise<number> };
-    void workflowCli
-      .main()
-      .then(exitAfterStdoutFlush)
-      .catch((error: unknown) => {
-        console.error(error instanceof Error ? error.message : String(error));
-        process.exit(1);
-      });
+    runMain(require("./workflow") as CliModule);
   } else if (subcommand === "trust") {
-    if (!isCommandAvailable("trust", env)) {
-      console.error("The 'trust' command is only available via the CLI (bun xum trust).");
-      console.error("It is not bundled in Electron.");
-      process.exit(1);
-    }
-    process.argv.splice(env.firstArgIndex, 1); // Remove "trust" since trust.ts defines .name("xum trust")
+    prepareHeadlessCommand("trust", env);
     // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const trustCli = require("./trust") as { main: () => Promise<number> };
-    void trustCli
-      .main()
-      .then(exitAfterStdoutFlush)
-      .catch((error: unknown) => {
-        console.error(error instanceof Error ? error.message : String(error));
-        process.exit(1);
-      });
+    runMain(require("./trust") as CliModule);
+  } else if (subcommand === "tool") {
+    process.argv.splice(env.firstArgIndex, 1);
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    runMain(require("./tool") as CliModule);
   } else if (subcommand === "server") {
     process.argv.splice(env.firstArgIndex, 1);
     // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -167,7 +178,10 @@ function startCli(): void {
     // Register subcommand stubs for help display (actual implementations are above)
     // `run` is only available via bun/node CLI, not bundled in Electron
     if (isCommandAvailable("run", env)) {
-      program.command("run").description("Run a one-off agent task");
+      program.command("run").description("Run an agent in a new workspace or with --standalone");
+    }
+    for (const [name, description] of Object.entries(WORKSPACE_COMMANDS)) {
+      program.command(name).description(description);
     }
     if (isCommandAvailable("workflow", env)) {
       program
@@ -181,6 +195,9 @@ function startCli(): void {
     program.command("server").description("Start the HTTP/WebSocket ORPC server");
     program.command("acp").description("ACP stdio interface for editor integration");
     program.command("api").description("Interact with the xum API via a running server");
+    program
+      .command("tool")
+      .description("Call Xum tools from a Xum bash call (bash-only mode experiment)");
     if (isCommandAvailable("desktop", env)) {
       program
         .command("desktop")

@@ -67,6 +67,8 @@ export const SendMessageErrorSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("session_tape_replay"), message: z.string() }),
   /** A message.send prompt hook refused the message; nothing was saved. */
   z.object({ type: z.literal("plugin_blocked"), plugin: z.string(), reason: z.string() }),
+  /** No row of the chat reaches the model (NoProviderRowsError), so no request was sent. */
+  z.object({ type: z.literal("nothing_to_send"), message: z.string() }),
   z.object({ type: z.literal("unknown"), raw: z.string() }),
 ]);
 
@@ -116,6 +118,7 @@ export const StreamErrorTypeSchema = z.enum([
   "reasoning_rejected", // Provider rejected replayed reasoning (OpenAI rs_ item / encrypted_content, Anthropic thinking signature) after the in-stream repair; deterministic
   "session_tape_replay", // Perf harness (XUM_REPLAY_TAPES) refused to replay this workspace's tape; renderer-only, no model involved
   "plugin_blocked", // A message.send prompt hook refused the message; deterministic, never retried
+  "nothing_to_send", // No row of the chat reaches the model; deterministic, never retried
   "unknown", // Catch-all
 ]);
 

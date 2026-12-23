@@ -477,15 +477,10 @@ export const SETTING_DEFINITIONS = {
   },
   "max-parallel-tasks": {
     section: "behavior",
-    label: "Max Parallel Agent Tasks",
-    description: "How many agent tasks can run at once.",
-    keywords: ["concurrency", "sub-agents", "parallel"],
-  },
-  "max-nesting-depth": {
-    section: "behavior",
-    label: "Max Task Nesting Depth",
-    description: "How deep agent tasks can spawn their own tasks.",
-    keywords: ["sub-agents", "depth", "nested"],
+    label: "Max Parallel Agents",
+    description:
+      "Workspace CLI turns and agent tasks share this limit. New work waits when all slots are in use.",
+    keywords: ["concurrency", "sub-agents", "parallel", "tasks"],
   },
   "plan-implement-replaces": {
     section: "behavior",
@@ -537,6 +532,13 @@ export const SETTING_DEFINITIONS = {
     label: "Default project directory",
     description: "Parent folder for new projects and cloned repositories",
     keywords: ["clone", "folder", "path", "projects"],
+  },
+  "worktree-cleanup": {
+    section: "runtimes",
+    label: "Kept-checkout cleanup",
+    description:
+      "Run .xum/cleanup on kept worktrees manually, when archiving, or after idle hours.",
+    keywords: ["cleanup", "generated outputs", "hook", "idle", "archive"],
   },
 
   // Fields inside sections that keep their own layout: each block carries a SettingsMark with
@@ -775,7 +777,8 @@ export const SETTING_DEFINITIONS = {
   "mcp-tool-search": {
     section: "mcp",
     label: "Tool search",
-    description: "Defer MCP tool definitions until the model discovers them.",
+    description:
+      "Defer MCP and rarely used built-in tool definitions until the model discovers them.",
     keywords: ["tool_catalog_search", "deferred loading"],
   },
   "mcp-servers": {
@@ -820,6 +823,12 @@ export const SETTING_DEFINITIONS = {
     description: "Bind host, port and web UI for the API server.",
     keywords: ["bind host", "port", "tailscale", "0.0.0.0", "web ui", "auth token", "network"],
     experiment: EXPERIMENT_IDS.CONFIGURABLE_BIND_URL,
+  },
+  "pair-device": {
+    section: "server-access",
+    label: "Pair device",
+    description: "Scan a QR code with the Xum iOS app to sign in to this server.",
+    keywords: ["qr code", "pair", "ios", "iphone", "scan", "connect phone", "auth token"],
   },
   "remote-server-url": {
     section: "remote-connection",
@@ -888,7 +897,6 @@ export type SettingId = keyof typeof SETTING_DEFINITIONS;
  */
 export const SUB_EXPERIMENT_PARENTS: Partial<Record<ExperimentId, ExperimentId>> = {
   [EXPERIMENT_IDS.MEMORY_CONSOLIDATION]: EXPERIMENT_IDS.MEMORY,
-  [EXPERIMENT_IDS.RLM]: EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING,
   [EXPERIMENT_IDS.ARTIFACTS_AGENT_INTERFACE]: EXPERIMENT_IDS.ARTIFACTS,
   // Lists under Agent interface view, which itself hides with Artifacts: fall back to Artifacts.
   [EXPERIMENT_IDS.ARTIFACTS_STATUS_PAGE_AGENT]: EXPERIMENT_IDS.ARTIFACTS,

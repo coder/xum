@@ -51,6 +51,23 @@ struct ChatActivityTests {
         #expect(a.phrase == ChatActivity(turnActive: true, reconnecting: true).phrase)
     }
 
+    @Test func liveGroupReplacesWorkButNotLifecycleFeedback() {
+        var activity = ChatActivity(turnActive: true, runningToolName: "bash")
+        #expect(activity.lifecyclePhrase == nil)
+        activity.interrupting = true
+        let stopping = activity.lifecyclePhrase
+        #expect(stopping != nil)
+        #expect(stopping == activity.phrase)
+        activity.runningToolName = nil
+        activity.isReasoning = true
+        activity.reconnecting = true
+        #expect(activity.lifecyclePhrase != stopping)
+        #expect(activity.lifecyclePhrase == activity.phrase)
+        activity.reconnecting = false
+        activity.interrupting = false
+        #expect(activity.lifecyclePhrase == nil)
+    }
+
     @Test func allDocksShowWhenThereIsRoom() {
         let r = ChatDock.visible([.notSent, .queued, .connection], short: false)
         #expect(r.shown == [.connection, .queued, .notSent])
@@ -110,6 +127,23 @@ struct AgentAndModelPickerTests {
         #expect(agents[3].colorHex == nil)
     }
 
+    @Test func scratchDiscoversIndependentlyOfTheSelectedProject() {
+        let scratch = NewChatView.StartFrom.scratch
+        #expect(scratch.agentPath("/repo") == scratch.agentPath(nil))
+        #expect(scratch.agentPath(nil) != nil)
+        #expect(NewChatView.StartFrom.workspace.agentPath("/repo") == "/repo")
+        #expect(NewChatView.StartFrom.fork.agentPath("/another") == "/another")
+    }
+
+    @Test func changingProjectsPreservesAnAgentUntilDiscoveryRulesItOut() {
+        let shared = AgentDescriptor(id: "mine", name: "Mine", scope: .global)
+        let agents = AgentDescriptor.fallback + [shared]
+        #expect(AgentDescriptor.selection("mine", preferred: "exec", afterDiscovery: nil) == "mine")
+        #expect(AgentDescriptor.selection("mine", preferred: "exec", afterDiscovery: agents) == "mine")
+        #expect(AgentDescriptor.selection("old", preferred: "mine", afterDiscovery: agents) == "mine")
+        #expect(AgentDescriptor.selection("old", preferred: "mine", afterDiscovery: AgentDescriptor.fallback) == "exec")
+    }
+
     @Test func modelSearchKeepsServerOrderAndMatchesIdsAliasesAndNames() {
         let catalog = ["anthropic:claude-opus-5-5", "openai:gpt-6-luna", "anthropic:claude-sonnet-5-5", "google:gemini-3.1-pro-preview"]
         #expect(ModelCatalog.filtered(catalog, query: "") == catalog)
@@ -119,6 +153,19 @@ struct AgentAndModelPickerTests {
         #expect(ModelCatalog.filtered(catalog, query: "opus 5.5") == ["anthropic:claude-opus-5-5"])
         #expect(ModelCatalog.filtered(catalog, query: "luna") == ["openai:gpt-6-luna"])
         #expect(ModelCatalog.filtered(catalog, query: "nothing").isEmpty)
+    }
+
+    @Test func modelSearchCombinesProviderDisplayNameVersionAndAliasInAnyOrder() {
+        let direct = "openai:gpt-6.3-astra"
+        let routed = "openrouter:openai/gpt-6.3-astra"
+        let gemini = "google-vertex:gemini-3.1-pro-preview"
+        let gateway = "openrouter:google/gemini-3.1-pro-preview"
+        let catalog = [routed, "openai:gpt-6.2-astra", direct, "openai:gpt-6.2-sol", gemini, gateway]
+        #expect(ModelCatalog.filtered(catalog, query: "  ASTRA  6.3  gpt ") == [routed, direct])
+        #expect(ModelCatalog.filtered(catalog, query: "OpenRouter astra") == [routed])
+        #expect(ModelCatalog.filtered(catalog, query: "Vertex AI 3.1") == [gemini])
+        #expect(ModelCatalog.filtered(catalog, query: "gemini-pro openrouter") == [gateway])
+        #expect(ModelCatalog.filtered(catalog, query: "astra sol").isEmpty)
     }
 
     @Test func providerIsNamedOnlyWhereTwoRowsShareAModelName() {
@@ -335,6 +382,19 @@ struct ChatStoreDeltaCoalescingTests {
         s.receive(["type": "caught-up"])
         try await Task.sleep(for: ChatStore.deltaInterval * 4)
         #expect(s.messages.map(\.text) == ["fresh"])
+    }
+
+    @Test func aRewindTakesBackOnlyThePartsInItsWindow() {
+        let s = store()
+        s.receive(["type": "tool-call-start", "messageId": "a1", "toolCallId": "t1", "toolName": "bash", "args": [:], "timestamp": 10])
+        s.receive(["type": "reasoning-delta", "messageId": "a1", "delta": "refused thought", "timestamp": 20])
+        s.receive(["type": "stream-delta", "messageId": "a1", "delta": "refused text", "timestamp": 30])
+        s.receive(["type": "stream-rewind", "messageId": "a1", "fromTimestamp": 20, "timestamp": 40])
+        s.receive(["type": "stream-delta", "messageId": "a1", "delta": "fallback text", "timestamp": 50])
+        // A reconnect can deliver the same rewind again, after the fallback's parts.
+        s.receive(["type": "stream-rewind", "messageId": "a1", "replay": true, "fromTimestamp": 20, "timestamp": 40])
+        #expect(s.messages.last?.parts.map(\.id) == ["t1", "a1-t1"])
+        #expect(s.messages.last?.text == "fallback text")
     }
 }
 

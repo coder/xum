@@ -426,6 +426,45 @@ describe("AgentContext", () => {
     });
   });
 
+  test("cycle shortcut skips an agent a bash-only chat cannot run", async () => {
+    mockAgentDefinitions = [
+      EXEC_AGENT,
+      { ...PLAN_AGENT, bashOnlyRefusal: "Bash-only mode has no plan mode." },
+      REVIEW_PROJECT_AGENT,
+    ];
+    let contextValue: AgentContextValue | undefined;
+    renderAgentHarness({
+      projectPath: "/tmp/project",
+      preferences: { ai: { globalDefaults: { agentId: "exec" } } },
+      onChange: (value) => (contextValue = value),
+    });
+    await waitFor(() => expect(contextValue?.agents).toHaveLength(3));
+    window.api = { platform: "darwin", versions: {} };
+
+    fireEvent.keyDown(window, { key: ".", code: "Period", metaKey: true });
+
+    await waitFor(() => expect(contextValue?.agentId).toBe("review"));
+  });
+
+  test("turning bash-only on or off reloads the agent list", async () => {
+    mockAgentDefinitions = [EXEC_AGENT, PLAN_AGENT];
+    let contextValue: AgentContextValue | undefined;
+    renderAgentHarness({
+      projectPath: "/tmp/project",
+      onChange: (value) => (contextValue = value),
+    });
+    await waitFor(() => expect(contextValue?.agents).toHaveLength(2));
+
+    const refused = { ...PLAN_AGENT, bashOnlyRefusal: "Bash-only mode has no plan mode." };
+    mockAgentDefinitions = [EXEC_AGENT, refused];
+    act(() => getAppConfigStore().updateOptimistically({ experiments: { "bash-only": true } }));
+    await waitFor(() => expect(contextValue?.agents).toEqual([EXEC_AGENT, refused]));
+
+    mockAgentDefinitions = [EXEC_AGENT, PLAN_AGENT];
+    act(() => getAppConfigStore().updateOptimistically({ experiments: { "bash-only": false } }));
+    await waitFor(() => expect(contextValue?.agents).toEqual([EXEC_AGENT, PLAN_AGENT]));
+  });
+
   test("cycle shortcut advances away from a custom auto agent", async () => {
     const projectPath = "/tmp/project";
     mockAgentDefinitions = [AUTO_PROJECT_AGENT, REVIEW_PROJECT_AGENT];

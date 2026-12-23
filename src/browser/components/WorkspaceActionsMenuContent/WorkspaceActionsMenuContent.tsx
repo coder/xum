@@ -90,7 +90,7 @@ const ACTION_ROWS: Record<WorkspaceActionId, ActionRow> = {
   toggleSubAgents: {
     label: "Show sub-agents",
     icon: <Eye />,
-    keybind: KEYBINDS.TOGGLE_COMPLETED_SUB_AGENTS,
+    keybind: KEYBINDS.TOGGLE_SUB_AGENTS,
   },
   fork: { label: "Fork workspace", icon: <GitBranch />, keybind: KEYBINDS.FORK_WORKSPACE },
   stopRuntime: {

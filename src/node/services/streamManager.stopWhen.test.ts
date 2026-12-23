@@ -1,9 +1,11 @@
 import { describe, test, expect, afterEach, mock } from "bun:test";
+import type { EndedBridgeCallRecord } from "@/common/types/stream";
 import type { StreamStopCause } from "@/common/types/streamStopCause";
 import { MuxMessageSchema } from "@/common/orpc/schemas/message";
 import { StreamEndEventSchema } from "@/common/orpc/schemas/stream";
 import type { ToolPolicy } from "@/common/utils/tools/toolPolicy";
 import type { TurnExecutionOptions } from "./streamManager";
+import { withResultCalls } from "./tools/bashResultCalls";
 import { tool } from "ai";
 import { z } from "zod";
 import {
@@ -33,6 +35,8 @@ describe("StreamManager - stopWhen configuration", () => {
     stopWhen: StopWhenCondition[];
     /** Lets the held stream finish and returns its stream-end metadata. */
     finish: (finishReason?: string) => Promise<StreamEndMetadataForTests>;
+    /** Stops the stream instead of finishing it; resolves once the turn has ended. */
+    stop: () => Promise<void>;
   }
 
   let stopWhenTurnCounter = 0;
@@ -98,7 +102,13 @@ describe("StreamManager - stopWhen configuration", () => {
     if (!Array.isArray(stopWhen))
       throw new Error("Expected startStream to pass stopWhen conditions");
     // The SDK types conditions over full StepResults; these tests feed the fields they read.
-    return { stopWhen: stopWhen as StopWhenCondition[], finish };
+    const stop = async () => {
+      openTurns.splice(openTurns.indexOf(finish), 1);
+      const stopped = streamManager.stopStream(workspaceId, { abortReason: "system" });
+      release.resolve();
+      await Promise.all([stopped, completion]);
+    };
+    return { stopWhen: stopWhen as StopWhenCondition[], finish, stop };
   }
 
   async function requiredToolConditionForTests(toolPolicy: ToolPolicy): Promise<StopWhenCondition> {
@@ -193,6 +203,37 @@ describe("StreamManager - stopWhen configuration", () => {
       expect(history.data.at(-1)?.metadata?.stopCause).toEqual(cause);
     }
   );
+
+  test("a settled step queues waiting input before the queued-input check", async () => {
+    let queued = false;
+    const turn = await startStopWhenTurnForTests({
+      queueSettledStepInput: () => {
+        queued = true;
+        return Promise.resolve();
+      },
+      getQueuedInputStopCause: () =>
+        queued ? { kind: "queued-input", entryId: "settled-step-input" } : undefined,
+    });
+    expect(await turn.stopWhen[1]({ steps: [] })).toBe(true);
+    expect((await turn.finish("tool-calls")).stopCause).toEqual({
+      kind: "queued-input",
+      entryId: "settled-step-input",
+    });
+  });
+
+  // Whoever stops the stream can hold what the waiting input needs (a history lock), and the
+  // stream ends only once its stop conditions return.
+  test("a settled step stops waiting for input to queue once the stream is stopped", async () => {
+    const turn = await startStopWhenTurnForTests({
+      queueSettledStepInput: () => new Promise<void>(() => undefined),
+      getQueuedInputStopCause: () => undefined,
+      hasQueuedMessages: () => false,
+    });
+    const decision = turn.stopWhen[1]({ steps: [] });
+    const stopped = turn.stop();
+    expect(await decision).toBe(false);
+    await stopped;
+  });
 
   test("records required-tool completion instead of a queued replacement", async () => {
     const turn = await startStopWhenTurnForTests({
@@ -373,6 +414,56 @@ describe("StreamManager - stopWhen configuration", () => {
     expect(onStepSettled.mock.calls.at(-1)?.[0].newContextRequested).toBe(true);
     // A failed or error-shaped result is not a request.
     await settle({ success: false, error: "denied" });
+    expect(onStepSettled.mock.calls.at(-1)?.[0].newContextRequested).toBe(false);
+  });
+
+  // Bash-only: the model's only local tool is bash, and new_context runs through `xum tool`.
+  test("bash-only: a bash result carrying its new_context request asks for the rollover", async () => {
+    const onStepSettled = mock<NonNullable<TurnExecutionOptions["onStepSettled"]>>(() =>
+      Promise.resolve({ decision: "rollover" })
+    );
+    const {
+      stopWhen: [, stop],
+    } = await startStopWhenTurnForTests({
+      hasQueuedMessages: () => false,
+      onStepSettled,
+      modelString: "anthropic:claude-sonnet-4-5",
+      tools: { bash: tool({ inputSchema: z.object({}) }) },
+      bridgedTools: {
+        session_history: tool({ inputSchema: z.object({}) }),
+        new_context: tool({ inputSchema: z.object({}) }),
+      },
+    });
+    const settle = (output: unknown) =>
+      stop({
+        steps: [
+          {
+            usage: { inputTokens: 90, outputTokens: 10, totalTokens: 100 },
+            toolResults: [{ toolName: "bash", output }],
+          },
+        ],
+      });
+    const ran = { success: true, output: "", exitCode: 0, wall_duration_ms: 1 } as const;
+    const newContext: EndedBridgeCallRecord = {
+      callId: "xumtool-1",
+      messageId: "m",
+      parentToolCallId: "bash-1",
+      toolName: "new_context",
+      input: {},
+      ts: 1,
+      processId: null,
+      work: null,
+      result: { output: { success: true, status: "scheduled" }, ui_only: null, ok: true, ts: 2 },
+    };
+
+    await settle(withResultCalls(ran, [{ record: newContext, media: [] }]));
+    expect(onStepSettled.mock.calls.at(-1)?.[0]).toMatchObject({
+      newContextRequested: true,
+      sessionHistoryAvailable: true,
+      newContextAvailable: true,
+    });
+    // Output that only names the tool is no request.
+    await settle({ ...ran, output: "xum tool new_context" });
     expect(onStepSettled.mock.calls.at(-1)?.[0].newContextRequested).toBe(false);
   });
 

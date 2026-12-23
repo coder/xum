@@ -224,7 +224,7 @@ extension DemoServer {
     nonisolated static let home = "/home/demo"
     nonisolated private static let workspaceNotFound = Reply.failure("Workspace not found")
 
-    nonisolated private static func nowISO() -> String { ISO8601DateFormatter.xum.string(from: Date()) }
+    nonisolated private static func nowISO() -> String { XumTimestamp.string(Date()) }
 
     nonisolated private static func workspaceId() -> String {
         String((0..<10).map { _ in "0123456789abcdef".randomElement() ?? "0" })
@@ -246,7 +246,7 @@ extension DemoServer {
             title += title.isEmpty ? String(word) : " \(word)"
         }
         title = title.trimmingCharacters(in: .punctuationCharacters.union(.whitespaces))
-        return title.isEmpty ? "New chat" : title.prefix(1).uppercased() + title.dropFirst()
+        return title.isEmpty ? "New chat" : title.capitalizingFirst
     }
 
     func workspaceReply(_ procedure: String, _ body: JSONValue?) -> Reply? {
@@ -266,10 +266,29 @@ extension DemoServer {
         case "workspace/setPinned":
             guard let pinned = body?["pinned"]?.bool else { return .badRequest }
             return edit(id) { $0.setting("pinnedAt", orRemoving: pinned ? .string(Self.nowISO()) : nil) }
+        case "workspace/reorderPinned": return reorderPinned(body)
         case "workspace/regenerateTitle": return regenerateTitle(id)
         case "workspace/preflightArchive": return exists ? .success(["kind": "ready"]) : Self.workspaceNotFound
         case "workspace/archive": return edit(id, reply: .success(["kind": "archived"])) { $0.setting("archivedAt", .string(Self.nowISO())) }
         case "workspace/unarchive": return edit(id) { $0.setting("unarchivedAt", .string(Self.nowISO())) }
+        case "workspace/runCleanup":
+            // The demo's fixtures have no .xum/cleanup hooks, so every cleanup skips.
+            guard let workspace = id.flatMap(state.workspace) else { return Self.workspaceNotFound }
+            guard DemoState.isArchived(workspace), Workspace.ownsWorktree(workspace) else {
+                return .failure("Cleanup requires an archived worktree")
+            }
+            return .success(["ran": false, "skipped": true])
+        case "workspace/getStorageStatuses":
+            guard let ids = body?["workspaceIds"]?.array else { return .badRequest }
+            var statuses: [String: JSONValue] = [:]
+            for id in ids.compactMap(\.string) {
+                guard let workspace = state.workspace(id) else { statuses[id] = ["status": "missing"]; continue }
+                statuses[id] = Workspace.ownsWorktree(workspace)
+                    ? ["status": "ok", "allocatedBytes": 48_234_496, "apparentBytes": 50_266_112, "privateBytes": 39_845_888,
+                       "sharedBytes": 8_388_608, "reclaimableEstimateBytes": 39_845_888]
+                    : ["status": "unsupported"]
+            }
+            return .ok(.object(statuses))
         case "workspace/remove": return remove(id)
         case "workspace/clearQueue": return clearQueue(id)
         case "workspace/setQueuedMessageDispatchMode": return exists ? .success(false) : Self.workspaceNotFound
@@ -281,6 +300,9 @@ extension DemoServer {
         case "workspace/getFileCompletions": return fileCompletions(workspaceId: id, body: body)
         case "projects/getFileCompletions": return fileCompletions(projectPath: body?["projectPath"]?.string, body: body)
         case "workspace/executeBash": return executeBash(id, body)
+        case "workspace/stageAttachment": return stageAttachment(body)
+        case "workspace/getRuntimeStatuses": return runtimeStatuses(body)
+        case "workspace/stopRuntime": return stopRuntime(id)
         case "workspace/stats/clear":
             guard let id, state.workspace(id) != nil else { return Self.workspaceNotFound }
             state.statsCleared[id, default: []].formUnion(state.histories[id]?.compactMap { $0["id"]?.string } ?? [])
@@ -303,6 +325,7 @@ extension DemoServer {
             guard let id, exists else { return Self.workspaceNotFound }
             return .ok(["overrides": state.mcpOverrides[id] ?? [:], "revision": .string(String(state.mcpRevisions[id] ?? 0))])
         case "workspace/mcp/set": return setMCPOverrides(id, body)
+        case "workspace/watchers/stop": return stopWatcher(id, body)
         case "workspace/setAdditionalSystemContext":
             guard let id, let content = body?["content"]?.string, let enabled = body?["enabled"]?.bool else { return .badRequest }
             let saved: JSONValue = ["content": .string(content), "enabled": .bool(enabled)]
@@ -349,6 +372,22 @@ extension DemoServer {
         return .success()
     }
 
+    /// As on the server, reassign just the requested live pins’ timestamps in the new order.
+    private func reorderPinned(_ body: JSONValue?) -> Reply {
+        guard let ids = body?["workspaceIds"]?.array?.compactMap(\.string) else { return .badRequest }
+        var seen = Set<String>()
+        var pins: [(id: String, stamp: String)] = []
+        for id in ids where seen.insert(id).inserted {
+            guard let row = state.workspace(id), !DemoState.isArchived(row), row["parentWorkspaceId"]?.string == nil,
+                  let stamp = row["pinnedAt"]?.string, !stamp.isEmpty else { continue }
+            pins.append((id, stamp))
+        }
+        for (pin, stamp) in zip(pins, pins.map(\.stamp).sorted()) where pin.stamp != stamp {
+            _ = edit(pin.id) { $0.setting("pinnedAt", .string(stamp)) }
+        }
+        return .success()
+    }
+
     /// Changes one workspace's metadata and tells the list.
     private func edit(_ id: String?, reply: Reply = .success(), _ change: (JSONValue) -> JSONValue) -> Reply {
         guard let id, let i = state.workspaces.firstIndex(where: { $0["id"]?.string == id }) else { return Self.workspaceNotFound }
@@ -369,6 +408,21 @@ extension DemoServer {
         state.histories[id] = history
         publish(.metadata, ["workspaceId": .string(id), "metadata": .object(metadata)])
         return .ok(.object(["success": true, "metadata": .object(metadata)].merging(reply) { a, _ in a }))
+    }
+
+    /// `workspace.stageAttachment`: the bytes land as a file under the workspace's checkout
+    /// (stageAttachmentService), named and stamped like a real one. Media type nil is the
+    /// octet-stream default the server infers.
+    private func stageAttachment(_ body: JSONValue?) -> Reply {
+        guard let id = body?["workspaceId"]?.string, let filename = body?["filename"]?.string,
+              let dataBase64 = body?["dataBase64"]?.string, let size = body?["sizeBytes"]?.int else { return .badRequest }
+        guard let workspace = state.workspace(id) else { return Self.workspaceNotFound }
+        guard Data(base64Encoded: dataBase64)?.count == size else { return .badRequest }
+        let root = workspace["namedWorkspacePath"]?.string ?? "\(Self.home)/.xum/scratch/\(id)"
+        let media = body?["mediaType"].flatMap { $0.isNull ? nil : $0.string } ?? "application/octet-stream"
+        return .success(["filename": .string(filename), "mediaType": .string(media),
+                         "sizeBytes": .number(Double(size)),
+                         "stagedPath": .string("\(root)/staged/\(UUID().uuidString.lowercased())-\(filename)")])
     }
 
     private func create(_ body: JSONValue?) -> Reply {
@@ -428,7 +482,12 @@ extension DemoServer {
             draft.pendingSends = []
             if !draft.isEmpty { _ = state.store(id, draft) }
         }
-        if let activity = state.activity[sourceId] { state.activity[id] = activity.setting("streaming", false) }
+        if let activity = state.activity[sourceId] {
+            // A fork copies history, not the source workspace's running jobs.
+            state.activity[id] = activity.setting("streaming", false)
+                .setting("activeWorkflowRunIds", orRemoving: nil)
+                .setting("activeBashMonitorCount", orRemoving: nil)
+        }
         return add(metadata, history: history, reply: ["projectPath": metadata["projectPath"] ?? .null])
     }
 
@@ -475,8 +534,21 @@ extension DemoServer {
         state.lifecycles[id] = nil
         state.lastScripts[id] = nil
         state.systemContext[id] = nil
+        state.watchers[id] = nil
+        state.branchCheckout[id] = nil
         if state.drafts[id] != nil { _ = state.store(id, DemoDraft()) }
         publish(.metadata, ["workspaceId": .string(id), "metadata": .null])
+        return .success()
+    }
+
+    /// workspaceOperations.ts stopWatcher: the list then arrives without it.
+    private func stopWatcher(_ id: String?, _ body: JSONValue?) -> Reply {
+        guard let id, let name = body?["name"]?.string else { return .badRequest }
+        guard let rows = state.watchers[id], rows.contains(where: { $0["name"]?.string == name }) else {
+            return .failure(.string("No watcher named \"\(name)\""))
+        }
+        state.watchers[id] = rows.filter { $0["name"]?.string != name }
+        publish(.watchers(id), state.watcherList(id))
         return .success()
     }
 
@@ -550,6 +622,36 @@ extension DemoServer {
 
     /// The three `git` scripts the app runs (the list's diff badge, the Changes list, one file's
     /// diff), answered from the fixtures. Nothing is executed, and any other script is refused.
+    /// `workspace.getRuntimeStatuses`: devcontainers answer from state, other runtimes
+    /// "unsupported", an unknown workspace "unknown" (workspaceService.getRuntimeStatuses).
+    private func runtimeStatuses(_ body: JSONValue?) -> Reply {
+        let ids = (body?["workspaceIds"]?.array ?? []).compactMap(\.string)
+        var map: [String: JSONValue] = [:]
+        for id in ids {
+            if let status = state.runtimeStatuses[id] {
+                map[id] = .string(status)
+            } else {
+                map[id] = state.workspace(id) != nil ? .string("unsupported") : .string("unknown")
+            }
+        }
+        return .ok(.object(map))
+    }
+
+    /// `workspace.stopRuntime` (workspaceService.stopRuntime): a running devcontainer stops;
+    /// anything else reports the refusal the backend would give.
+    private func stopRuntime(_ id: String?) -> Reply {
+        guard let id, state.workspace(id) != nil else { return Self.workspaceNotFound }
+        let type = state.workspace(id)?["runtimeConfig"]?["type"]?.string
+        guard type == "devcontainer" else {
+            return Reply.failure(.string("Runtime stop is unsupported for \(type ?? "unknown") workspaces"))
+        }
+        guard state.runtimeStatuses[id] == "running" else {
+            return Reply.failure(.string("Failed to stop runtime: the dev container is not running"))
+        }
+        state.runtimeStatuses[id] = "stopped"
+        return .success()
+    }
+
     private func executeBash(_ id: String?, _ body: JSONValue?) -> Reply {
         guard let id, state.workspace(id) != nil else { return Self.workspaceNotFound }
         let script = body?["script"]?.string ?? ""
@@ -586,12 +688,19 @@ extension DemoServer {
 
     // MARK: - Branches (the picker's git calls, answered from fixtures)
 
-    /// The branch picker's `git` calls, answered from a workspace's `branches` fixture so nothing
-    /// executes: the repo probe, the current branch, the local list, the remotes, one remote's
-    /// refs, and an argv checkout that a later refresh sees (the checkout updates the state, and a
-    /// branch outside the fixture is refused like git refuses an unknown pathspec).
+    private func demoBranches(_ id: String) -> JSONValue? {
+        guard let workspace = state.workspace(id), workspace["kind"]?.string != "scratch",
+              let name = workspace["name"]?.string else { return nil }
+        if let branches = state.fixtures.changes[id]?["branches"] { return branches }
+        let local: [JSONValue] = name == "main" ? ["main"] : [.string(name), "main"]
+        return ["current": .string(name), "local": .array(local), "remotes": ["origin"],
+                "remoteBranches": ["origin": ["origin/main"]]]
+    }
+
     private func branchBash(_ id: String, _ script: String, _ command: String?, _ args: [String]) -> Reply? {
-        let fixture = state.fixtures.changes[id]?["branches"]
+        // Side chats share the parent's checkout, not a copy of its initial branch.
+        let checkoutId = state.workspace(id)?["sideChatParentWorkspaceId"]?.string ?? id
+        let fixture = demoBranches(checkoutId)
         func ran(_ output: String) -> Reply {
             .success(["success": true, "wall_duration_ms": 12, "output": .string(output), "exitCode": 0])
         }
@@ -600,7 +709,7 @@ extension DemoServer {
             .success(["success": false, "output": .string(output), "exitCode": 1, "wall_duration_ms": 3])
         }
         func list(_ key: String) -> [String] { fixture?[key]?.array?.compactMap(\.string) ?? [] }
-        let current = state.branchCheckout[id] ?? fixture?["current"]?.string ?? ""
+        let current = state.branchCheckout[checkoutId] ?? fixture?["current"]?.string ?? ""
         if script.contains("rev-parse --is-inside-work-tree") {
             return fixture == nil ? failed("fatal: not a git repository (or any of the parent directories): .git") : ran("true\n")
         }
@@ -626,7 +735,7 @@ extension DemoServer {
             guard known.contains(target) else {
                 return failed("error: pathspec '\(target)' did not match any file(s) known to git")
             }
-            state.branchCheckout[id] = target
+            state.branchCheckout[checkoutId] = target
             return ran("Switched to branch '\(target)'")
         }
         return nil

@@ -1,51 +1,42 @@
-export type SubAgentConnectorLayout = "default" | "task-group-member";
-
-const SIDEBAR_BASE_PADDING_LEFT_PX = 10;
-const SIDEBAR_DEPTH_INDENT_PX = 8;
+/**
+ * Every sidebar row shares one grid: [arrow][status slot][title], one step further right per
+ * nesting level. Rows without nested rows keep the arrow column empty, so titles line up.
+ */
+const SIDEBAR_ARROW_CENTER_X_PX = 12;
+const SIDEBAR_DEPTH_INDENT_PX = 16;
+/** Deeper rows stop indenting, or their titles would leave the sidebar. */
+const SIDEBAR_MAX_INDENT_DEPTH = 8;
 export const SIDEBAR_LEADING_SLOT_SIZE_PX = 16;
-const SIDEBAR_LEADING_SLOT_CENTER_OFFSET_PX = SIDEBAR_LEADING_SLOT_SIZE_PX / 2;
-const TASK_GROUP_MEMBER_DEPTH_OFFSET = 1.5;
-const TASK_GROUP_MEMBER_ANCESTOR_RAIL_OFFSET_PX = 6;
+/** From the arrow's center to the left edge of the status slot. */
+const SIDEBAR_LEADING_SLOT_OFFSET_PX = 8;
+/** Half the drawn arrow plus a gap: a connector ends before the arrow, not under it. */
+const SIDEBAR_ARROW_CLEARANCE_PX = 7;
+
+/** Center of the arrow, and of the rail that joins the row to the rows nested under it. */
+export function getSidebarArrowCenterX(depth?: number): number {
+  const safeDepth = typeof depth === "number" && Number.isFinite(depth) ? Math.max(0, depth) : 0;
+  return (
+    SIDEBAR_ARROW_CENTER_X_PX +
+    Math.min(SIDEBAR_MAX_INDENT_DEPTH, safeDepth) * SIDEBAR_DEPTH_INDENT_PX
+  );
+}
 
 export function getSidebarItemPaddingLeft(depth?: number): number {
-  const safeDepth = typeof depth === "number" && Number.isFinite(depth) ? Math.max(0, depth) : 0;
-  return SIDEBAR_BASE_PADDING_LEFT_PX + Math.min(32, safeDepth) * SIDEBAR_DEPTH_INDENT_PX;
+  return getSidebarArrowCenterX(depth) + SIDEBAR_LEADING_SLOT_OFFSET_PX;
 }
 
-export function getTaskGroupMemberDepth(taskGroupDepth: number): number {
-  // Expanded variants/best-of members sit under a task-group header that has a
-  // disclosure chevron before its group icon. One-and-a-half grid steps puts
-  // member status dots under that group icon while keeping member labels aligned
-  // with the task-group title.
-  return taskGroupDepth + TASK_GROUP_MEMBER_DEPTH_OFFSET;
+export function getSidebarLeadingSlotCenterX(depth?: number): number {
+  return getSidebarItemPaddingLeft(depth) + SIDEBAR_LEADING_SLOT_SIZE_PX / 2;
 }
 
-export function getSidebarLeadingSlotCenterX(depth: number): number {
-  return getSidebarItemPaddingLeft(depth) + SIDEBAR_LEADING_SLOT_CENTER_OFFSET_PX;
+/** The rail a nested row branches off: its parent's. */
+export function getParentRailX(depth: number): number {
+  return getSidebarArrowCenterX(Math.max(0, depth - 1));
 }
 
-export function getSubAgentParentRailX(depth: number, layout: SubAgentConnectorLayout): number {
-  if (layout === "task-group-member") {
-    // Group members keep their shared rail in the task-group column instead of
-    // snapping to the nested workspace slot center. Their half-step depth
-    // offset already places this column under the task-group icon, so the
-    // rail x reduces to the leading-slot center at the member's own depth.
-    return getSidebarLeadingSlotCenterX(depth);
-  }
-
-  // Regular sub-agents branch from the parent row's leading status slot center,
-  // so the connector keeps pointing at the same x-coordinate as indentation changes.
-  return getSidebarLeadingSlotCenterX(Math.max(0, depth - 1));
-}
-
-export function getSubAgentChildStatusCenterX(depth: number): number {
-  return getSidebarLeadingSlotCenterX(depth);
-}
-
-export function getAncestorRailX(depth: number, layout: SubAgentConnectorLayout): number {
-  if (layout === "task-group-member") {
-    return getSidebarItemPaddingLeft(depth) + TASK_GROUP_MEMBER_ANCESTOR_RAIL_OFFSET_PX;
-  }
-
-  return getSidebarLeadingSlotCenterX(depth);
+/** Where the branch into a nested row ends: at its arrow, else at its status dot. */
+export function getConnectorEndX(depth: number, hasArrow: boolean): number {
+  return hasArrow
+    ? getSidebarArrowCenterX(depth) - SIDEBAR_ARROW_CLEARANCE_PX
+    : getSidebarLeadingSlotCenterX(depth);
 }

@@ -113,8 +113,9 @@ describe("TokenizerService", () => {
       }
     });
 
-    test("counts no definition for a tool the scratch chat no longer gets", async () => {
-      // A scratch chat from an older version can hold calls to tools it no longer gets.
+    test("counts a review_pane definition wherever the workspace gets the tool", async () => {
+      // A scratch chat from an older version can hold calls to tools it no longer gets. A created
+      // workspace (a sub-agent) has its own Review pane, so its agent gets the tools.
       await seedHistory({
         id: "msg1",
         role: "assistant",
@@ -141,6 +142,7 @@ describe("TokenizerService", () => {
       };
 
       expect(await definitionTokens({})).toBeGreaterThan(0);
+      expect(await definitionTokens({ parentWorkspaceId: "parent" })).toBeGreaterThan(0);
       expect(await definitionTokens({ kind: "scratch" })).toBeUndefined();
     });
 
@@ -547,29 +549,6 @@ describe("TokenizerService", () => {
       persistSpy.mockRestore();
     });
 
-    test("passes enableAgentReport true when parentWorkspaceId is provided", async () => {
-      const messages = [createMuxMessage("msg1", "user", "Hello")];
-      const mockResult = {
-        consumers: [{ name: "User", tokens: 1, percentage: 100 }],
-        totalTokens: 1,
-        model: "gpt-4",
-        tokenizerName: "cl100k",
-        usageHistory: [],
-      };
-
-      const statsSpy = spyOn(statsUtils, "calculateTokenStats").mockResolvedValue(mockResult);
-
-      await service.calculateStats("child-workspace", messages, "gpt-4", null, "parent-workspace");
-
-      expect(statsSpy).toHaveBeenCalledWith(messages, "gpt-4", null, {
-        enableAgentReport: true,
-        enableReviewPane: false,
-        enableGitPatches: true,
-      });
-
-      statsSpy.mockRestore();
-    });
-
     test("skips persisting stale token stats cache when calculations overlap", async () => {
       const messagesV1 = [
         createMuxMessage("msg1", "user", "Hello", { historySequence: 1 }),
@@ -735,7 +714,7 @@ describe("calculateWorkspaceStats persisted cache (real services)", () => {
       counted,
       model,
       providersConfig,
-      getToolAvailabilityOptions({ workspaceId: WS, parentWorkspaceId: parentWorkspaceId ?? null })
+      getToolAvailabilityOptions({ workspaceId: WS })
     );
     return stats;
   }
@@ -973,13 +952,6 @@ describe("calculateWorkspaceStats persisted cache (real services)", () => {
       name: "a providers-config change",
       change: () => {
         providersConfig = OTHER_CONFIG;
-        return Promise.resolve();
-      },
-    },
-    {
-      name: "a parent change",
-      change: () => {
-        parentWorkspaceId = "parent-ws";
         return Promise.resolve();
       },
     },

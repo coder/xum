@@ -19,9 +19,7 @@ interface SessionAccess {
   contextController: { compactionHandler: CompactionHandler };
   coordinator: TurnCoordinator;
   turnsSinceLastAttachment: number;
-  getPostCompactionAttachmentsIfNeeded(
-    includeReadFiles: boolean
-  ): Promise<PostCompactionAttachment[] | null>;
+  getPostCompactionAttachmentsIfNeeded(): Promise<PostCompactionAttachment[] | null>;
   clearStartupAutoRetryAbandon(): Promise<void>;
   maybeRetryCompactionOnContextExceeded(): Promise<boolean>;
 }
@@ -116,10 +114,10 @@ describe("pending snapshot consumers", () => {
       try {
         await publish("a");
         if (periodic) {
-          await session.getPostCompactionAttachmentsIfNeeded(true);
+          await session.getPostCompactionAttachmentsIfNeeded();
           await handler.ackPendingStateConsumed();
           session.turnsSinceLastAttachment = TURNS_BETWEEN_ATTACHMENTS;
-          // Periodic injection reads current-epoch edits even when RLM read-path injection is off.
+          // Periodic injection reads current-epoch edits.
           const recent = createMuxMessage("recent", "assistant", "");
           recent.parts = [
             {
@@ -184,7 +182,7 @@ describe("pending snapshot consumers", () => {
         if (replacement) {
           await publish("b");
           // A successor request captures B while A's policy is suspended. A retains its entry value.
-          const attachments = await session.getPostCompactionAttachmentsIfNeeded(false);
+          const attachments = await session.getPostCompactionAttachmentsIfNeeded();
           expect(
             attachments
               ?.find((attachment) => attachment.type === "edited_files_reference")

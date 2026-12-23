@@ -1,65 +1,5 @@
 import SwiftUI
 
-/// `providers.getConfig` for the Providers page and its writes. Each write patches the snapshot
-/// first, then re-reads it, as the web's store does through `onConfigChanged`.
-@MainActor
-@Observable
-final class ProvidersModel {
-    private(set) var providers: JSONValue?
-    var actionError: String?
-
-    func load(_ s: ServerSettingsStore) async {
-        do {
-            let p = try await s.perform(ProviderCalls.getConfig)
-            providers = p
-            s.onProvidersLoaded(p)
-        } catch {
-            if !APIClient.isCancellation(error) { actionError = error.localizedDescription }
-        }
-    }
-
-    /// Runs `call` after merging `patch` into `provider`'s entry; true when it succeeded.
-    @discardableResult
-    func write(_ call: SettingsCall, provider: String? = nil, patch: JSONValue? = nil, _ s: ServerSettingsStore) async -> Bool {
-        if let provider, let patch, let p = providers { providers = p.mergePatched(with: [provider: patch]) }
-        defer { Task { await load(s) } }
-        do {
-            _ = try await s.perform(call)
-            actionError = nil
-            return true
-        } catch {
-            if !APIClient.isCancellation(error) { actionError = error.localizedDescription }
-            return false
-        }
-    }
-
-    func set(_ provider: String, _ keyPath: [String], _ value: JSONValue, patch: JSONValue? = nil, _ s: ServerSettingsStore) async {
-        await write(ProviderCalls.set(provider, keyPath, value), provider: provider, patch: patch, s)
-    }
-
-    /// Built-ins by kind, then the custom providers (ProvidersSection.tsx providerGroups).
-    func groups() -> [(title: String, kind: String, ids: [String])] {
-        let all = providers?.object ?? [:]
-        func builtIn(_ kind: ProviderKind) -> [String] {
-            ProviderDefinitions.order.filter { ProviderDefinitions.all[$0]?.kind == kind && !ProviderSettings.isCustom(all[$0]) }
-        }
-        let custom = all.keys.filter { ProviderSettings.isCustom(all[$0]) }.sorted()
-        return [("Direct Providers", "direct", builtIn(.direct)), ("Gateways", "gateway", builtIn(.gateway)),
-                ("Local", "local", builtIn(.local)), ("Custom providers", "custom", custom)]
-    }
-
-    func displayName(_ provider: String) -> String {
-        if ProviderSettings.isCustom(providers?[provider]) { return providers?[provider]?["displayName"]?.string ?? provider }
-        return ProviderDefinitions.all[provider]?.displayName ?? provider
-    }
-
-    func status(_ provider: String) -> String {
-        let info = providers?[provider]
-        if info?["isEnabled"]?.bool == false { return "Disabled" }
-        return info?["isConfigured"]?.bool == true ? "Configured" : "Not configured"
-    }
-}
-
 /// Server > Providers (ProvidersSection.tsx).
 struct ProvidersSettingsView: View {
     @Environment(AppModel.self) private var model
@@ -73,17 +13,19 @@ struct ProvidersSettingsView: View {
             if let error = providers.actionError {
                 Section { SettingsFooter(error).foregroundStyle(XumColor.destructive) }
             }
-            ForEach(providers.groups(), id: \.kind) { group in
-                if !group.ids.isEmpty || group.kind == "custom" {
+            ForEach(ProviderSettings.groups(providers.providers), id: \.kind) { group in
+                if !group.ids.isEmpty || group.kind == .custom {
                     Section {
-                        if group.kind == "gateway" {
+                        if group.kind == .gateway {
                             NavigationLink {
-                                RoutePriorityView(providers: providers)
+                                RoutePriorityView()
                             } label: {
-                                SettingTitle(title: "Route priority", detail: ProviderSettings.displayedRoutePriority(routePriority(s))
+                                let priority = ProviderRouting(providers: nil, config: s.config).routePriority
+                                SettingTitle(title: "Route priority", detail: ProviderSettings.displayedRoutePriority(priority)
                                     .map(ProviderSettings.routeDisplayName).joined(separator: ", "))
                             }
                             .surfaceListRow(minHeight: 60)
+                            .settingsAnchor(.routePriority)
                         }
                         ForEach(group.ids, id: \.self) { id in
                             NavigationLink {
@@ -92,12 +34,14 @@ struct ProvidersSettingsView: View {
                                 SettingTitle(title: providers.displayName(id), detail: providers.status(id))
                             }
                             .surfaceListRow(minHeight: 60)
+                            .settingsAnchor(.providerCard(id))
                         }
-                        if group.kind == "custom" {
+                        if group.kind == .custom {
                             NavigationLink {
                                 CustomProviderForm(providers: providers)
                             } label: { Label("Add a custom provider", systemImage: "plus") }
                                 .surfaceListRow()
+                                .settingsAnchor(.addCustomProvider)
                         }
                     } header: { SettingsHeader(group.title) }
                 }
@@ -107,12 +51,14 @@ struct ProvidersSettingsView: View {
                 Section {
                     NavigationLink { TypeSafeKeyView(providers: providers) } label: { SettingTitle(title: "TypeSafe") }
                         .surfaceListRow()
+                        .settingsAnchor(.evaluationCredential)
                 } header: { SettingsHeader("Evaluation") }
             }
             Section {
                 SettingSwitch(title: "Count AI calls from bash commands", isOn: s.config?["bashAiProxyEnabled"]?.bool == true) { on in
                     await s.send(ProviderCalls.bashAiProxy(on)) { c in c = c.mergePatched(with: ["bashAiProxyEnabled": .bool(on)]) }
                 }
+                .settingsAnchor(.bashAiCalls)
             } header: { SettingsHeader("Bash commands") } footer: {
                 SettingsFooter("Bash commands get ANTHROPIC_BASE_URL, OPENAI_BASE_URL and a workspace key that point at Xum (on SSH and Coder hosts through a reverse SSH forward). Xum forwards their calls with the API keys above and adds the tokens and cost to the workspace's Cost tab and to Analytics. Agent CLIs that you start in bash, such as Claude Code, then bill these API keys instead of your subscription. When off, new commands get no proxy variables, and Xum refuses calls from commands that still hold a workspace key. Xum skips a provider when secrets set its variables or Xum has no key for it, and skips all providers in untrusted projects, with XUM_DISABLE_PROJECT_AUTOMATION=1, and in Docker and devcontainer workspaces. Xum logs each skip.")
             }
@@ -124,21 +70,16 @@ struct ProvidersSettingsView: View {
             }
         }
     }
-
-    private func routePriority(_ s: ServerSettingsStore) -> [String] {
-        s.config?["routePriority"]?.array?.compactMap(\.string) ?? ["direct"]
-    }
 }
 
 /// The gateway order Auto routing walks (ProvidersSection.tsx GatewayRoutePriorityList).
 struct RoutePriorityView: View {
     @Environment(AppModel.self) private var model
-    let providers: ProvidersModel
 
     var body: some View {
         let s = model.serverSettings
-        let all = s.config?["routePriority"]?.array?.compactMap(\.string) ?? ["direct"]
-        let shown = ProviderSettings.displayedRoutePriority(all)
+        let routing = ProviderRouting(providers: nil, config: s.config)
+        let shown = ProviderSettings.displayedRoutePriority(routing.routePriority)
         List {
             Section {
                 ForEach(shown, id: \.self) { route in
@@ -147,22 +88,20 @@ struct RoutePriorityView: View {
                 .onMove { from, to in
                     var next = shown
                     next.move(fromOffsets: from, toOffset: to)
-                    let priority = ProviderSettings.reorderedRoutePriority(next, all: all)
-                    let overrides = s.config?["routeOverrides"]?.object?.compactMapValues(\.string) ?? [:]
+                    let priority = ProviderSettings.reorderedRoutePriority(next, all: routing.routePriority)
                     Task {
-                        await s.send(ProviderCalls.routePreferences(priority: priority, overrides: overrides)) { c in
+                        await s.send(ProviderCalls.routePreferences(priority: priority, overrides: routing.routeOverrides)) { c in
                             c = c.mergePatched(with: ["routePriority": .array(priority.map { .string($0) })])
                         }
                     }
                 }
-            } footer: { SettingsFooter(s.saveError ?? "Drag to choose gateway order for auto routing.") }
+            } footer: { SettingsFooter("Drag to choose gateway order for auto routing.") }
         }
         .environment(\.editMode, .constant(.active))
-        .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
-        .background(XumColor.surfacePrimary.ignoresSafeArea())
+        .surfaceList()
         .navigationTitle("Route priority")
         .navigationBarTitleDisplayMode(.inline)
+        .saveErrorAlert(s)
     }
 }
 
@@ -239,9 +178,7 @@ struct ProviderDetailView: View {
             if provider == "openai" { openAISections }
             if provider == "xai" { xaiSection }
         }
-        .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
-        .background(XumColor.surfacePrimary.ignoresSafeArea())
+        .surfaceList()
         .navigationTitle(providers.displayName(provider))
         .navigationBarTitleDisplayMode(.inline)
         .onDisappear {
@@ -256,10 +193,7 @@ struct ProviderDetailView: View {
         Section {
             SettingPicker(title: "API format", options: ProviderSettings.customProviderTypes(),
                           selection: info?["providerType"]?.string ?? "openai-compatible") { v in
-                let previous = info?["providerType"]?.string
-                let ok = await providers.write(ProviderCalls.set(provider, ["providerType"], .string(v)), provider: provider,
-                                               patch: ["providerType": .string(v)], s)
-                if !ok, let previous { await providers.load(s); _ = previous }
+                await providers.set(provider, ["providerType"], .string(v), patch: ["providerType": .string(v)], s)
             }
             Button(role: .destructive) { confirmRemove = true } label: { Label("Remove provider", systemImage: "trash") }
                 .surfaceListRow()
@@ -443,8 +377,7 @@ struct ProviderDetailView: View {
     private func disconnectCodex() async {
         await cancelDeviceFlow("codexOauth", \.codex)
         codex = .starting
-        if await providers.write(ProviderCalls.flow("codexOauth", "disconnect"), provider: "openai", patch: nil, s) {
-            providers.actionError = nil
+        if await providers.write(ProviderCalls.flow("codexOauth", "disconnect"), s) {
             codex = .idle
         } else {
             codex = .failed(providers.actionError ?? "Disconnect failed")
@@ -533,21 +466,20 @@ struct ProviderDetailView: View {
         Section {
             ForEach(["anthropic", "openai", "google"], id: \.self) { origin in
                 let mapped = routes[origin]
-                let options = instances.filter { $0.type == origin }
-                let stale = mapped != nil && !options.contains { $0.name == mapped }
-                SettingPicker(title: ProviderDefinitions.all[origin]?.displayName ?? origin,
-                              detail: stale ? "The selected provider was not found on the deployment." : nil,
+                let options = instances.filter { $0.canRoute(origin) }
+                let stale: String? = mapped.flatMap { name in options.contains { $0.name == name } ? nil : name }
+                SettingPicker(title: ProviderDefinitions.displayName(origin),
+                              detail: stale != nil ? "The selected provider was not found on the deployment." : nil,
                               options: [SettingOption(value: "__default__", label: ProviderSettings.coderDefaultLabels[origin] ?? "Default")]
                                   + options.map { SettingOption(value: $0.name, label: $0.name) }
-                                  + (stale ? [SettingOption(value: mapped!, label: "\(mapped!) (not found)")] : []),
+                                  + (stale.map { [SettingOption(value: $0, label: "\($0) (not found)")] } ?? []),
                               selection: mapped ?? "__default__") { v in
-                    var next = info?["canonicalRoutes"]?.object ?? [:]
-                    if v == "__default__" { next.removeValue(forKey: origin) } else { next[origin] = .string(v) }
+                    let reset = v == "__default__"
+                    let call = ProviderCalls.set("coder", ["canonicalRoutes", origin], reset ? "" : .string(v))
                     coderRoutesError = nil
-                    let ok = await providers.write(ProviderCalls.set("coder", ["canonicalRoutes", origin], v == "__default__" ? "" : .string(v)),
-                                                   provider: "coder", patch: ["canonicalRoutes": .null], s)
+                    let ok = await providers.write(call, provider: "coder",
+                                                   patch: ["canonicalRoutes": [origin: reset ? .null : .string(v)]], s)
                     if !ok { coderRoutesError = providers.actionError }
-                    _ = next
                 }
             }
             Button(coderProvidersBusy ? "Refreshing..." : "Refresh providers") { Task { await refreshCoder("refreshProviders", busy: \.coderProvidersBusy) } }
@@ -574,7 +506,7 @@ struct ProviderDetailView: View {
     /// The server flow: the redirect lands on this server's own /auth/coder/callback.
     private func startCoderLogin() async {
         if let old = flowIds["coderOauth"] { _ = try? await s.perform(ProviderCalls.flow("coderOauth", "cancelDesktopFlow", flowId: old)) }
-        let deploymentUrl = (info?["deploymentUrl"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let deploymentUrl = (info?["deploymentUrl"]?.string ?? "").trimmed
         guard !deploymentUrl.isEmpty else { coder = .failed("Set the deployment URL first."); return }
         guard let client = model.servers.currentClient else { return }
         let flowId = UUID().uuidString
@@ -696,9 +628,8 @@ struct CustomProviderForm: View {
     @State private var submitError: String?
 
     var body: some View {
-        let t = { (s: String) in s.trimmingCharacters(in: .whitespacesAndNewlines) }
-        let idError = ProviderSettings.customProviderIdError(t(id))
-        let nameError = t(displayName).isEmpty ? "Display name is required." : nil
+        let idError = ProviderSettings.customProviderIdError(id.trimmed)
+        let nameError = displayName.trimmed.isEmpty ? "Display name is required." : nil
         let urlError = ProviderSettings.customProviderBaseURLError(baseUrl)
         Form {
             Section {
@@ -739,14 +670,13 @@ struct CustomProviderForm: View {
     }
 
     private func add() async {
-        let t = { (s: String) in s.trimmingCharacters(in: .whitespacesAndNewlines) }
         submitting = true
         defer { submitting = false }
         let s = model.serverSettings
         do {
             let r = try await s.performResult(ProviderCalls.addCustom(
-                provider: t(id), type: type, displayName: t(displayName), baseUrl: t(baseUrl),
-                apiKey: t(apiKey), apiKeyFile: t(apiKeyFile), initialModel: t(initialModel)))
+                provider: id.trimmed, type: type, displayName: displayName.trimmed, baseUrl: baseUrl.trimmed,
+                apiKey: apiKey.trimmed, apiKeyFile: apiKeyFile.trimmed, initialModel: initialModel.trimmed))
             if r["success"]?.bool == false {
                 submitError = r["error"]?["message"]?.string ?? "Failed to add custom provider."
                 return
@@ -793,9 +723,7 @@ struct TypeSafeKeyView: View {
                 SettingsFooter("Evaluation-only credential for Auto model and thinking routing. Also read from TYPESAFE_API_KEY, TYPESAFE_AI_API_KEY, JEV_API_KEY.")
             }
         }
-        .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
-        .background(XumColor.surfacePrimary.ignoresSafeArea())
+        .surfaceList()
         .navigationTitle("TypeSafe")
         .navigationBarTitleDisplayMode(.inline)
         .task { await check() }
@@ -818,9 +746,4 @@ struct TypeSafeKeyView: View {
             self.error = error.localizedDescription
         }
     }
-}
-
-extension String {
-    /// The string without surrounding whitespace and newlines.
-    var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) }
 }

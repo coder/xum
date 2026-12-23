@@ -88,8 +88,6 @@ function sha256Hex(text: string): string {
 
 export interface EnsureWorkspaceHooksArgs {
   workspaceId: string;
-  /** Host session dir backing the plugin sandbox mounts. */
-  sessionDir: string;
   /** Durable journal for this workspace session (hook-context rows). */
   journal: DurableEventJournal;
   /** `~/.mux` root anchoring the global plugin container. */
@@ -321,8 +319,7 @@ export class AgentPluginHookService {
   ): Promise<{ state: LoadedPluginHookState; unregisters: Array<() => void> } | null> {
     const plugin = candidate.plugin;
     const runtimeFactory = await this.getRuntimeFactory();
-    // Scope key must be unique per plugin instance AND distinct from the
-    // workspace's code_execution mount (different grants would thrash it).
+    // Scope key must be unique per plugin instance.
     const scopeKey = `plugin-hooks|${args.workspaceId}|${plugin.scope}|${plugin.containerPath}|${plugin.dirName}`;
     const state: LoadedPluginHookState = {
       pluginName: plugin.name,
@@ -337,10 +334,8 @@ export class AgentPluginHookService {
       ),
       source: candidate.source,
       mountOptions: {
-        lifetime: "persistent",
         runtimeFactory,
         scopeKey,
-        sessionDir: args.sessionDir,
         grants: candidate.grants,
         // Source hash as bridge identity: editing hooks.js rebuilds the
         // mount, which is the only reliable way to drop stale guest state.
@@ -762,16 +757,12 @@ export class AgentPluginHookService {
       // middleware call already past this check may still recreate one stray
       // mount; it stays inert (unreachable state) until disposeAll.
       state.disposed = true;
-      const scopeKey = state.mountOptions.scopeKey;
-      assert(scopeKey, "plugin hook mounts always carry a scopeKey");
-      await this.dropScopeQuietly(scopeKey);
+      await this.dropScopeQuietly(state.mountOptions.scopeKey);
     }
   }
 
   private async dropScopeQuietly(scopeKey: string): Promise<void> {
     try {
-      // dropScope (not disposeScope): hook mounts have no vars to snapshot,
-      // so no disk writes are wanted here.
       await this.sandboxHost.dropScope(scopeKey);
     } catch (error) {
       log.warn(`Agent plugin hooks: failed to drop sandbox scope ${scopeKey}`, { error });

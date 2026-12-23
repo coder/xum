@@ -1,6 +1,6 @@
 import type { MuxMessage } from "@/common/types/message";
 import { FILE_READ_TOOL_NAMES } from "@/common/types/tools";
-import { MAX_POST_COMPACTION_READ_FILES } from "@/constants/rlmCompaction";
+import { MAX_POST_COMPACTION_READ_FILES } from "@/constants/compaction";
 import { extractToolFilePath } from "@/common/utils/tools/toolInputFilePath";
 
 /**
@@ -63,7 +63,7 @@ function collectNestedReadPaths(output: unknown): string[] {
 
 /**
  * Extract unique file paths successfully READ during the given messages
- * (RLM post-compaction read tracking). Mirrors extractEditedFilePaths but for
+ * (post-compaction read tracking). Mirrors extractEditedFilePaths but for
  * read-flavored tools: paths only, never contents.
  *
  * Returns most recently read paths first, capped at

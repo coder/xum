@@ -2,25 +2,19 @@ import Foundation
 
 /// The composer model picker's list and search (docs/02 §5.2).
 enum ModelCatalog {
-    /// `displayName` of each provider in src/common/constants/providers.ts.
-    static let providerNames: [String: String] = [
-        "anthropic": "Anthropic", "openai": "OpenAI", "google": "Google", "google-vertex": "Google Vertex AI",
-        "xai": "xAI", "meta": "Meta", "deepseek": "DeepSeek", "moonshotai": "Moonshot AI", "zai": "Z.ai",
-        "openrouter": "OpenRouter", "github-copilot": "GitHub Copilot", "coder": "Coder", "bedrock": "Bedrock",
-        "ollama": "Ollama",
-    ]
-
-    static func providerName(_ provider: String) -> String { providerNames[provider] ?? provider }
-
-    /// ModelSelector.tsx: one flat list in the server's order. A query keeps the models whose id
-    /// or alias contains it (modelFilter.ts), or whose display name does.
     static func filtered(_ catalog: [String], query: String) -> [String] {
-        let q = query.trimmingCharacters(in: .whitespaces).lowercased()
-        guard !q.isEmpty else { return catalog }
+        let terms = query.lowercased().split(whereSeparator: \.isWhitespace)
+        guard !terms.isEmpty else { return catalog }
+        let aliasesByModel = Dictionary(grouping: ModelIdentity.aliases, by: \.value).mapValues { $0.map(\.key) }
         return catalog.filter { id in
-            if id.lowercased().contains(q) || ModelName.display(id).lowercased().contains(q) { return true }
-            let canonical = ModelIdentity.normalizeToCanonical(id)
-            return ModelIdentity.aliases.contains { $0.value == canonical && $0.key.contains(q) }
+            let raw = id.lowercased()
+            if terms.allSatisfy({ raw.contains($0) }) { return true }
+            let display = ModelName.display(id).lowercased()
+            let provider = ProviderDefinitions.displayName(ModelName.provider(id)).lowercased()
+            let aliases = aliasesByModel[ModelIdentity.normalizeToCanonical(id)] ?? []
+            return terms.allSatisfy { term in
+                raw.contains(term) || display.contains(term) || provider.contains(term) || aliases.contains { $0.contains(term) }
+            }
         }
     }
 
@@ -36,10 +30,10 @@ enum ModelCatalog {
     }
 }
 
-/// The last agent, model and thinking picked in each chat, kept for the app session so a pick
+/// The last agent, model and thinking picked in each chat, kept for this server session so a pick
 /// survives leaving the chat before the first send stores it on the workspace (docs/02 §5.2).
 @MainActor
-enum ComposerChoiceMemory {
+final class ComposerChoiceMemory {
     struct Choice: Equatable {
         var agent: String
         var model: String?
@@ -68,11 +62,11 @@ enum ComposerChoiceMemory {
         }
     }
 
-    static var picks: [String: Choice] = [:]
+    var picks: [String: Choice] = [:]
 
     /// consumeAiSelectionIntent: a send with `pick` (the pick it was made from) over the saved
     /// `agentId` and `aiSettingsByAgent` marks it sent, unless a newer pick replaced it meanwhile.
-    static func markSent(_ workspaceId: String, pick: Choice?, model: String, thinking: ThinkingLevel,
+    func markSent(_ workspaceId: String, pick: Choice?, model: String, thinking: ThinkingLevel,
                          agentId: String?, aiSettingsByAgent: JSONValue?) {
         guard let pick, picks[workspaceId] == pick else { return }
         picks[workspaceId]?.sent = Choice.Sent(model: model, thinking: thinking, serviceTier: pick.selection.serviceTier,
@@ -104,7 +98,7 @@ enum ComposerChoiceMemory {
     /// or change at all after it (the send, or a newer choice made elsewhere, was saved), so
     /// changes made elsewhere apply again. Returns whether it retired one.
     @discardableResult
-    static func retireIfSaved(_ workspaceId: String, agentId: String?, aiSettingsByAgent: JSONValue?) -> Bool {
+    func retireIfSaved(_ workspaceId: String, agentId: String?, aiSettingsByAgent: JSONValue?) -> Bool {
         guard let pick = picks[workspaceId], let sent = pick.sent else { return false }
         let bucket = aiSettingsByAgent?[pick.agent]
         let shown = agentId == pick.agent && bucket?["model"]?.string == sent.model
@@ -116,7 +110,7 @@ enum ComposerChoiceMemory {
         return true
     }
 
-    private static func saved(_ agentId: String?, _ aiSettingsByAgent: JSONValue?) -> JSONValue {
+    private func saved(_ agentId: String?, _ aiSettingsByAgent: JSONValue?) -> JSONValue {
         [agentId.map(JSONValue.string) ?? .null, aiSettingsByAgent ?? .null]
     }
 }

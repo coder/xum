@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/await-thenable, @typescript-eslint/no-unsafe-assignment, @typescript-eslint/require-await */
 import { describe, expect, mock, test } from "bun:test";
 import type { ToolExecutionOptions } from "ai";
+import { bridgedCallContext } from "@/node/services/xumToolBridge/bridgedCall";
 import { createWorkflowResumeTool } from "./workflow_resume";
 import { WorkflowRunAlreadyActiveError } from "@/node/services/workflows/WorkflowRunner";
 import { TestTempDir, createTestToolConfig } from "./testHelpers";
@@ -11,6 +12,8 @@ import {
 } from "@/common/utils/workflowRetryEligibility";
 import type { WorkflowRunRecord } from "@/common/types/workflow";
 import type { TaskService } from "@/node/services/taskService";
+import { TOOL_TEXT_PAGE_MAX_CHARS } from "@/common/constants/toolLimits";
+import { stripWorkflowRunRecordForModel } from "@/common/utils/workflowRunMessages";
 import type { WorkflowRunAttachedEvent } from "@/common/types/stream";
 
 const mockToolCallOptions: ToolExecutionOptions<unknown> = {
@@ -131,6 +134,79 @@ describe("workflow_resume tool", () => {
     });
   });
 
+  test.each(["completed", "interrupted"] as const)(
+    "a bridged resume owns its %s result without a second wake",
+    async (status) => {
+      using tempDir = new TestTempDir("test-workflow-resume-bridge");
+      const before = buildRun();
+      const after = buildRun({
+        status,
+        updatedAt: "2026-05-29T00:00:03.000Z",
+        events: [
+          ...before.events,
+          { sequence: 3, type: "status", at: "2026-05-29T00:00:02.000Z", status: "running" },
+          { sequence: 4, type: "status", at: "2026-05-29T00:00:03.000Z", status },
+        ],
+      });
+      const controller = new AbortController();
+      const getRun = mock(async () => after);
+      getRun.mockImplementationOnce(async () => before);
+      const workflowService = buildWorkflowService({
+        getRun,
+        resumeRun: mock(async () => {
+          if (status === "interrupted") {
+            controller.abort();
+            throw new Error("Interrupted");
+          }
+          return { runId: after.id, status, result: "resumed" };
+        }),
+      });
+      const markWorkflowRunTerminalAttentionSettled = mock(async () => undefined);
+      const started = mock(async () => undefined);
+      const bashCall = { messageId: "message", toolCallId: "bash" };
+      const emitChatEvent = mock(async () => undefined);
+      const tool = createWorkflowResumeTool({
+        ...createTestToolConfig(tempDir.path, { workspaceId: "workspace-1" }),
+        workflowService,
+        emitChatEvent,
+        taskService: { markWorkflowRunTerminalAttentionSettled } as unknown as TaskService,
+        bashVariant: "bashOnly",
+      });
+      const abortSignal = controller.signal;
+      const call = Promise.resolve(
+        tool.execute!(
+          { run_id: "wfr_resume_me" },
+          {
+            ...mockToolCallOptions,
+            abortSignal,
+            context: bridgedCallContext({
+              started,
+              bashCall,
+            }),
+          }
+        )
+      );
+      if (status === "interrupted") await expect(call).rejects.toThrow("Interrupted");
+      else await expect(call).resolves.toMatchObject({ status, result: "resumed" });
+      expect(markWorkflowRunTerminalAttentionSettled).toHaveBeenCalledWith({
+        ownerWorkspaceId: before.workspaceId,
+        runId: after.id,
+        status,
+        runUpdatedAt: after.updatedAt,
+        settledAs: "delivered",
+      });
+      expect(started).toHaveBeenCalledWith({ kind: "workflow_run", runId: "wfr_resume_me" });
+      expect(emitChatEvent).toHaveBeenCalledWith(expect.objectContaining({ bashCall }));
+      expect(workflowService.resumeRun).toHaveBeenCalledWith(
+        expect.objectContaining({
+          backgroundOnMessageQueued: false,
+          attentionPolicy: "notify_on_terminal",
+          abortSignal,
+        })
+      );
+    }
+  );
+
   test("emits a workflow run attachment before resuming", async () => {
     using tempDir = new TestTempDir("test-workflow-resume-attached");
     const run = buildRun({ id: "wfr_resume_attached" });
@@ -248,6 +324,50 @@ describe("workflow_resume tool", () => {
       mode: "resume",
       note: expect.stringContaining("already completed"),
     });
+  });
+
+  // A tool result reaches the model whole: a result past the page size is shown as its size.
+  test("returns a completed run's result past the page size as its size", async () => {
+    using tempDir = new TestTempDir("test-workflow-resume-capped");
+    const big = { rows: "x".repeat(TOOL_TEXT_PAGE_MAX_CHARS) };
+    const completedRun = buildRun({
+      status: "completed",
+      events: [
+        { sequence: 1, type: "status", at: "2026-05-29T00:00:00.000Z", status: "running" },
+        {
+          sequence: 2,
+          type: "result",
+          at: "2026-05-29T00:00:01.000Z",
+          result: { reportMarkdown: "already done", structuredOutput: big },
+        },
+        { sequence: 3, type: "status", at: "2026-05-29T00:00:01.000Z", status: "completed" },
+      ],
+    });
+    const workflowService = buildWorkflowService({ getRun: mock(async () => completedRun) });
+    const tool = createWorkflowResumeTool({
+      ...createTestToolConfig(tempDir.path, { workspaceId: "workspace-1" }),
+      trusted: true,
+      workflowService,
+    });
+
+    const result = await tool.execute!(
+      { run_id: "wfr_resume_me", run_in_background: false, mode: null },
+      mockToolCallOptions
+    );
+
+    expect(result).toMatchObject({
+      status: "completed",
+      result: {
+        omitted: true,
+        chars: JSON.stringify({ reportMarkdown: "already done", structuredOutput: big }).length,
+      },
+    });
+    // The report is still readable: task_await pages a workflow run's reportMarkdown.
+    expect((result as { result: { note: string } }).result.note).toContain(
+      'task_await(task_ids: ["wfr_resume_me"], timeout_secs: 0)'
+    );
+    const modelFacing = stripWorkflowRunRecordForModel("workflow_resume", result);
+    expect(JSON.stringify(modelFacing).length).toBeLessThan(TOOL_TEXT_PAGE_MAX_CHARS);
   });
 
   test("marks terminal attention settled when returning an already-completed run's result", async () => {

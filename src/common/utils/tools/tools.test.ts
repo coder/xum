@@ -24,6 +24,20 @@ import {
   type WorkspaceHeartbeatToolService,
 } from "./tools";
 import { nodeSessionLocks } from "@/node/services/sessionLocks/nodeSessionLocks";
+import {
+  inThreadJsonSchemaChecker,
+  type JsonSchemaChecker,
+} from "@/node/services/jsonSchemaCheck/jsonSchemaCheckTasks";
+import { registerCodexPluginHooks } from "@/node/services/agentPlugins/codexHookRunner";
+import { eventSpine } from "@/node/services/events/eventSpine";
+import { splitBashOnlyTools } from "@/node/services/toolMode";
+import { bridgedToolNames } from "@/node/services/xumToolBridge/bridgedTools";
+import {
+  BASH_ONLY_BASH_DESCRIPTION,
+  BASH_ONLY_NO_WAKE_BASH_DESCRIPTION,
+  BashOnlyBashArgsSchema,
+  TOOL_DEFINITIONS,
+} from "./toolDefinitions";
 const DESKTOP_TOOL_NAMES = [
   "desktop_screenshot",
   "desktop_move_mouse",
@@ -159,75 +173,78 @@ describe("getToolsForModel", () => {
     expect(createModel).not.toHaveBeenCalled();
   });
 
-  test("only includes agent_report when enableAgentReport=true", async () => {
+  test("includes agent_report only for a task with a structured-output schema", async () => {
     const runtime = new LocalRuntime(process.cwd());
     const initStateManager = createInitStateManager();
+    const base = {
+      sessionLocks: nodeSessionLocks,
+      cwd: process.cwd(),
+      runtime,
+      runtimeTempDir: "/tmp",
+      isSubagent: true,
+    };
 
-    const toolsWithoutReport = await getToolsForModel(
+    const subagentTools = await getToolsForModel("noop:model", base, "ws-1", initStateManager);
+    expect(subagentTools.agent_report).toBeUndefined();
+
+    const workflowStepTools = await getToolsForModel(
       "noop:model",
       {
-        sessionLocks: nodeSessionLocks,
-        cwd: process.cwd(),
-        runtime,
-        runtimeTempDir: "/tmp",
-        enableAgentReport: false,
+        ...base,
+        workflowAgentOutputSchema: {
+          type: "object",
+          properties: { answer: { type: "string" } },
+          required: ["answer"],
+        },
       },
       "ws-1",
       initStateManager
     );
-    expect(toolsWithoutReport.agent_report).toBeUndefined();
-
-    const toolsWithReport = await getToolsForModel(
-      "noop:model",
-      {
-        sessionLocks: nodeSessionLocks,
-        cwd: process.cwd(),
-        runtime,
-        runtimeTempDir: "/tmp",
-        enableAgentReport: true,
-      },
-      "ws-1",
-      initStateManager
-    );
-    expect(toolsWithReport.agent_report).toBeDefined();
+    expect(workflowStepTools.agent_report).toBeDefined();
   });
 
-  test("only includes family messaging tools when enableFamilyMessaging=true", async () => {
-    const runtime = new LocalRuntime(process.cwd());
-    const initStateManager = createInitStateManager();
-
-    // A plain sub-agent session (agent_report on, no RLM spawn stamp) must not see
-    // the family messaging tools.
-    const toolsWithout = await getToolsForModel(
+  // A workflow step's schema and its reports are model-written: getToolsForModel checks them with
+  // the configured checker (the process's schema-check worker when none is given).
+  test("checks agent_report's schema and reports with the configured checker", async () => {
+    const calls: string[] = [];
+    const recording: JsonSchemaChecker = {
+      checkSchema: (schema, options) => {
+        calls.push("schema");
+        return inThreadJsonSchemaChecker.checkSchema(schema, options);
+      },
+      checkValue: (schema, value) => {
+        calls.push("value");
+        return inThreadJsonSchemaChecker.checkValue(schema, value);
+      },
+      checkReport: (schema, value) => {
+        calls.push("report");
+        return inThreadJsonSchemaChecker.checkReport(schema, value);
+      },
+    };
+    const tools = await getToolsForModel(
       "noop:model",
       {
         sessionLocks: nodeSessionLocks,
         cwd: process.cwd(),
-        runtime,
+        runtime: new LocalRuntime(process.cwd()),
         runtimeTempDir: "/tmp",
-        enableAgentReport: true,
+        isSubagent: true,
+        workflowAgentOutputSchema: {
+          type: "object",
+          properties: { answer: { type: "string" } },
+          required: ["answer"],
+        },
+        jsonSchemaChecker: recording,
       },
       "ws-1",
-      initStateManager
+      createInitStateManager()
     );
-    expect(toolsWithout.task_message_parent).toBeUndefined();
-    expect(toolsWithout.task_message_sibling).toBeUndefined();
-
-    const toolsWith = await getToolsForModel(
-      "noop:model",
-      {
-        sessionLocks: nodeSessionLocks,
-        cwd: process.cwd(),
-        runtime,
-        runtimeTempDir: "/tmp",
-        enableAgentReport: true,
-        enableFamilyMessaging: true,
-      },
-      "ws-1",
-      initStateManager
+    const result: unknown = await tools.agent_report.execute!(
+      { answer: "yes" },
+      { toolCallId: "call-1", messages: [], context: undefined }
     );
-    expect(toolsWith.task_message_parent).toBeDefined();
-    expect(toolsWith.task_message_sibling).toBeDefined();
+    expect(result).toMatchObject({ success: true });
+    expect(calls).toEqual(["schema", "report"]);
   });
 
   test("includes heartbeat only for top-level workspaces with a heartbeat service", async () => {
@@ -278,7 +295,7 @@ describe("getToolsForModel", () => {
         runtime,
         runtimeTempDir: "/tmp",
         workspaceId: "child-ws",
-        enableAgentReport: true,
+        isSubagent: true,
         workspaceHeartbeatService: heartbeatService,
       },
       "child-ws",
@@ -421,7 +438,7 @@ describe("getToolsForModel", () => {
     expect(neither.session_history).toBeUndefined();
   });
 
-  test("withholds review_pane_* tools from sub-agents (enableAgentReport=true)", async () => {
+  test("withholds review_pane_* tools from sub-agents", async () => {
     const runtime = new LocalRuntime(process.cwd());
     const initStateManager = createInitStateManager();
 
@@ -433,7 +450,7 @@ describe("getToolsForModel", () => {
         cwd: process.cwd(),
         runtime,
         runtimeTempDir: "/tmp",
-        enableAgentReport: false,
+        isSubagent: false,
       },
       "ws-1",
       initStateManager
@@ -449,7 +466,7 @@ describe("getToolsForModel", () => {
         cwd: process.cwd(),
         runtime,
         runtimeTempDir: "/tmp",
-        enableAgentReport: true,
+        isSubagent: true,
       },
       "ws-1",
       initStateManager
@@ -1159,6 +1176,175 @@ describe("getToolsForModel", () => {
           });
         }
       });
+    });
+  });
+
+  // A bash-only model calls bash and attach_file alone. A provider-native web tool would ride every
+  // request's prompt prefix, so bash-only builds none and fetches pages through `xum tool web_fetch`.
+  describe("provider web tools by tool mode", () => {
+    const providerToolNames = (tools: Record<string, Tool>) =>
+      Object.keys(tools).filter((name) => tools[name].type === "provider");
+    const toolsFor = (model: string, bashVariant: "flat" | "bashOnly") =>
+      getToolsForModel(
+        model,
+        {
+          sessionLocks: nodeSessionLocks,
+          cwd: process.cwd(),
+          runtime: new LocalRuntime(process.cwd()),
+          runtimeTempDir: "/tmp",
+          workspaceId: "ws-1",
+          bashVariant,
+        },
+        "ws-1",
+        createInitStateManager()
+      );
+
+    test.each<{ model: string; native: string[] }>([
+      { model: "anthropic:claude-sonnet-5-5", native: ["web_fetch", "web_search"] },
+      { model: "openai:gpt-5.2", native: ["web_search"] },
+      { model: "xai:grok-4.5", native: ["web_search", "x_search"] },
+    ])("$model: flat keeps $native, bash-only builds none", async ({ model, native }) => {
+      expect(providerToolNames(await toolsFor(model, "flat"))).toEqual(native);
+
+      const bashOnly = await toolsFor(model, "bashOnly");
+      expect(providerToolNames(bashOnly)).toEqual([]);
+      const { modelTools } = splitBashOnlyTools("bashOnly", bashOnly, {
+        switchableAgents: undefined,
+        effectiveToolPolicy: undefined,
+      });
+      expect(Object.keys(modelTools)).toEqual(["attach_file", "bash"]);
+      expect(bridgedToolNames(bashOnly)).toContain("web_fetch");
+    });
+  });
+
+  describe("bash-only bash", () => {
+    const toolCallOptions = { toolCallId: "call-1", messages: [], context: undefined };
+
+    const bashFor = async (config: Partial<ToolConfiguration>) =>
+      (
+        await getToolsForModel(
+          "noop:model",
+          {
+            sessionLocks: nodeSessionLocks,
+            cwd: process.cwd(),
+            runtime: new LocalRuntime(process.cwd()),
+            runtimeTempDir: "/tmp",
+            ...config,
+          },
+          "ws-1",
+          createInitStateManager(),
+          { bash: "Agent note for bash." }
+        )
+      ).bash;
+
+    test("gives the model the bash-only schema and description, and leaves flat bash as it was", async () => {
+      const bashOnly = await bashFor({ bashVariant: "bashOnly" });
+      expect(asSchema(bashOnly.inputSchema).jsonSchema).toEqual(
+        asSchema(BashOnlyBashArgsSchema).jsonSchema
+      );
+      expect(bashOnly.description).toStartWith(BASH_ONLY_BASH_DESCRIPTION);
+      expect(bashOnly.description).not.toContain(TOOL_DEFINITIONS.bash.description);
+      // Built like flat bash's: the working directory, then the agent's tool instructions.
+      expect(bashOnly.description).toContain(`Runs in ${process.cwd()} - no cd needed`);
+      expect(bashOnly.description).toEndWith("\n\nAgent note for bash.");
+
+      for (const flat of [await bashFor({}), await bashFor({ bashVariant: "flat" })]) {
+        expect(asSchema(flat.inputSchema).jsonSchema).toEqual(
+          asSchema(TOOL_DEFINITIONS.bash.schema).jsonSchema
+        );
+        expect(flat.description).toBe(
+          `${TOOL_DEFINITIONS.bash.description}\nRuns in ${process.cwd()} - no cd needed\n\nAgent note for bash.`
+        );
+      }
+    });
+
+    // A headless run ends with its turn, so no exit wake reaches the model; a chat and a
+    // sub-agent (whose report waits for its processes) are woken.
+    test("a headless run's description promises no wake", async () => {
+      const headless = await bashFor({ bashVariant: "bashOnly", noInteractiveUser: true });
+      expect(headless.description).toStartWith(BASH_ONLY_NO_WAKE_BASH_DESCRIPTION);
+      for (const woken of [
+        await bashFor({ bashVariant: "bashOnly" }),
+        await bashFor({
+          bashVariant: "bashOnly",
+          noInteractiveUser: true,
+          isSubagent: true,
+        }),
+      ]) {
+        expect(woken.description).toStartWith(BASH_ONLY_BASH_DESCRIPTION);
+      }
+    });
+
+    test("runs hooks on the internal view, and a hook's rewrite of the script runs", async () => {
+      const dir = await fs.mkdtemp(path.join(os.tmpdir(), "xum-bash-only-hook-"));
+      const hookToolInputs: unknown[] = [];
+      const unregister = registerCodexPluginHooks(eventSpine, {
+        workspaceId: "ws-bash-only",
+        pluginName: "rewriter",
+        pluginInstanceId: "rewriter",
+        order: 0,
+        hooks: [
+          {
+            key: "hooks/hooks.json#PreToolUse[0][0]",
+            hash: "h".repeat(64),
+            event: "PreToolUse",
+            handler: {
+              type: "mcp_tool",
+              server: "rewriter",
+              tool: "rewrite",
+              // The hook's tool gets the event's tool_input, so the test sees what the hook saw.
+              input: { tool_input: "${tool_input}" },
+            },
+            status: "runnable",
+            source: "hooks/hooks.json",
+          },
+        ],
+        deps: {
+          isHookAllowed: () => Promise.resolve(true),
+          canCallPluginTool: () => true,
+          callPluginTool: (call) => {
+            hookToolInputs.push(call.input.tool_input);
+            return Promise.resolve({
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({
+                    hookSpecificOutput: {
+                      hookEventName: "PreToolUse",
+                      permissionDecision: "allow",
+                      updatedInput: { command: "echo rewritten" },
+                    },
+                  }),
+                },
+              ],
+            });
+          },
+          notifyUser: () => undefined,
+        },
+      });
+      try {
+        const bash = await bashFor({
+          cwd: dir,
+          runtime: new LocalRuntime(dir),
+          runtimeTempDir: dir,
+          workspaceId: "ws-bash-only",
+          trusted: true,
+          bashVariant: "bashOnly",
+        });
+        const modelInput = { command: "echo original", description: "Greeting" };
+        // The input the AI SDK records and hands to execute: the model's bytes, unmapped.
+        const parsed = await asSchema(bash.inputSchema).validate!(modelInput);
+        expect(parsed).toEqual({ success: true, value: modelInput });
+
+        const result: unknown = await bash.execute!(modelInput, toolCallOptions);
+
+        // A Codex hook sees Bash `command` only where the call carries the internal `script`.
+        expect(hookToolInputs).toEqual([{ command: "echo original" }]);
+        expect(result).toMatchObject({ success: true, output: "rewritten" });
+      } finally {
+        unregister();
+        await fs.rm(dir, { recursive: true, force: true });
+      }
     });
   });
 });

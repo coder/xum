@@ -117,6 +117,9 @@ export const CODEX_OAUTH_ALLOWED_MODELS = new Set<string>([
   // api_key_not_found.
   "gpt-6.2-astra",
   "gpt-6.2-sol",
+  // GPT-6.3 Astra (December 11, 2026): the `astra` alias points at it and the Codex
+  // catalog lists it (see the context-window overrides below).
+  "gpt-6.3-astra",
 ]);
 
 /**
@@ -141,6 +144,8 @@ const CODEX_OAUTH_CONTEXT_WINDOW_OVERRIDES: Record<string, number> = {
   // earlier; replace them with the catalog's values once its rows land.
   "gpt-6.2-astra": 272_000,
   "gpt-6.2-sol": 272_000,
+  // GPT-6.3 Astra: https://github.com/openai/codex/blob/219674a394f68f29af6b2a10225c5bd176c9b74c/codex-rs/models-manager/models.json
+  "gpt-6.3-astra": 272_000,
 };
 
 function normalizeCodexOauthModelId(modelId: string): string {

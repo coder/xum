@@ -14,6 +14,7 @@ import { useLiveAPI } from "@/browser/contexts/API";
 import { useProvidersConfig } from "@/browser/hooks/useProvidersConfig";
 import {
   CODER_CANONICAL_ROUTE_ORIGINS,
+  canRouteCoderOrigin,
   type CoderCanonicalRouteOrigin,
   type CoderCanonicalRoutes as CoderCanonicalRoutesMap,
   type CoderGatewayProvider,
@@ -31,7 +32,7 @@ const DEFAULT_LABELS: Record<CoderCanonicalRouteOrigin, string> = {
 };
 
 /**
- * Settings card mapping each canonical provider to the same-type AI Gateway
+ * Settings card mapping each canonical provider to the AI Gateway
  * instance that serves its native models when route priority picks Coder.
  */
 export function CoderCanonicalRoutes() {
@@ -121,7 +122,7 @@ export function CoderCanonicalRoutes() {
 
       {CODER_CANONICAL_ROUTE_ORIGINS.map((origin) => {
         const mapped = routes[origin];
-        const options = instances.filter((instance) => instance.type === origin);
+        const options = instances.filter((instance) => canRouteCoderOrigin(origin, instance));
         const mappingIsStale =
           mapped != null && !options.some((instance) => instance.name === mapped);
         return (

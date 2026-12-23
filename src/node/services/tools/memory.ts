@@ -251,14 +251,6 @@ export async function executeMemoryCommand(
   // reading it adds no branch here.
   options?: MemoryWriteOptions & {
     /**
-     * Staged refine mutations only (r55 deletes, r58 inserts): staging-time
-     * fingerprint of the mutation target, re-verified by MemoryService
-     * INSIDE its target mutation lock immediately before the write. Deletes
-     * have no command-level conflict semantics; inserts carry a numeric line
-     * position with no content anchor. Ignored by every other command.
-     */
-    expectedTargetFingerprint?: string;
-    /**
      * Caller-teardown guard (r59): re-checked by MemoryService INSIDE its
      * target mutation lock immediately before the first durable write, so a
      * mutation detached by a cancelled consolidation pass cannot commit (or
@@ -346,7 +338,6 @@ export async function executeMemoryCommand(
             input.insert_text,
             "agent",
             toolCallId,
-            options?.expectedTargetFingerprint,
             options?.abortSignal,
             writeOptions
           ))
@@ -363,7 +354,6 @@ export async function executeMemoryCommand(
             input.path,
             "agent",
             toolCallId,
-            options?.expectedTargetFingerprint,
             options?.abortSignal,
             options
           ))

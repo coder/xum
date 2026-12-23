@@ -2,6 +2,7 @@ import type { RuntimeConfig, RuntimeMode } from "@/common/types/runtime";
 import type { RuntimeStatusEvent as StreamRuntimeStatusEvent } from "@/common/types/stream";
 import type { Result } from "@/common/types/result";
 import type { HolderEvidence } from "@/node/utils/concurrency/processLiveness";
+import type { ProcessGroupMembers } from "@/node/utils/processGroup";
 import type {
   AgentSandboxPolicy,
   AgentSandboxPolicyInput,
@@ -69,6 +70,11 @@ export interface ExecOptions {
    */
   hostEnv?: "inherit" | "minimal";
   /**
+   * Host variables the command must not inherit (the instance API token in bash with the
+   * `xum tool` bridge). Only host-local runtimes read the host environment.
+   */
+  unsetHostEnv?: readonly string[];
+  /**
    * Timeout in seconds.
    *
    * When provided, prevents zombie processes by ensuring spawned processes are killed.
@@ -116,11 +122,39 @@ export interface ExecOptions {
    * that process ends. `release` may run more than once.
    */
   keepSandboxNetwork?: (release: () => void) => void;
+  /**
+   * Leaves the processes the command's shell starts in its process group (`sleep 2 &`) running
+   * after the shell exits, as a terminal does, and returns ExecStream.processGroup to wait for
+   * them. An abort kills the group until it drains, and the sandbox's network allow list lasts
+   * until then. Host-local Unix runtimes only; others ignore it and kill the group at the exit.
+   */
+  keepProcessGroup?: boolean;
+}
+
+/** The process group of a command run with ExecOptions.keepProcessGroup. */
+export interface ExecProcessGroup {
+  /** The group ID: the shell's PID (exec spawns the shell detached). */
+  readonly pgid: number;
+  /** Resolves once the shell exited and no live process is left in its group. Never rejects. */
+  readonly drained: Promise<void>;
+  /** Whether the last check found the group drained. */
+  isDrained(): boolean;
+  /** Up to `limit` of the group's live processes, and their count. */
+  members(limit: number): Promise<ProcessGroupMembers>;
 }
 
 export type BackgroundMonitorProbeResult<T> =
   | { success: true; value: T }
   | { success: false; error: string };
+
+/** Host-local evidence of a child process, and how it ended once it exited. */
+export interface LocalChildProcess extends HolderEvidence {
+  /**
+   * Set when the child exits: the signal that ended it, else null. A local exec reports a signal
+   * death as exit code 0, so a migrated handle's exitedBySignal reads the signal here.
+   */
+  exitSignal?: NodeJS.Signals | null;
+}
 
 /**
  * Handle to a background process.
@@ -133,7 +167,7 @@ export interface BackgroundHandle {
   /** Output directory containing output.log, meta.json, exit_code */
   readonly outputDir: string;
   /** Host-local process evidence retained after exit. */
-  readonly localProcess?: HolderEvidence;
+  readonly localProcess?: LocalChildProcess;
 
   /**
    * Get the exit code if the process has exited.
@@ -144,6 +178,12 @@ export interface BackgroundHandle {
 
   /** Strict exit-code probe used only by monitor polling. */
   getExitCodeForMonitor?(): Promise<BackgroundMonitorProbeResult<number | null>>;
+
+  /**
+   * After exit: whether the handle has evidence that a signal ended the process, whatever exit
+   * code it recorded. False without evidence, including when the evidence cannot be read.
+   */
+  exitedBySignal(): Promise<boolean>;
 
   /**
    * Terminate the process (SIGTERM → wait → SIGKILL).
@@ -207,7 +247,7 @@ export interface BackgroundOutputRead {
  */
 export interface ExecStream {
   /** Host-local child identity for later migration and liveness checks. */
-  localProcess?: HolderEvidence;
+  localProcess?: LocalChildProcess;
   /** Standard output stream */
   stdout: ReadableStream<Uint8Array>;
   /** Standard error stream */
@@ -223,6 +263,8 @@ export interface ExecStream {
    * command exited. `failed` allows a short bounded wait for the system log.
    */
   sandboxDenials?: (failed: boolean) => Promise<string[]>;
+  /** Set for a command run with ExecOptions.keepProcessGroup on a runtime that keeps it. */
+  processGroup?: ExecProcessGroup;
 }
 
 /**

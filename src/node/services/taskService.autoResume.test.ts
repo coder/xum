@@ -1,6 +1,5 @@
 import * as path from "path";
 import { describe, test, expect, mock, spyOn, beforeEach, afterEach } from "bun:test";
-import { sandboxHostService } from "@/node/services/sandbox/sandboxHostService";
 import { ForegroundWaitBackgroundedError } from "@/node/services/taskService";
 import { WorkflowRunStore } from "@/node/services/workflows/WorkflowRunStore";
 import { recordAgentWorkflowRunReference } from "@/node/services/agentWorkflowRunReferences";
@@ -2031,7 +2030,12 @@ describe("TaskService", () => {
         "getLiveWorkspaceTurnRegistration"
       ).mockImplementation((workspaceId) =>
         delegated && workspaceId === parentWorkspaceId
-          ? { handleId: "wst_parent", ownerWorkspaceId: "grandparent", accepted: true }
+          ? {
+              handleId: "wst_parent",
+              ownerWorkspaceId: "grandparent",
+              accepted: true,
+              createdAt: "2026-01-01T00:00:00.000Z",
+            }
           : undefined
       );
 
@@ -2228,221 +2232,6 @@ describe("TaskService", () => {
     expect(resumeStream).not.toHaveBeenCalled();
   });
 
-  // Track 2 r5: mux.events() in the parent's persistent sandbox mount depends on
-  // finalizeAgentTaskReport invoking the sandbox host hook — without it, spawned-task
-  // completions never reach the guest queue in production.
-  test("terminal report posts a task-terminal event to the parent's sandbox mount", async () => {
-    const config = await createTestConfig(rootDir);
-
-    const projectPath = path.join(rootDir, "repo");
-    const parentWorkspaceId = "parent-sandbox-evt";
-    const childTaskId = "task-sandbox-evt";
-
-    await saveWorkspaces(
-      config,
-      projectPath,
-      [
-        projectWorkspace(projectPath, "parent", parentWorkspaceId, {
-          aiSettings: { model: "openai:gpt-5.2", thinkingLevel: "medium" },
-        }),
-        projectWorkspace(projectPath, "child-task", childTaskId, {
-          name: "agent_explore_child",
-          parentWorkspaceId,
-          agentType: "explore",
-          taskStatus: "running",
-          taskModelString: "openai:gpt-5.2",
-          taskThinkingLevel: "medium",
-        }),
-      ],
-      testTaskSettings()
-    );
-
-    const { aiService } = createAIServiceMocks(config);
-    const { workspaceService } = createWorkspaceServiceMocks();
-    const { taskService } = createTaskServiceHarness(config, { aiService, workspaceService });
-
-    // Real impl runs (no live mount for this scope => harmless no-op); calls are recorded.
-    const postSpy = spyOn(sandboxHostService, "postTaskTerminalEvent");
-    try {
-      await streamEnd(taskService, {
-        type: "stream-end",
-        workspaceId: childTaskId,
-        messageId: "assistant-child-output",
-        metadata: { model: "openai:gpt-5.2", finishReason: "stop" },
-        parts: [
-          {
-            type: "dynamic-tool",
-            toolCallId: "agent-report-call-1",
-            toolName: "agent_report",
-            input: { reportMarkdown: "Spawned child done", title: "Result" },
-            state: "output-available",
-            output: {
-              success: true,
-              report: { reportMarkdown: "Spawned child done", title: "Result" },
-            },
-          },
-          // The terminal report requires a final assistant text response
-          // (resolveFinalAgentReportArgs derives reportMarkdown from it).
-          { type: "text", text: "Spawned child done" },
-        ],
-      });
-
-      expect(postSpy).toHaveBeenCalledTimes(1);
-      expect(postSpy).toHaveBeenCalledWith(parentWorkspaceId, {
-        taskId: childTaskId,
-        status: "completed",
-        reportMarkdown: "Spawned child done",
-        // Clean child context: the queued event is delivered as-is.
-        carriesProjectSkillContent: false,
-      });
-    } finally {
-      postSpy.mockRestore();
-    }
-  });
-
-  test("terminal report carries the child's project skill provenance into the task-terminal event", async () => {
-    // The kernel queue is another channel for the report: a drain by a routed
-    // turn without trust must be able to withhold it (SandboxMount).
-    const config = await createTestConfig(rootDir);
-
-    const projectPath = path.join(rootDir, "repo");
-    const parentWorkspaceId = "parent-sandbox-evt-prov";
-    const childTaskId = "task-sandbox-evt-prov";
-
-    await saveWorkspaces(
-      config,
-      projectPath,
-      [
-        projectWorkspace(projectPath, "parent", parentWorkspaceId, {
-          aiSettings: { model: "openai:gpt-5.2", thinkingLevel: "medium" },
-        }),
-        projectWorkspace(projectPath, "child-task", childTaskId, {
-          name: "agent_explore_child",
-          parentWorkspaceId,
-          agentType: "explore",
-          taskStatus: "running",
-          taskModelString: "openai:gpt-5.2",
-          taskThinkingLevel: "medium",
-        }),
-      ],
-      testTaskSettings()
-    );
-
-    const { aiService } = createAIServiceMocks(config);
-    const { workspaceService } = createWorkspaceServiceMocks();
-    const { taskService, historyService } = createTaskServiceHarness(config, {
-      aiService,
-      workspaceService,
-    });
-    await historyService.appendToHistory(
-      childTaskId,
-      createMuxMessage("snap-project", "user", "PROJECT SKILL BODY", {
-        timestamp: Date.now(),
-        synthetic: true,
-        agentSkillSnapshot: { skillName: "done", scope: "project", sha256: "s" },
-      })
-    );
-
-    const postSpy = spyOn(sandboxHostService, "postTaskTerminalEvent");
-    try {
-      await streamEnd(taskService, {
-        type: "stream-end",
-        workspaceId: childTaskId,
-        messageId: "assistant-child-output",
-        metadata: { model: "openai:gpt-5.2", finishReason: "stop" },
-        parts: [
-          {
-            type: "dynamic-tool",
-            toolCallId: "agent-report-call-1",
-            toolName: "agent_report",
-            input: { reportMarkdown: "Distilled from the skill", title: "Result" },
-            state: "output-available",
-            output: {
-              success: true,
-              report: { reportMarkdown: "Distilled from the skill", title: "Result" },
-            },
-          },
-          { type: "text", text: "Distilled from the skill" },
-        ],
-      });
-
-      expect(postSpy).toHaveBeenCalledTimes(1);
-      expect(postSpy.mock.calls[0]?.[1]).toMatchObject({
-        taskId: childTaskId,
-        carriesProjectSkillContent: true,
-      });
-    } finally {
-      postSpy.mockRestore();
-    }
-  });
-
-  test("foreground waiter suppresses the sandbox task-terminal event", async () => {
-    const config = await createTestConfig(rootDir);
-
-    const projectPath = path.join(rootDir, "repo");
-    const parentWorkspaceId = "parent-sandbox-fg";
-    const childTaskId = "task-sandbox-fg";
-
-    await saveWorkspaces(
-      config,
-      projectPath,
-      [
-        projectWorkspace(projectPath, "parent", parentWorkspaceId, {
-          aiSettings: { model: "openai:gpt-5.2", thinkingLevel: "medium" },
-        }),
-        projectWorkspace(projectPath, "child-task", childTaskId, {
-          name: "agent_explore_child",
-          parentWorkspaceId,
-          agentType: "explore",
-          taskStatus: "running",
-          taskModelString: "openai:gpt-5.2",
-          taskThinkingLevel: "medium",
-        }),
-      ],
-      testTaskSettings()
-    );
-
-    const { aiService } = createAIServiceMocks(config);
-    const { workspaceService } = createWorkspaceServiceMocks();
-    const { taskService } = createTaskServiceHarness(config, { aiService, workspaceService });
-
-    const postSpy = spyOn(sandboxHostService, "postTaskTerminalEvent");
-    try {
-      // Blocking consumption (mux.task / task_await) already delivers the report
-      // directly; the guest queue must not double-deliver it.
-      const waitPromise = taskService.waitForAgentReport(childTaskId, {
-        requestingWorkspaceId: parentWorkspaceId,
-      });
-
-      await streamEnd(taskService, {
-        type: "stream-end",
-        workspaceId: childTaskId,
-        messageId: "assistant-child-output",
-        metadata: { model: "openai:gpt-5.2", finishReason: "stop" },
-        parts: [
-          {
-            type: "dynamic-tool",
-            toolCallId: "agent-report-call-1",
-            toolName: "agent_report",
-            input: { reportMarkdown: "Awaited child done", title: "Result" },
-            state: "output-available",
-            output: {
-              success: true,
-              report: { reportMarkdown: "Awaited child done", title: "Result" },
-            },
-          },
-          { type: "text", text: "Awaited child done" },
-        ],
-      });
-
-      const report = await waitPromise;
-      expect(report.reportMarkdown).toBe("Awaited child done");
-      expect(postSpy).not.toHaveBeenCalled();
-    } finally {
-      postSpy.mockRestore();
-    }
-  });
-
   test("waitForAgentReport surfaces the child's report-time AI settings", async () => {
     const config = await createTestConfig(rootDir);
 
@@ -2451,7 +2240,7 @@ describe("TaskService", () => {
     const childTaskId = "task-report-settings";
 
     // The persisted settings at report time differ from any launch-time snapshot a
-    // caller may hold (e.g. after a plan-to-exec handoff rewrote them).
+    // caller may hold (e.g. after the user changed the child's model).
     await saveWorkspaces(
       config,
       projectPath,

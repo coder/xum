@@ -2,7 +2,8 @@ import type { ProjectConfig, Workspace } from "@/common/types/project";
 
 /**
  * Shared tasks borrow their nearest non-shared ancestor's checkout, so their path follows the
- * owner's current path. taskTrunkBranch keeps its spawn-time value because a workspace rename does
+ * owner's current path. A task(kind: "workspace") target with isolation "none" has no parent and
+ * borrows from its creator. taskTrunkBranch keeps its spawn-time value because a workspace rename does
  * not always rename the branch (SSH moves only the directory). Returns whether any path changed so
  * load can persist the repair for older builds.
  */
@@ -19,7 +20,7 @@ export function deriveSharedTaskCheckouts(projects: Map<string, ProjectConfig>):
   let changed = false;
   for (const projectConfig of projects.values()) {
     for (const workspace of projectConfig.workspaces) {
-      if (workspace.taskIsolation !== "none" || !workspace.parentWorkspaceId) {
+      if (workspace.taskIsolation !== "none" || checkoutLenderId(workspace) == null) {
         continue;
       }
       const ownerPath = findCheckoutOwner(workspace, workspacesById)?.path;
@@ -41,7 +42,7 @@ function findCheckoutOwner(
   const visited = new Set<Workspace>([workspace]);
   let current = workspace;
   while (current.taskIsolation === "none") {
-    const parentId = current.parentWorkspaceId;
+    const parentId = checkoutLenderId(current);
     const parent = parentId ? workspacesById.get(parentId) : undefined;
     if (!parent || visited.has(parent)) {
       return undefined;
@@ -50,4 +51,79 @@ function findCheckoutOwner(
     current = parent;
   }
   return current;
+}
+
+function checkoutLenderId(workspace: Workspace): string | undefined {
+  return workspace.parentWorkspaceId ?? workspace.creatorWorkspaceId;
+}
+
+/**
+ * The task(kind: "workspace") targets that work in this workspace's checkout (isolation "none"
+ * without a parent), archived ones included: an archived target unarchives into that checkout. A
+ * target borrows from every workspace on its creator chain up to the checkout's owner, never by
+ * path: workspaces on two SSH hosts can share a remote path. A shared creator on that chain lends
+ * too, since removing it would cut the target's link to the owner (deriveSharedTaskCheckouts could
+ * no longer follow the owner's renames). Sub-agents and side chats are left out, since their
+ * parent's removal and archive cover them (the descendant refusal and cascade, and the side-chat
+ * discard).
+ */
+export function listCheckoutBorrowers(
+  projects: Map<string, ProjectConfig>,
+  workspaceId: string
+): Workspace[] {
+  const workspaces = [...projects.values()].flatMap((project) => project.workspaces);
+  const workspacesById = new Map(
+    workspaces.flatMap((workspace) => (workspace.id ? [[workspace.id, workspace] as const] : []))
+  );
+  return workspaces.filter(
+    (workspace) =>
+      isSharedTarget(workspace) && checkoutLenderIds(workspace, workspacesById).has(workspaceId)
+  );
+}
+
+/** A task(kind: "workspace") target with isolation "none": shared, but not a sub-agent or side chat. */
+function isSharedTarget(workspace: Workspace): boolean {
+  return (
+    workspace.taskIsolation === "none" &&
+    workspace.parentWorkspaceId == null &&
+    workspace.sideChatParentWorkspaceId == null
+  );
+}
+
+/**
+ * The workspace that owns a shared target's checkout, through any shared creators (`owner` absent
+ * when that workspace is gone). Undefined for any workspace that is not a shared target.
+ */
+export function sharedCheckoutOwner(
+  projects: Map<string, ProjectConfig>,
+  workspaceId: string
+): { owner?: Workspace } | undefined {
+  const workspacesById = new Map(
+    [...projects.values()].flatMap((project) =>
+      project.workspaces.flatMap((workspace) =>
+        workspace.id ? [[workspace.id, workspace] as const] : []
+      )
+    )
+  );
+  const target = workspacesById.get(workspaceId);
+  if (target == null || !isSharedTarget(target)) return undefined;
+  const owner = findCheckoutOwner(target, workspacesById);
+  return owner == null ? {} : { owner };
+}
+
+/** Every workspace a shared workspace's checkout comes through, up to and including its owner. */
+function checkoutLenderIds(
+  workspace: Workspace,
+  workspacesById: Map<string, Workspace>
+): Set<string> {
+  const lenderIds = new Set<string>();
+  let current = workspace;
+  while (current.taskIsolation === "none") {
+    const lenderId = checkoutLenderId(current);
+    const lender = lenderId ? workspacesById.get(lenderId) : undefined;
+    if (lender?.id == null || lenderIds.has(lender.id)) break;
+    lenderIds.add(lender.id);
+    current = lender;
+  }
+  return lenderIds;
 }

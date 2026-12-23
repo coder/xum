@@ -8,6 +8,7 @@ import type { CompactionReplacementCapture } from "../compactionCancellation";
 import type { RoutedConsentRejection } from "../agentSession";
 import type { GoalSyntheticMessageKind, TaskTurnKind } from "@/constants/goals";
 import type { AutoModelRoutingRecord } from "@/common/types/autoModelRouting";
+import type { StreamTurnOrigin } from "../turnRequestBuilder";
 
 /** The original session object is the identity receipt; never clone it across an awaited hook. */
 export interface StreamContextSnapshot {
@@ -38,6 +39,8 @@ export interface StreamContextSnapshot {
    * stream's project content and inherits the obligation to re-verify trust.
    */
   routedConsentRejection?: RoutedConsentRejection;
+  /** Who sent the stream's turn: its continuations run as it did (streamContinuationMuxMetadata). */
+  turnOrigin?: StreamTurnOrigin;
   /** AgentSession.autoRetryStops when this stream started: a Stop since then arms no retry. */
   admissionAutoRetryStops?: number;
 }

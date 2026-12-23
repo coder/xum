@@ -5,6 +5,8 @@ import * as path from "path";
 
 import { setTodosForSessionDir } from "@/node/services/tools/todo";
 
+import { toolMention } from "@/common/utils/tools/toolMention";
+
 import { TodoListReminderSource } from "./TodoListReminderSource";
 import { nodeSessionFiles } from "@/node/services/sessionFiles/nodeSessionFiles";
 import { nodeSessionLocks } from "@/node/services/sessionLocks/nodeSessionLocks";
@@ -60,6 +62,32 @@ describe("TodoListReminderSource", () => {
     const fifteenth = await source.poll({ toolName: "bash", toolSucceeded: true, now: 14 });
     expect(fifteenth.length).toBe(1);
     expect(fifteenth[0].content).toContain("15 tool calls");
+  });
+
+  test("shows what an open item waits on, and nothing for a completed one", async () => {
+    await setTodosForSessionDir(
+      workspaceId,
+      workspaceSessionDir,
+      [
+        { content: "Fixed the test", status: "completed", waitingOn: "CI" },
+        { content: "Merge the PR", status: "pending", waitingOn: "  the merge queue " },
+        { content: "Report the result", status: "pending", waitingOn: "  " },
+      ],
+      nodeSessionLocks,
+      nodeSessionFiles
+    );
+    const source = new TodoListReminderSource({
+      sessionFiles: nodeSessionFiles,
+      workspaceSessionDir,
+    });
+    for (let i = 0; i < 4; i += 1) {
+      await source.poll({ toolName: "bash", toolSucceeded: true, now: i });
+    }
+
+    const [reminder] = await source.poll({ toolName: "bash", toolSucceeded: true, now: 4 });
+    expect(reminder.content).toContain(
+      "- [x] Fixed the test\n- [ ] Merge the PR (waiting on the merge queue)\n- [ ] Report the result\n"
+    );
   });
 
   test("resets after successful todo_write", async () => {
@@ -127,5 +155,23 @@ describe("TodoListReminderSource", () => {
       const notifications = await source.poll({ toolName: "bash", toolSucceeded: true, now: i });
       expect(notifications).toEqual([]);
     }
+  });
+  // Bash-only: the model runs todo_write as a `xum tool` command.
+  test("a bash-only reminder names the xum tool command", async () => {
+    const reminderOf = async (bashOnly: boolean) => {
+      const source = new TodoListReminderSource({
+        sessionFiles: nodeSessionFiles,
+        workspaceSessionDir,
+        bashOnly,
+      });
+      let content = "";
+      for (let i = 0; i < 5; i += 1) {
+        const notifications = await source.poll({ toolName: "bash", toolSucceeded: true, now: i });
+        content = notifications[0]?.content ?? content;
+      }
+      return content;
+    };
+    expect(await reminderOf(true)).toContain(toolMention("todo_write", true));
+    expect(await reminderOf(false)).not.toContain(toolMention("todo_write", true));
   });
 });

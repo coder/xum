@@ -542,6 +542,120 @@ describe("LocalBaseRuntime.exec timeout", () => {
   });
 });
 
+describe.skipIf(process.platform === "win32")("LocalBaseRuntime.exec keepProcessGroup", () => {
+  function groupAlive(pgid: number): boolean {
+    try {
+      process.kill(-pgid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  it("keeps the shell's group running past its exit, until its last process exits", async () => {
+    const stream = await new TestLocalRuntime().exec("sleep 0.5 &", {
+      cwd: os.tmpdir(),
+      keepProcessGroup: true,
+    });
+    const output = Promise.all([
+      readStreamAsString(stream.stdout),
+      readStreamAsString(stream.stderr),
+    ]);
+
+    expect(await stream.exitCode).toBe(0);
+    const group = stream.processGroup;
+    if (group == null) throw new Error("Expected the shell's process group");
+    expect(group.pgid).toBe(stream.localProcess!.pid);
+    expect(groupAlive(group.pgid)).toBe(true);
+    expect(group.isDrained()).toBe(false);
+    expect((await group.members(5)).listed.map((member) => member.name)).toEqual(["sleep"]);
+    await group.drained;
+    expect(group.isDrained()).toBe(true);
+    expect(groupAlive(group.pgid)).toBe(false);
+    await output;
+  });
+
+  it("kills the group on an abort after the shell's exit", async () => {
+    const controller = new AbortController();
+    const stream = await new TestLocalRuntime().exec("sleep 30 >/dev/null 2>&1 &", {
+      cwd: os.tmpdir(),
+      keepProcessGroup: true,
+      abortSignal: controller.signal,
+    });
+
+    expect(await stream.exitCode).toBe(0);
+    const group = stream.processGroup;
+    if (group == null) throw new Error("Expected the shell's process group");
+    expect(groupAlive(group.pgid)).toBe(true);
+    controller.abort();
+    await group.drained;
+    expect(groupAlive(group.pgid)).toBe(false);
+  });
+
+  it("kills the group at its deadline after the shell's exit", async () => {
+    const stream = await new TestLocalRuntime().exec("sleep 30 >/dev/null 2>&1 &", {
+      cwd: os.tmpdir(),
+      keepProcessGroup: true,
+      timeout: 0.5,
+    });
+
+    expect(await stream.exitCode).toBe(0);
+    const group = stream.processGroup;
+    if (group == null) throw new Error("Expected the shell's process group");
+    expect(groupAlive(group.pgid)).toBe(true);
+    const deadline = Date.now() + 5_000;
+    while (groupAlive(group.pgid) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    expect(groupAlive(group.pgid)).toBe(false);
+  }, 10_000);
+
+  // The sandbox's network allow list lasts as long as the processes it lets out.
+  it("ends the sandbox's network allow list when the group drains, not at the shell's exit", async () => {
+    const dispose = mock(() => undefined);
+    const wrap = spyOn(macosSandbox, "wrapForAgentSandbox").mockImplementation(
+      (_projectPath, _cwd, script, options) =>
+        Promise.resolve({
+          command: options.bashPath,
+          args: ["-c", script],
+          env: {},
+          commandId: "c",
+          dispose,
+        })
+    );
+    try {
+      const stream = await new TestLocalRuntime().exec("sleep 0.5 >/dev/null 2>&1 &", {
+        cwd: os.tmpdir(),
+        keepProcessGroup: true,
+      });
+
+      expect(await stream.exitCode).toBe(0);
+      expect(dispose).not.toHaveBeenCalled();
+      await stream.processGroup?.drained;
+      expect(dispose).toHaveBeenCalledTimes(1);
+    } finally {
+      wrap.mockRestore();
+    }
+  });
+
+  // Calibration: every other exec kills the group when its shell exits.
+  it("without it, kills the group at the shell's exit", async () => {
+    const stream = await new TestLocalRuntime().exec("sleep 30 >/dev/null 2>&1 &", {
+      cwd: os.tmpdir(),
+    });
+
+    expect(await stream.exitCode).toBe(0);
+    expect(stream.processGroup).toBeUndefined();
+    // The killed process may stay a zombie for a moment, and a signal to a zombie succeeds.
+    const pgid = stream.localProcess!.pid;
+    const deadline = Date.now() + 2000;
+    while (groupAlive(pgid) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(groupAlive(pgid)).toBe(false);
+  });
+});
+
 describe("LocalBaseRuntime.writeFile when the write fails", () => {
   // Longer than a name may be (255 bytes on Linux and macOS).
   const tooLong = "n".repeat(300);
@@ -573,5 +687,79 @@ describe("LocalBaseRuntime.writeFile when the write fails", () => {
     } finally {
       await fs.rm(root, { recursive: true, force: true });
     }
+  });
+});
+
+// A backslash is an ordinary name character on POSIX; Windows reads it as a separator.
+describe.skipIf(process.platform === "win32")("LocalBaseRuntime.writeFile through symlinks", () => {
+  async function withRoot(run: (root: string) => Promise<void>): Promise<void> {
+    const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "local-write-link-")));
+    try {
+      await run(root);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  }
+
+  it("writes the file a backslash names, not the one its slash spelling names", async () => {
+    await withRoot(async (root) => {
+      await fs.mkdir(path.join(root, "a"));
+      await fs.writeFile(path.join(root, "a", "b.txt"), "other");
+      await fs.writeFile(path.join(root, "a\\b.txt"), "old");
+
+      await writeFileString(new LocalRuntime(root), path.join(root, "a\\b.txt"), "new");
+
+      expect({
+        named: await fs.readFile(path.join(root, "a\\b.txt"), "utf8"),
+        slashSpelling: await fs.readFile(path.join(root, "a", "b.txt"), "utf8"),
+      }).toEqual({ named: "new", slashSpelling: "other" });
+    });
+  });
+
+  it("writes the end of a link chain through backslash names and keeps the links and mode", async () => {
+    await withRoot(async (root) => {
+      await fs.mkdir(path.join(root, "a"));
+      await fs.writeFile(path.join(root, "a", "b.txt"), "other");
+      await fs.writeFile(path.join(root, "a\\b.txt"), "old");
+      // Set after creation: a mode given to writeFile is masked by the umask.
+      await fs.chmod(path.join(root, "a\\b.txt"), 0o750);
+      await fs.symlink("a\\b.txt", path.join(root, "l\\2"));
+      await fs.symlink(path.join(root, "l\\2"), path.join(root, "l\\1"));
+
+      await writeFileString(new LocalRuntime(root), path.join(root, "l\\1"), "new");
+
+      expect({
+        links: [
+          await fs.readlink(path.join(root, "l\\1")),
+          await fs.readlink(path.join(root, "l\\2")),
+        ],
+        target: await fs.readFile(path.join(root, "a\\b.txt"), "utf8"),
+        mode: (await fs.stat(path.join(root, "a\\b.txt"))).mode & 0o777,
+        slashSpelling: await fs.readFile(path.join(root, "a", "b.txt"), "utf8"),
+      }).toEqual({
+        links: [path.join(root, "l\\2"), "a\\b.txt"],
+        target: "new",
+        mode: 0o750,
+        slashSpelling: "other",
+      });
+    });
+  });
+
+  it("resolves a link's .. after the symlinked folder it sits in, as the kernel does", async () => {
+    await withRoot(async (root) => {
+      // root/via -> real/sub, and real/sub/up -> ../target.txt, which is real/target.txt.
+      await fs.mkdir(path.join(root, "real", "sub"), { recursive: true });
+      await fs.writeFile(path.join(root, "real", "target.txt"), "old");
+      await fs.symlink(path.join(root, "real", "sub"), path.join(root, "via"));
+      await fs.symlink("../target.txt", path.join(root, "real", "sub", "up"));
+
+      await writeFileString(new LocalRuntime(root), path.join(root, "via", "up"), "new");
+
+      expect({
+        up: (await fs.lstat(path.join(root, "real", "sub", "up"))).isSymbolicLink(),
+        target: await fs.readFile(path.join(root, "real", "target.txt"), "utf8"),
+        entries: (await fs.readdir(root)).sort(),
+      }).toEqual({ up: true, target: "new", entries: ["real", "via"] });
+    });
   });
 });

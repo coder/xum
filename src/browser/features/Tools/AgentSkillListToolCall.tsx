@@ -95,10 +95,9 @@ export type SkillListView =
 /**
  * Normalize a persisted tool result into a render view. Unwraps the SDK JSON
  * container first, then detects both the thrown `{ success: false, error }` shape
- * and the nested `{ error }` shape that code_execution/PTC reconstructs (no
- * `success` flag), then validates the success payload — filtering any malformed
- * skill rows. Returns `none` for pending / unrecognized output so the card
- * degrades gracefully instead of throwing.
+ * and a bare `{ error }` with no `success` flag, then validates the success
+ * payload — filtering any malformed skill rows. Returns `none` for pending /
+ * unrecognized output so the card degrades gracefully instead of throwing.
  */
 export function toSkillListView(result: unknown): SkillListView {
   const unwrapped = unwrapResult(result);

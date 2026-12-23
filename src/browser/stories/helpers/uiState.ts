@@ -3,6 +3,7 @@ import type { FrontendWorkspaceMetadata } from "@/common/types/workspace";
 import {
   SELECTED_WORKSPACE_KEY,
   EXPANDED_PROJECTS_KEY,
+  EXPANDED_SUB_AGENTS_KEY,
   LEFT_SIDEBAR_COLLAPSED_KEY,
   getRightSidebarCollapsedKey,
   getInputKey,
@@ -30,6 +31,14 @@ export function setWorkspaceInput(workspaceId: string, text: string): void {
 /** Expand projects in the sidebar */
 export function expandProjects(projectPaths: string[]): void {
   localStorage.setItem(EXPANDED_PROJECTS_KEY, JSON.stringify(projectPaths));
+}
+
+/** Open the arrow of these sidebar rows; every other row starts folded. */
+export function unfoldSubAgents(...workspaceIds: string[]): void {
+  localStorage.setItem(
+    EXPANDED_SUB_AGENTS_KEY,
+    JSON.stringify(Object.fromEntries(workspaceIds.map((id) => [id, true])))
+  );
 }
 
 /**

@@ -2,6 +2,7 @@ import CryptoKit
 import ImageIO
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 // MARK: - Slash menu
 
@@ -51,17 +52,51 @@ struct SlashMenu: View {
     }
 }
 
+private struct ComposerSuggestions<MenuContent: View>: ViewModifier {
+    let focused: Bool
+    let text: String
+    @ViewBuilder let menu: () -> MenuContent
+    @State private var dismissed = false
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: text) { dismissed = false }
+            .onChange(of: focused) { if !focused { dismissed = true } }
+            .overlay(alignment: .top) {
+                ZStack {
+                    if focused && !dismissed { menu() }
+                }
+                .alignmentGuide(.top) { $0[.bottom] + ComposerBottomPadding.gap }
+            }
+    }
+}
+
 extension View {
-    /// Hangs `menu` above this view, out of its layout: the view keeps its place and size
-    /// whatever the menu's height.
-    func menuAbove(@ViewBuilder _ menu: () -> some View) -> some View {
-        overlay(alignment: .top) {
-            menu().alignmentGuide(.top) { $0[.bottom] + ComposerBottomPadding.gap }
-        }
+    func menuAbove(focused: Bool, text: String, @ViewBuilder _ menu: @escaping () -> some View) -> some View {
+        modifier(ComposerSuggestions(focused: focused, text: text, menu: menu))
     }
 }
 
 // MARK: - Composer attachments
+
+struct ComposerRemoveButton: View {
+    let label: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "xmark")
+                .font(.system(size: 9, weight: .bold))
+                .foregroundStyle(XumColor.contentPrimary)
+                .frame(width: 20, height: 20)
+                .background(XumColor.surfaceQuaternary, in: Circle())
+                .frame(width: XumMetrics.touchTarget, height: XumMetrics.touchTarget)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+    }
+}
 
 /// The composer's attachments: thumbnails for images, name chips for the rest, each with a
 /// remove button, plus a spinner while files are processed.
@@ -74,7 +109,7 @@ struct ComposerAttachmentStrip: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(attachments) { a in
-                    ZStack(alignment: .topTrailing) {
+                    HStack(spacing: 0) {
                         if let part = a.filePart, a.isImage {
                             ImageThumbnail(part: part, size: 56)
                         } else {
@@ -91,17 +126,7 @@ struct ComposerAttachmentStrip: View {
                             .frame(maxWidth: 180, minHeight: 56)
                             .background(XumColor.surfaceTertiary, in: RoundedRectangle(cornerRadius: XumMetrics.tileRadius))
                         }
-                        Button { onRemove(a.id) } label: {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 9, weight: .bold))
-                                .foregroundStyle(XumColor.contentPrimary)
-                                .frame(width: 20, height: 20)
-                                .background(XumColor.surfaceQuaternary, in: Circle())
-                                .padding(2)
-                                .contentShape(Rectangle().inset(by: -8))
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Remove \(a.filename ?? "attachment")")
+                        ComposerRemoveButton(label: "Remove \(a.filename ?? "attachment")") { onRemove(a.id) }
                     }
                 }
                 if processing > 0 {
@@ -124,7 +149,10 @@ enum DataImageCache {
     private static let cache = NSCache<NSString, UIImage>()
 
     static func image(_ part: FilePart, maxPixel: Int) async -> UIImage? {
-        let url = part.url
+        await image(part.url, maxPixel: maxPixel)
+    }
+
+    static func image(_ url: String, maxPixel: Int) async -> UIImage? {
         // The whole content's digest: a key from the length and the tail let two images share
         // pixels. Hashed off the main thread, once per load (a view's task), not per render.
         let key = "\(await Task.detached(priority: .userInitiated) { digest(url) }.value)|\(maxPixel)" as NSString
@@ -223,6 +251,7 @@ struct ImageViewer: View {
     @State private var image: UIImage?
     @State private var zoom: CGFloat = 1
     @GestureState private var pinch: CGFloat = 1
+    @State private var sharedFile: SharedImageFile?
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
@@ -239,17 +268,43 @@ struct ImageViewer: View {
             } else {
                 ProgressView().tint(.white).frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            Button(action: onClose) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 40, height: 40)
-                    // Tinted dark so the white mark reads over a light image too.
-                    .glassEffect(.regular.tint(.black.opacity(0.55)), in: Circle())
+            VStack(spacing: 12) {
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 40, height: 40)
+                        // Tinted dark so the white mark reads over a light image too.
+                        .glassEffect(.regular.tint(.black.opacity(0.55)), in: Circle())
+                }
+                .accessibilityLabel("Close")
+                // Inline base64 parts (attachment previews) share as a real named file,
+                // like the transcript's file cards; a URL part is shared by the system
+                // already. Visibility uses the cheap URL check only: `part.data` decodes
+                // the whole payload, which must not rerun per body evaluation (pinch frames).
+                if part.url.hasPrefix("data:"), part.url.contains(";base64,") {
+                    Button {
+                        guard let data = part.data else { return }
+                        let type = UTType(mimeType: part.mediaType) ?? .png
+                        sharedFile = ShareFile.make(data: data, name: part.filename ?? "image", type: type).map(SharedImageFile.init)
+                    } label: {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 40, height: 40)
+                            .glassEffect(.regular.tint(.black.opacity(0.55)), in: Circle())
+                    }
+                    .accessibilityLabel("Share")
+                }
             }
             .padding(16)
-            .accessibilityLabel("Close")
         }
+        .sheet(item: $sharedFile) { shared in ShareSheet(url: shared.url) }
         .task { image = await DataImageCache.image(part, maxPixel: 4096) }
+    }
+
+    private struct SharedImageFile: Identifiable {
+        let url: URL
+        var id: String { url.absoluteString }
     }
 }

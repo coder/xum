@@ -1,16 +1,25 @@
 import { useCallback, useEffect, useState } from "react";
+import { renderSVG } from "uqr";
 import {
   SETTINGS_GROUP_HEADING_CLASS,
   SettingsAnchor,
   SettingsMark,
 } from "../Components/SettingsLayout";
 import { ConfigurableBindUrlControls } from "./ExperimentsSection";
+import { buildConnectionLink, pairingBaseUrls } from "./pairDeviceQr";
 import { useExperimentValue } from "@/browser/hooks/useExperiments";
 import { EXPERIMENT_IDS } from "@/common/constants/experiments";
 import { Button } from "@/browser/components/Button/Button";
-import { useAPI, useLiveAPI } from "@/browser/contexts/API";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/browser/components/SelectPrimitive/SelectPrimitive";
+import { useAPI, useLiveAPI, type APIClient } from "@/browser/contexts/API";
 import { isConnectionLostError } from "@/browser/contexts/connectionLink";
-import type { ServerAuthSession } from "@/common/orpc/types";
+import type { ApiServerStatus, ServerAuthSession } from "@/common/orpc/types";
 import { getErrorMessage } from "@/common/utils/errors";
 
 function formatTimestamp(timestampMs: number): string {
@@ -229,28 +238,180 @@ export function ServerAccessSection() {
         </p>
       ) : null}
 
-      <LanAccessGroup />
+      <ConnectionSettings />
     </div>
   );
 }
-/** Server access → LAN / VPN access: shown while "Expose API server on LAN/VPN" is on. */
-export function LanAccessGroup() {
-  const enabled = useExperimentValue(EXPERIMENT_IDS.CONFIGURABLE_BIND_URL);
-  if (!enabled) return null;
+
+function useServerStatus() {
+  const api = useLiveAPI();
+  const [snapshot, setSnapshot] = useState<{ api: APIClient; status: ApiServerStatus } | null>(
+    null
+  );
+  const [failed, setFailed] = useState(false);
+  const [revision, setRevision] = useState(0);
+
+  useEffect(() => {
+    if (!api) {
+      setSnapshot(null);
+      return;
+    }
+    let stale = false;
+    setFailed(false);
+    api.server
+      .getApiServerStatus()
+      .then((status) => {
+        if (!stale) setSnapshot({ api, status });
+      })
+      .catch(() => {
+        if (!stale) setFailed(true);
+      });
+    return () => {
+      stale = true;
+    };
+  }, [api, revision]);
+
+  const refresh = () => {
+    setSnapshot(null);
+    setRevision(revision + 1);
+  };
+  return {
+    api,
+    status: snapshot?.api === api ? snapshot.status : null,
+    failed,
+    refresh,
+    onApplied: (status: ApiServerStatus) => {
+      if (api) setSnapshot({ api, status });
+    },
+  };
+}
+
+function ConnectionSettings() {
+  const lanEnabled = useExperimentValue(EXPERIMENT_IDS.CONFIGURABLE_BIND_URL);
+  const { api, status, failed, refresh, onApplied } = useServerStatus();
+  if (!api) return null;
   return (
-    <section className="space-y-2 pt-4">
-      <div className="px-1">
-        <h3 className={SETTINGS_GROUP_HEADING_CLASS}>LAN / VPN access</h3>
-        <div className="text-content-secondary mt-1 text-xs">
-          Bind host, port and web UI for the API server (experimental).
-        </div>
+    <>
+      {lanEnabled && status && (
+        <section className="space-y-2 pt-4">
+          <div className="px-1">
+            <h3 className={SETTINGS_GROUP_HEADING_CLASS}>LAN / VPN access</h3>
+            <div className="text-content-secondary mt-1 text-xs">
+              Bind host, port and web UI for the API server (experimental).
+            </div>
+          </div>
+          <SettingsAnchor
+            id="lan-bind"
+            className="border-border-light overflow-hidden rounded-lg border"
+          >
+            <ConfigurableBindUrlControls status={status} refresh={refresh} onApplied={onApplied} />
+          </SettingsAnchor>
+        </section>
+      )}
+      <section className="space-y-2 pt-4">
+        <h3 className={SETTINGS_GROUP_HEADING_CLASS}>Pair device</h3>
+        <SettingsAnchor
+          id="pair-device"
+          className="border-border-light overflow-hidden rounded-lg border"
+        >
+          <div className="bg-background-secondary text-muted space-y-3 px-4 py-3 text-xs">
+            {failed ? (
+              <Button size="sm" variant="outline" onClick={refresh}>
+                Retry loading server status
+              </Button>
+            ) : status ? (
+              <PairDeviceForm status={status} />
+            ) : (
+              "Loading server status…"
+            )}
+          </div>
+        </SettingsAnchor>
+      </section>
+    </>
+  );
+}
+
+function PairDeviceForm(props: { status: ApiServerStatus }) {
+  const { status } = props;
+  const urls = pairingBaseUrls(status);
+  const [choice, setChoice] = useState<string>();
+  const selected = choice && urls.includes(choice) ? choice : urls[0];
+  if (!status.running) return <>Server is not running.</>;
+  if (!status.token)
+    return (
+      <>
+        This server runs without an auth token. Restart it with token authentication to pair a
+        device.
+      </>
+    );
+  if (!selected)
+    return (
+      <>
+        This server only listens on localhost or has no network address. Enable “Expose API server
+        on LAN/VPN” in Settings → Experiments, then choose a trusted network under LAN / VPN access.
+      </>
+    );
+  return (
+    <>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="text-foreground text-sm">Server address</div>
+        <Select value={selected} onValueChange={setChoice}>
+          <SelectTrigger
+            aria-label="Pairing address"
+            className="border-border-medium bg-background-secondary hover:bg-hover h-9 w-64 max-w-full cursor-pointer rounded-md border px-3 text-sm"
+          >
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {urls.map((url) => (
+              <SelectItem key={url} value={url}>
+                {url}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
       </div>
-      <SettingsAnchor
-        id="lan-bind"
-        className="border-border-light overflow-hidden rounded-lg border"
-      >
-        <ConfigurableBindUrlControls />
-      </SettingsAnchor>
-    </section>
+      <p>
+        In the Xum iOS app, choose Scan QR Code. Anyone who scans this code gets full access to the
+        server. Only pair on a trusted network.
+      </p>
+      <PairingCode key={selected} address={selected} token={status.token} />
+    </>
+  );
+}
+
+function PairingCode(props: { address: string; token: string }) {
+  const [shown, setShown] = useState<{ token: string; image: string | null }>();
+  const visible = shown?.token === props.token;
+  function toggle() {
+    if (visible) {
+      setShown(undefined);
+      return;
+    }
+    try {
+      const svg = renderSVG(buildConnectionLink(props.address, props.token), {
+        ecc: "M",
+        border: 4,
+      });
+      setShown({ token: props.token, image: `data:image/svg+xml,${encodeURIComponent(svg)}` });
+    } catch {
+      setShown({ token: props.token, image: null });
+    }
+  }
+  return (
+    <>
+      <Button size="sm" variant="outline" onClick={toggle} aria-expanded={visible}>
+        {visible ? "Hide pairing code" : "Show pairing code"}
+      </Button>
+      {visible &&
+        (shown.image ? (
+          <img src={shown.image} className="size-52 max-w-full" alt="Pairing QR code" />
+        ) : (
+          <p role="alert">
+            The connection link is too long for a QR code. Enter the server address and token
+            manually.
+          </p>
+        ))}
+    </>
   );
 }

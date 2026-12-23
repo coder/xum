@@ -7,6 +7,7 @@ import fs from "fs";
 import fsp from "fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { __closeFileSinkForTests, __resetFileSinkForTests } from "@/node/services/log";
 import { ensurePrivateDir } from "./fs";
 import writeFileAtomic, { type WriteFileAtomicFs } from "./writeFileAtomic";
 
@@ -61,10 +62,14 @@ function recordingWrapper<K extends string>(target: object, members: readonly K[
 describe("writeFileAtomic and ensurePrivateDir on a given fs", () => {
   let dir: string;
   beforeEach(async () => {
+    // The log file sink writes through the host fs (a WriteStream's fs.write) after any test in
+    // this process logs, so a line an earlier test file logged would count as a bypass.
+    await __closeFileSinkForTests();
     dir = await fsp.mkdtemp(path.join(os.tmpdir(), "xum-write-file-atomic-fs-"));
   });
   afterEach(async () => {
     mock.restore();
+    __resetFileSinkForTests();
     await fsp.rm(dir, { recursive: true, force: true });
   });
 

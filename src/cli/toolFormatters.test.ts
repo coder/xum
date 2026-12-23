@@ -189,6 +189,26 @@ describe("CLI tool formatters", () => {
     expect(plainEnd("file_read", { content: "x" })).toBeNull();
   });
 
+  it("prints a start line for a bash call in every stored input shape", () => {
+    expect(plainStart("bash", { command: "make test", description: "Run tests" })).toBe(
+      "🔧 make test"
+    );
+    // async_after_ms 0 starts a bash-only call in the background.
+    expect(
+      plainStart("bash", { command: "bun run dev", description: "Dev", async_after_ms: 0 })
+    ).toBe("🔧 bun run dev [background]");
+    expect(plainStart("bash", { command: "pwd" })).toBe("🔧 pwd");
+    expect(
+      plainStart("bash", {
+        script: "ls",
+        display_name: "List",
+        run_in_background: true,
+        timeout_secs: 5,
+      })
+    ).toBe("🔧 ls [background] timeout:5s");
+    expect(plainStart("bash", { description: "no command" })).toBeNull();
+  });
+
   it("formats bash results: background spawns, exit codes, duration and output", () => {
     const background = {
       success: true,
@@ -272,17 +292,5 @@ describe("CLI tool formatters", () => {
     expect(plainEnd("web_fetch", "text")).toBeNull();
     expect(plainEnd("web_fetch", { type: "json", value: "text" })).toBeNull();
     expect(plainEnd("web_fetch", { url: "https://example.com" })).toBeNull();
-  });
-
-  it("previews code_execution results up to 10 lines", () => {
-    expect(plainEnd("code_execution", "done")).toBe("✓\n  done");
-    expect(plainEnd("code_execution", { answer: 42 })).toBe('✓\n  {\n    "answer": 42\n  }');
-    expect(plainEnd("code_execution", "   ")).toBe("✓");
-    expect(plainEnd("code_execution", null)).toBeNull();
-
-    const lines = Array.from({ length: 13 }, (_, i) => `row ${i + 1}`);
-    const shown = plainEnd("code_execution", lines.join("\n"))?.split("\n") ?? [];
-    expect(shown.slice(1, 11)).toEqual(lines.slice(0, 10).map((line) => `  ${line}`));
-    expect(shown.slice(11)).toEqual(["  ... 3 more lines"]);
   });
 });

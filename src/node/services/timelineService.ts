@@ -157,7 +157,10 @@ export class TimelineService implements TimelineRecorder {
     input: {
       description: string;
       category?: NonNullable<TimelineEventData["category"]>;
+      /** Keys the event: one per tool call. */
       toolCallId: string;
+      /** Where the event links (toolCallTimelineAnchor): not the call itself when it is bridged. */
+      anchor: TimelineAnchor;
     }
   ): boolean {
     const now = Date.now();
@@ -189,7 +192,7 @@ export class TimelineService implements TimelineRecorder {
       ts: now,
       kind: "agent.event",
       source: { system: "agent", key: `timeline-event:${input.toolCallId}` },
-      anchor: { toolCallId: input.toolCallId },
+      anchor: input.anchor,
       status: "completed",
       data: {
         description: input.description,

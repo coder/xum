@@ -29,6 +29,8 @@ export interface BeforeArchiveHookArgs {
 export type BeforeArchiveHook = (args: BeforeArchiveHookArgs) => Promise<Result<void>>;
 
 export interface AfterArchiveHookArgs {
+  /** A cascade releases its mutation gates before running these callbacks. */
+  deferredCleanup?: Array<() => Promise<void>>;
   workspaceId: string;
   workspaceMetadata: WorkspaceMetadata;
   /**
@@ -41,7 +43,12 @@ export interface AfterArchiveHookArgs {
 
 export type AfterArchiveHook = (args: AfterArchiveHookArgs) => Promise<Result<void>>;
 
-export interface AfterUnarchiveHookArgs {
+export interface UnarchiveWorkspaceOptions {
+  /** A workspace CLI binding never grants permission to start remote compute. */
+  forbidCoderWorkspaceStart?: boolean;
+}
+
+export interface AfterUnarchiveHookArgs extends UnarchiveWorkspaceOptions {
   workspaceId: string;
   workspaceMetadata: WorkspaceMetadata;
 }

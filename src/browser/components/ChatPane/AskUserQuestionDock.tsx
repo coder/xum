@@ -14,6 +14,7 @@ import {
 import {
   findOpenAskUserQuestions,
   useAcceptedAnswersVersion,
+  withBridgedQuestionRows,
   type AskUserQuestionToolMessage,
 } from "@/browser/utils/messages/openAskUserQuestions";
 import { useWorkspaceStoreRaw } from "@/browser/stores/WorkspaceStore";
@@ -88,7 +89,8 @@ export function AskUserQuestionDock(props: { workspaceId: string }) {
     release: (rowId) => setDockState((state) => releaseDockedQuestionId(state, rowId)),
   };
 
-  const dockedQuestions = messages.filter(
+  // A bash-only question has no transcript row of its own: it docks from its bash row.
+  const dockedQuestions = withBridgedQuestionRows(messages).filter(
     (message): message is AskUserQuestionToolMessage =>
       message.type === "tool" && nextDockState.includes(message.id)
   );

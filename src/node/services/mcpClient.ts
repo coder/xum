@@ -3,13 +3,12 @@ import {
   InsufficientScopeError,
   SSEClientTransport,
   StreamableHTTPClientTransport,
-  type OAuthClientProvider,
+  type AuthProvider,
   type PriorDiscovery,
   type Transport,
 } from "@modelcontextprotocol/client";
 import { dynamicTool, jsonSchema, type JSONSchema7, type Tool } from "ai";
 import assert from "@/common/utils/assert";
-import { branchDeclaresProperties } from "@/common/utils/jsonSchemaSubset";
 import {
   advertisedMCPSettingsToolNames,
   parseMCPSettingsCapability,
@@ -27,7 +26,6 @@ import {
   type MCPAppEntrypointType,
   type MCPToolUi,
 } from "@/common/utils/mcpApps";
-import { listOf } from "@/common/utils/tools/schemaSanitizer";
 import { log } from "@/node/services/log";
 import {
   MCP_APP_CATALOG_CHANGE_MIN_INTERVAL_MS,
@@ -85,7 +83,7 @@ export interface MCPHttpTransportConfig {
   headers?: Record<string, string> | undefined;
   /** Custom fetch (e.g. WWW-Authenticate capture during server tests). */
   fetch?: typeof fetch;
-  authProvider?: OAuthClientProvider;
+  authProvider?: AuthProvider;
   /**
    * Called with the sanitized scope names when the server refuses a tool call with 403
    * `insufficient_scope` (#6622). The stored tokens stay: tools that need less keep working.
@@ -143,6 +141,22 @@ const toolUiByTool = new WeakMap<Tool, MCPToolUi>();
 /** MCP Apps view metadata of a tool built by tools(), if any. */
 export function getMCPToolUi(tool: Tool): MCPToolUi | undefined {
   return toolUiByTool.get(tool);
+}
+
+// The input schema a server declared, before declaredToolInputSchema's strict-provider fill. Keyed
+// by the tool's jsonSchema() wrapper, which every copy of the tool (wrappers, hook clones) shares.
+const serverInputSchemaByWrapper = new WeakMap<object, Record<string, unknown>>();
+
+/**
+ * The input schema the server declared for a tool built by tools() (the `xum tool` bridge
+ * validates against it). Undefined for other tools and for OpenAI's sanitized copies, whose
+ * wrapper differs: pass the unsanitized tool.
+ */
+export function getMCPServerInputSchema(tool: Tool): Record<string, unknown> | undefined {
+  const wrapper: unknown = tool.inputSchema;
+  return typeof wrapper === "object" && wrapper !== null
+    ? serverInputSchemaByWrapper.get(wrapper)
+    : undefined;
 }
 
 /** A tool of the latest tools/list that declares MCP App entry points (it always has a view). */
@@ -339,10 +353,6 @@ function createHttpTransport(config: MCPHttpTransportConfig): Transport {
     requestInit,
     ...(config.fetch !== undefined ? { fetch: config.fetch } : {}),
     ...(config.authProvider !== undefined ? { authProvider: config.authProvider } : {}),
-    // The SDK default ("reauthorize") reaches the background provider's interactive redirect,
-    // which deletes the stored tokens and signs every tool of the server out. Throw instead, so
-    // only the refused call fails and Settings → MCP prompts a sign-in (#6622).
-    onInsufficientScope: "throw" as const,
   };
 
   // Custom headers in requestInit are merged into every request by both
@@ -513,18 +523,17 @@ interface ListedCatalog {
  * data; the SDK types them as loose JSON values, so narrow to the AI SDK's JSONSchema7 shape.
  * Preserve a server-declared additionalProperties (map-style params like env vars or labels rely
  * on it); default to false only when absent, matching the previous @ai-sdk/mcp behavior for
- * strict providers. Provider-specific strictness stays in schemaSanitizer. No default when a root
- * allOf, anyOf or oneOf branch declares properties, itself or in a nested anyOf/oneOf (zod's
- * `.and()` and discriminated unions): additionalProperties sees only the root's own properties,
- * so false would forbid the keys a branch requires and no call could pass.
+ * strict providers. Provider-specific strictness stays in schemaSanitizer. No default when the
+ * root holds allOf, anyOf or oneOf: additionalProperties sees only the root's own properties, so
+ * false would forbid the keys a branch declares (zod's `.and()` and discriminated unions),
+ * requires or pins with a const, and a call that needs one could not pass (#8525). The schema is
+ * required: the MCP SDK's Tool schema requires inputSchema, and tools/list refuses a listing whose
+ * tool has none before this runs.
  */
-export function declaredToolInputSchema(
-  inputSchema: Record<string, unknown> | undefined
-): JSONSchema7 {
-  const schema = inputSchema ?? { type: "object" };
+export function declaredToolInputSchema(schema: Record<string, unknown>): JSONSchema7 {
   const declared: Record<string, unknown> = { ...schema, properties: schema.properties ?? {} };
-  const branches = [...listOf(schema.allOf), ...listOf(schema.anyOf), ...listOf(schema.oneOf)];
-  if (schema.additionalProperties === undefined && !branches.some(branchDeclaresProperties)) {
+  const composed = [schema.allOf, schema.anyOf, schema.oneOf].some(Array.isArray);
+  if (schema.additionalProperties === undefined && !composed) {
     declared.additionalProperties = false;
   }
   return declared as JSONSchema7;
@@ -644,10 +653,12 @@ export async function createMCPClient(config: MCPClientConfig): Promise<MCPClien
         // MCP Apps: "Host MUST NOT include tools in the agent's tool list" when visibility
         // lacks "model". Such tools stay callable by their views (callToolForApp).
         if (!isModelVisibleTool(ui)) continue;
+        const inputSchema = jsonSchema(declaredToolInputSchema(definition.inputSchema));
+        serverInputSchemaByWrapper.set(inputSchema, definition.inputSchema);
         const tool = dynamicTool({
           description: definition.description,
           title: definition.title ?? definition.annotations?.title,
-          inputSchema: jsonSchema(declaredToolInputSchema(definition.inputSchema)),
+          inputSchema,
           execute: async (args: unknown, options: { abortSignal?: AbortSignal }) => {
             options.abortSignal?.throwIfAborted();
             return await callModelTool(

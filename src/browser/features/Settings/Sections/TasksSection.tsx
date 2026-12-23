@@ -416,14 +416,14 @@ interface AiDefaultsControlsProps {
   thinkingAutoRouting?: { active: boolean; onSelect: () => void };
   /** Absent hides the Prompt cache control (headless agents). */
   cacheTtl?: PromptCacheTtlControlProps;
-  /** Absent hides Fast mode: only sub-agent cards offer a speed (see agentCardSpeedControl). */
-  speed?: SubagentSpeedControlProps;
+  /** Absent hides Fast mode (internal agents; see agentSpeedField). */
+  speed?: SpeedControlProps;
   onModelChange: (value: string) => void;
   onThinkingChange: (value: string) => void;
   onReasoningModeChange: (mode: OpenAIReasoningMode) => void;
 }
 
-interface SubagentSpeedControlProps {
+interface SpeedControlProps {
   /** The card's own Settings value; undefined inherits. */
   value: ServiceTier | undefined;
   /** The speed a declared base's Settings give this agent when it sets none. */
@@ -432,37 +432,59 @@ interface SubagentSpeedControlProps {
 }
 
 /**
- * Stores a sub-agent card's Fast toggle. A pick equal to what the card inherits (a base's
- * speed, else Standard) deletes the field so the map stays sparse; any other pick is stored,
- * so turning Fast off under a Fast base saves Standard.
+ * Which stored speed a card edits: a UI agent's card sets the speed the composer starts its chats
+ * at, a sub-agent's card the speed of its delegated runs, which never read the chat speed.
  */
-function applySubagentSpeed(
-  target: { serviceTier?: ServiceTier },
+type AgentSpeedField = "chatServiceTier" | "serviceTier";
+
+function agentSpeedField(agent: AgentDefinitionDescriptor): AgentSpeedField | null {
+  if (agent.uiSelectable) return "chatServiceTier";
+  return isSubagentOnlyAgent(agent) ? "serviceTier" : null;
+}
+
+/**
+ * Stores a card's Fast toggle. A pick equal to what the card inherits (a base's speed, else
+ * Standard) deletes the field so the map stays sparse; any other pick is stored, so turning Fast
+ * off under a Fast base saves Standard.
+ */
+function applyAgentSpeed(
+  target: { chatServiceTier?: ServiceTier; serviceTier?: ServiceTier },
+  field: AgentSpeedField,
   tier: ServiceTier,
   inherited: ServiceTier | undefined
 ): void {
   if (tier === (inherited ?? "default")) {
-    delete target.serviceTier;
+    delete target[field];
   } else {
-    target.serviceTier = tier;
+    target[field] = tier;
   }
 }
 
 /**
- * The delegated speed an agent inherits from its declared bases' Settings, as the resolver
- * ranks them for a sub-agent run: each base's delegated profile, then its entry. The implicit
- * Exec fallback contributes no speed (it is reasoning-only in resolveAgentAiSettings).
+ * The speed an agent inherits from its declared bases' Settings, as the resolver ranks them for
+ * that kind of run: for chats each base's chat speed; for a sub-agent run each base's delegated
+ * profile, then its entry. The implicit Exec fallback contributes no speed (it is reasoning-only
+ * in resolveAgentAiSettings).
  */
-function inheritedSubagentSpeed(
+/** A base's speed for that kind of run: its chat speed, else its delegated profile, then entry. */
+function storedAgentSpeed(
+  entry: AgentAiDefaultsEntry | undefined,
+  field: AgentSpeedField
+): ServiceTier | undefined {
+  if (field === "chatServiceTier") return entry?.chatServiceTier;
+  return entry?.subagent?.serviceTier ?? entry?.serviceTier;
+}
+
+function inheritedAgentSpeed(
   agentId: string,
+  field: AgentSpeedField,
   bases: ReadonlyMap<string, string | undefined>,
   agentAiDefaults: AgentAiDefaults
 ): ServiceTier | undefined {
   const visited = new Set<string>([agentId]);
   for (let base = bases.get(agentId); base != null && !visited.has(base); base = bases.get(base)) {
     visited.add(base);
-    const entry = agentAiDefaults[base];
-    const tier = entry?.subagent?.serviceTier ?? entry?.serviceTier;
+    const tier = storedAgentSpeed(agentAiDefaults[base], field);
     if (tier != null) return tier;
   }
   return undefined;
@@ -473,7 +495,7 @@ function inheritedSubagentSpeed(
  * else what its bases give it, never the provider's default speed: unset reads as off, so
  * turning Fast off returns the card to inherit.
  */
-function fastModeSelectorProps(speed: SubagentSpeedControlProps | undefined): {
+function fastModeSelectorProps(speed: SpeedControlProps | undefined): {
   allowFastMode: boolean;
   serviceTier: ServiceTier;
   onServiceTierChange?: (tier: ServiceTier) => void;
@@ -487,26 +509,32 @@ function fastModeSelectorProps(speed: SubagentSpeedControlProps | undefined): {
 }
 
 /** A card's Fast control over the speed stored on `target` (its entry or delegated profile). */
-function speedControlOf(
-  target: { serviceTier?: ServiceTier } | undefined,
-  onChange: (tier: ServiceTier) => void,
-  inheritedValue?: ServiceTier
-): SubagentSpeedControlProps {
-  return { value: target?.serviceTier, inheritedValue, onChange };
-}
-
 /**
- * An agent card's Fast control. Interactive speed stays a per-chat choice, so only the
- * Sub-agents group's cards offer one. It stores the base entry's speed, which the resolver
- * reads for delegated runs only.
+ * An agent card's Fast control over the speed its kind of card stores (agentSpeedField), or none
+ * for internal agents. Kept outside TasksSection so the component's branching does not grow.
  */
 function agentCardSpeedControl(
   agent: AgentDefinitionDescriptor,
   entry: AgentAiDefaultsEntry | undefined,
-  inheritedValue: ServiceTier | undefined,
-  onChange: (tier: ServiceTier) => void
-): SubagentSpeedControlProps | undefined {
-  return isSubagentOnlyAgent(agent) ? speedControlOf(entry, onChange, inheritedValue) : undefined;
+  bases: ReadonlyMap<string, string | undefined>,
+  agentAiDefaults: AgentAiDefaults,
+  onChange: (field: AgentSpeedField, tier: ServiceTier) => void
+): SpeedControlProps | undefined {
+  const field = agentSpeedField(agent);
+  if (field == null) return undefined;
+  return {
+    value: entry?.[field],
+    inheritedValue: inheritedAgentSpeed(agent.id, field, bases, agentAiDefaults),
+    onChange: (tier) => onChange(field, tier),
+  };
+}
+
+function speedControlOf(
+  target: { serviceTier?: ServiceTier } | undefined,
+  onChange: (tier: ServiceTier) => void,
+  inheritedValue?: ServiceTier
+): SpeedControlProps {
+  return { value: target?.serviceTier, inheritedValue, onChange };
 }
 
 interface PromptCacheTtlControlProps {
@@ -1001,11 +1029,6 @@ export function TasksSection(props: { part: TasksSectionPart }) {
     setTaskSettings((prev) => normalizeTaskSettings({ ...prev, maxParallelAgentTasks: value }));
   };
 
-  // TaskLimitInput decides when a typed value is ready (#6384); this clamps and saves it.
-  const setMaxTaskNestingDepth = (value: number) => {
-    setTaskSettings((prev) => normalizeTaskSettings({ ...prev, maxTaskNestingDepth: value }));
-  };
-
   const setProposePlanImplementReplacesChatHistory = (value: boolean) => {
     setTaskSettings((prev) =>
       normalizeTaskSettings({ ...prev, proposePlanImplementReplacesChatHistory: value })
@@ -1042,6 +1065,7 @@ export function TasksSection(props: { part: TasksSectionPart }) {
           delete updated.thinkingLevel;
           delete updated.reasoningMode;
           delete updated.serviceTier;
+          delete updated.chatServiceTier;
           return;
         }
 
@@ -1175,18 +1199,19 @@ export function TasksSection(props: { part: TasksSectionPart }) {
     setAgentAiDefaults((prev) =>
       // The calling chat's speed is unknown here, so off always returns this card to inherit.
       updateAgentSubagentProfile(prev, agentId, (profile) =>
-        applySubagentSpeed(profile, tier, undefined)
+        applyAgentSpeed(profile, "serviceTier", tier, undefined)
       )
     );
   };
 
-  const setAgentServiceTier = (agentId: string, tier: ServiceTier) => {
+  const setAgentSpeed = (agentId: string, field: AgentSpeedField, tier: ServiceTier) => {
     setAgentAiDefaults((prev) =>
       updateAgentDefaultEntry(prev, agentId, (updated) =>
-        applySubagentSpeed(
+        applyAgentSpeed(
           updated,
+          field,
           tier,
-          inheritedSubagentSpeed(agentId, getAgentAiSettingsBases(listedAgents), prev)
+          inheritedAgentSpeed(agentId, field, getAgentAiSettingsBases(listedAgents), prev)
         )
       )
     );
@@ -1415,12 +1440,9 @@ export function TasksSection(props: { part: TasksSectionPart }) {
           speed={agentCardSpeedControl(
             agent,
             entry,
-            inheritedSubagentSpeed(
-              agent.id,
-              getAgentAiSettingsBases(listedAgents),
-              agentAiDefaults
-            ),
-            (tier) => setAgentServiceTier(agent.id, tier)
+            getAgentAiSettingsBases(listedAgents),
+            agentAiDefaults,
+            (field, tier) => setAgentSpeed(agent.id, field, tier)
           )}
           onModelChange={(value) => setAgentModel(agent.id, value)}
           onThinkingChange={(value) => setAgentThinking(agent.id, value)}
@@ -1527,7 +1549,6 @@ export function TasksSection(props: { part: TasksSectionPart }) {
           onDefaultAgentChange={setNewWorkspaceDefaultAgentId}
           taskSettings={taskSettings}
           onMaxParallelAgentTasksChange={setMaxParallelAgentTasks}
-          onMaxTaskNestingDepthChange={setMaxTaskNestingDepth}
           onPlanImplementReplacesChange={setProposePlanImplementReplacesChatHistory}
           saveError={saveError}
         />
@@ -1564,14 +1585,13 @@ export function AgentDefaultsSection() {
   return <TasksSection part="agents" />;
 }
 
-/** The Behavior section: default agent, task limits, plan handoff, compaction, screen awake. */
+/** The Behavior section: default agent, parallelism, plan handoff, compaction, screen awake. */
 function AgentBehaviorGroups(props: {
   defaultAgentId: string;
   defaultAgentOptions: ReadonlyArray<{ id: string; label: string }>;
   onDefaultAgentChange: (agentId: string) => void;
   taskSettings: TaskSettings;
   onMaxParallelAgentTasksChange: (value: number) => void;
-  onMaxTaskNestingDepthChange: (value: number) => void;
   onPlanImplementReplacesChange: (value: boolean) => void;
   saveError: string | null;
 }) {
@@ -1607,30 +1627,11 @@ function AgentBehaviorGroups(props: {
           }
         >
           <TaskLimitInput
-            label="Max Parallel Agent Tasks"
+            label="Max Parallel Agents"
             value={props.taskSettings.maxParallelAgentTasks}
             min={TASK_SETTINGS_LIMITS.maxParallelAgentTasks.min}
             max={TASK_SETTINGS_LIMITS.maxParallelAgentTasks.max}
             onCommit={props.onMaxParallelAgentTasksChange}
-          />
-        </SettingRow>
-
-        <SettingRow
-          id="max-nesting-depth"
-          hint={
-            <div className="text-muted text-xs">
-              Default {TASK_SETTINGS_LIMITS.maxTaskNestingDepth.default}, range{" "}
-              {TASK_SETTINGS_LIMITS.maxTaskNestingDepth.min}–
-              {TASK_SETTINGS_LIMITS.maxTaskNestingDepth.max}
-            </div>
-          }
-        >
-          <TaskLimitInput
-            label="Max Task Nesting Depth"
-            value={props.taskSettings.maxTaskNestingDepth}
-            min={TASK_SETTINGS_LIMITS.maxTaskNestingDepth.min}
-            max={TASK_SETTINGS_LIMITS.maxTaskNestingDepth.max}
-            onCommit={props.onMaxTaskNestingDepthChange}
           />
         </SettingRow>
 

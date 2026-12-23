@@ -5,12 +5,12 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
   MCP_APP_MODEL_CONTEXT_MAX_BYTES,
+  MCP_APP_MODEL_CONTEXT_MAX_VIEWS,
   MCP_APP_WIDGET_STATE_MAX_BYTES,
 } from "@/common/utils/mcpApps";
 import {
   formatMcpAppModelContextSection,
   MCP_APP_MODEL_CONTEXT_FILE,
-  MCP_APP_MODEL_CONTEXT_MAX_VIEWS,
   MCP_APP_RESULT_DIR,
   MCP_APP_RESULT_MAX_BYTES,
   MCP_APP_RESULT_MAX_PER_WORKSPACE,

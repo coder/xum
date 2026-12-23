@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
 import * as path from "node:path";
-import { isErrnoWithCode } from "@/node/utils/fs";
+import { isErrnoWithCode, realpathKeepingBackslash } from "@/node/utils/fs";
 import { Config } from "@/node/config";
 import { resolveXumEnvironmentValue } from "@/common/compat/legacyMux";
 
@@ -88,7 +88,12 @@ async function hardenRunSessionRoot(
 
   if (platform === "win32") {
     await fs.chmod(rootPath, 0o700);
-    return new PreparedRunSessionRoot(rootPath, await fs.realpath(rootPath), undefined, platform);
+    return new PreparedRunSessionRoot(
+      rootPath,
+      await realpathKeepingBackslash(rootPath),
+      undefined,
+      platform
+    );
   }
 
   const handle = await fs.open(
@@ -102,7 +107,7 @@ async function hardenRunSessionRoot(
     }
     assertSessionRootOwner(rootPath, opened, options);
     await handle.chmod(0o700);
-    const canonical = await fs.realpath(rootPath);
+    const canonical = await realpathKeepingBackslash(rootPath);
     const current = await fs.lstat(rootPath);
     if (current.isSymbolicLink() || current.dev !== opened.dev || current.ino !== opened.ino) {
       throw new Error(`Run session root was replaced while being secured: ${rootPath}`);
@@ -126,7 +131,9 @@ export async function prepareRunSessionRootOverride(
 
   const preparedRoot = await hardenRunSessionRoot(envSessionRoot, options);
   // A missing real config root cannot be aliased; ignore ENOENT from realpath.
-  const realConfigRootCanonical = await fs.realpath(realConfigRoot).catch(() => undefined);
+  const realConfigRootCanonical = await realpathKeepingBackslash(realConfigRoot).catch(
+    () => undefined
+  );
   if (
     realConfigRootCanonical !== undefined &&
     preparedRoot.canonicalPath === realConfigRootCanonical

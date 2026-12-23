@@ -814,6 +814,7 @@ export class WorkspaceGoalService {
   private readonly lastObservedGoalKey = new Map<string, string>();
 
   private onActivityChange?: (workspaceId: string, snapshot: WorkspaceActivitySnapshot) => void;
+  private readonly boardChangedListeners = new Set<(workspaceId: string) => void>();
 
   /**
    * Injected callback that interrupts the active stream for a workspace.
@@ -889,6 +890,21 @@ export class WorkspaceGoalService {
     listener: (workspaceId: string, snapshot: WorkspaceActivitySnapshot) => void
   ): void {
     this.onActivityChange = listener;
+  }
+
+  /**
+   * Called after each write to a workspace's goal board or goal history (the board's Upcoming,
+   * Archived and Completed sections), whichever client made it. Returns the unsubscribe.
+   */
+  onBoardChanged(listener: (workspaceId: string) => void): () => void {
+    this.boardChangedListeners.add(listener);
+    return () => this.boardChangedListeners.delete(listener);
+  }
+
+  private notifyBoardChanged(workspaceId: string): void {
+    for (const listener of this.boardChangedListeners) {
+      listener(workspaceId);
+    }
   }
 
   private childGoalResumeHooks: ChildGoalResumeHooks | undefined;
@@ -1164,7 +1180,7 @@ export class WorkspaceGoalService {
       // partial assistant row (crash mid-response) stays unprocessed so the
       // fail-closed pause + crash-recovery acknowledgment gates apply.
       // Codex security P2 (PRRT_kwDOPxxmWM6cS8Bx): synthetic assistant
-      // artifacts (goal-cleared summaries, family-message payloads) are not
+      // artifacts (goal-cleared summaries, agent message payloads) are not
       // the manual turn's settled response — only a real, completed assistant
       // response proves the turn consumed the row.
       // Hidden plan-review records (a propose_plan snapshot captured mid-turn, resolve/reopen
@@ -1451,6 +1467,7 @@ export class WorkspaceGoalService {
       // first would corrupt readers expecting a trailing newline on the last
       // record, so we always emit `<json>\n`.
       await fs.appendFile(filePath, `${JSON.stringify(entry)}\n`, "utf-8");
+      this.notifyBoardChanged(workspaceId);
     } catch (error) {
       log.warn("Failed to append goal history entry", { workspaceId, endReason, error });
     }
@@ -2400,6 +2417,41 @@ export class WorkspaceGoalService {
     // paths (mid-stream tool call + silent text-only) converge on the
     // same promotion behaviour.
     await this.runDeferredAutoPromoteAfterStreamEnd(input.workspaceId);
+    return result.data;
+  }
+
+  /**
+   * Bash-only interactive root chats (design 13): a goal continuation turn that ended with text
+   * alone pauses the active goal instead of completing it, and the timeline says why. Other
+   * statuses fall through, as in completeGoalFromSilentContinuation.
+   */
+  async pauseGoalFromSilentContinuation(input: {
+    workspaceId: string;
+    reason: string;
+  }): Promise<GoalRecordV1 | null> {
+    const goal = await this.getGoal(input.workspaceId);
+    if (goal?.status !== "active") {
+      return null;
+    }
+    const result = await this.setGoal({
+      workspaceId: input.workspaceId,
+      status: "paused",
+      initiator: "auto",
+      expectedGoalId: goal.goalId,
+    });
+    if (!result.success) {
+      log.info("pauseGoalFromSilentContinuation: skipped", {
+        workspaceId: input.workspaceId,
+        error: result.error.type,
+      });
+      return null;
+    }
+    this.timelineRecorder.record(input.workspaceId, {
+      kind: "goal.continuation_dispatched",
+      source: { system: "goal" },
+      status: "skipped",
+      data: { reason: input.reason, digest: goal.objective },
+    });
     return result.data;
   }
 
@@ -5716,9 +5768,10 @@ export class WorkspaceGoalService {
     // one (matches the heartbeat / goal-defaults pattern).
     if (board.upcoming.length === 0 && board.archived.length === 0) {
       await fs.rm(filePath, { force: true });
-      return;
+    } else {
+      await writeFileAtomic(filePath, `${JSON.stringify(board, null, 2)}\n`, "utf-8");
     }
-    await writeFileAtomic(filePath, `${JSON.stringify(board, null, 2)}\n`, "utf-8");
+    this.notifyBoardChanged(workspaceId);
   }
 
   /**

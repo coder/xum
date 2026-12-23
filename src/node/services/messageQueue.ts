@@ -1,6 +1,7 @@
 import type { CompactionReplacementCapture } from "./compactionCancellation";
 import { Err, type Result } from "@/common/types/result";
 import { randomUUID } from "node:crypto";
+import { launchesTurnFields, launchesTurnOf } from "@/common/utils/launchesTurn";
 import type { GoalSyntheticMessageKind, TaskTurnKind } from "@/constants/goals";
 import assert from "@/common/utils/assert";
 import type { FilePart, SendMessageOptions, WorkspaceChatMessage } from "@/common/orpc/types";
@@ -15,7 +16,7 @@ import {
 } from "@/common/types/message";
 import { ArtifactInteractionMetadataSchema } from "@/common/orpc/schemas/stream";
 import type { ReviewNoteData } from "@/common/types/review";
-import type { TurnAcceptanceOrigin, TurnAdmissionToken } from "./taskWorkspaceSeam";
+import type { CliSendReceipt, TurnAcceptanceOrigin, TurnAdmissionToken } from "./taskWorkspaceSeam";
 import type { SendIdentity } from "./sendIds";
 
 /**
@@ -95,6 +96,17 @@ function isWorkspaceTurnMetadata(meta: unknown): meta is WorkspaceTurnMetadata {
     typeof fields.taskHandleId === "string" &&
     typeof fields.ownerWorkspaceId === "string" &&
     typeof fields.turnId === "string"
+  );
+}
+
+function sameWorkspaceTurn(
+  metadata: WorkspaceTurnMetadata,
+  other: Pick<WorkspaceTurnMetadata, "taskHandleId" | "ownerWorkspaceId" | "turnId">
+): boolean {
+  return (
+    metadata.taskHandleId === other.taskHandleId &&
+    metadata.ownerWorkspaceId === other.ownerWorkspaceId &&
+    metadata.turnId === other.turnId
   );
 }
 
@@ -195,6 +207,8 @@ interface QueuedMessageInternalOptions {
   taskTurnKind?: TaskTurnKind;
   synthetic?: boolean;
   agentInitiated?: boolean;
+  /** The send launches its turn (launchToolPolicy.ts); an entry launches only if every add does. */
+  launchesTurn?: boolean;
   /**
    * When the sender authored this message (request entry), before any send
    * preflight awaits (pricing gate, settings persistence). Goal safety
@@ -215,6 +229,7 @@ interface QueuedMessageInternalOptions {
    * still governs: the user's visible "wait for turn end" choice is never pulled forward.
    */
   promoteAheadOfHiddenTurnEnd?: boolean;
+  cliReceipt?: CliSendReceipt;
   onAccepted?: () => Promise<void> | void;
   onAcceptedPreStreamFailure?: (error: SendMessageError) => Promise<void> | void;
   onCanceled?: (reason: string) => Promise<void> | void;
@@ -224,7 +239,7 @@ interface QueuedMessageInternalOptions {
   cancelSignal?: AbortSignal;
   /**
    * Synthetic rows persisted by AgentSession.sendMessage immediately before the
-   * turn's user row (family-message payloads). Deferring them with the trigger
+   * turn's user row (agent message payloads). Deferring them with the trigger
    * keeps them out of another turn's PREPARING window, where a direct history
    * append could land between that turn's user row and its assistant response.
    */
@@ -254,6 +269,17 @@ interface QueuedMessageInternalOptions {
     isStale: () => boolean,
     capture?: CompactionReplacementCapture
   ) => void;
+}
+
+/** Each of these binds a single dispatch, so its entry cannot batch with another add. */
+function hasDispatchCallbacks(internal: QueuedMessageInternalOptions = {}): boolean {
+  return (
+    internal.cliReceipt != null ||
+    internal.onAccepted != null ||
+    internal.onAcceptedPreStreamFailure != null ||
+    internal.onCanceled != null ||
+    internal.cancelSignal != null
+  );
 }
 
 type QueueClearCallbacks = Pick<
@@ -325,6 +351,10 @@ function metadataWithBatchedReviews(entry: QueueEntry): unknown {
   return { ...meta, reviews: [...reviewsOf(meta), ...entry.batchedReviews] };
 }
 
+function belongsToComposer(entry: QueueEntry): boolean {
+  return entry.userAuthored && entry.cliReceipt == null;
+}
+
 /**
  * One dispatchable unit in the queue. Plain follow-up messages batch into a single
  * entry (joined text, accumulated file parts); "special" sends (compaction requests,
@@ -369,13 +399,14 @@ interface QueueEntry {
    * Later messages queue as a new entry behind them instead.
    */
   sealed: boolean;
-  /** User-originated entries are the only ones exposed to/restored into the composer. */
+  /** Determines manual admission and policy, independently of who owns the draft. */
   userAuthored: boolean;
   /** True only for a report that continues an existing workspace turn. */
   workspaceTurnContinuation: boolean;
   addCount: number;
   syntheticCount: number;
   agentInitiatedCount: number;
+  launchesTurnCount: number;
   // Per-add origins and Stop probes: dequeueNext folds each add's into the dispatched send's.
   acceptanceOrigins: Array<
     { origin: TurnAcceptanceOrigin } & Pick<
@@ -391,6 +422,7 @@ interface QueueEntry {
    */
   lastAddedAtMs: number;
   onCanceled?: (reason: string) => Promise<void> | void;
+  cliReceipt?: CliSendReceipt;
   onAccepted?: () => Promise<void> | void;
   onAcceptedPreStreamFailure?: (error: SendMessageError) => Promise<void> | void;
   cancelState?: { canceledBeforeAcceptance: boolean };
@@ -419,6 +451,16 @@ function isEntryDispatchable(entry: QueueEntry): boolean {
 }
 
 /**
+ * Where a queue takes entry ids and the time of an add that carries no authoredAtMs. Production
+ * takes the defaults; a test passes fixed sources so that ids and enqueuedAtMs, and with them a
+ * replayed sequence, are deterministic.
+ */
+export interface MessageQueueDeps {
+  newEntryId?: () => string;
+  now?: () => number;
+}
+
+/**
  * FIFO queue of messages sent during active streaming.
  *
  * The queue holds ordered entries that dispatch one at a time (see dequeueNext):
@@ -443,6 +485,30 @@ function isEntryDispatchable(entry: QueueEntry): boolean {
  */
 export class MessageQueue {
   private entries: QueueEntry[] = [];
+  private readonly newEntryId: () => string;
+  private readonly now: () => number;
+
+  constructor(deps: MessageQueueDeps = {}) {
+    this.newEntryId = deps.newEntryId ?? (() => randomUUID());
+    this.now = deps.now ?? (() => Date.now());
+  }
+
+  /** Send now interrupts the active turn, not independent requests waiting behind it. Snapshot
+   * only live entries before that interrupt; never revive a request a previous Stop withdrew. */
+  captureReceiptedQueue() {
+    const live = this.entries.filter(
+      (entry) => entry.cliReceipt != null && isEntryDispatchable(entry)
+    );
+    return (isStale: () => boolean, capture: CompactionReplacementCapture) => {
+      for (const entry of live) {
+        for (const add of entry.acceptanceOrigins) {
+          add.compactionAdmissionStale = isStale;
+          add.readCompactionAdmission = () =>
+            Promise.resolve({ success: true, data: { ...capture } });
+        }
+      }
+    };
+  }
 
   /** Carry queued work across only its own durably committed context reset. */
   advanceCompactionAdmission(
@@ -486,16 +552,10 @@ export class MessageQueue {
   countAgentPeerMessageEntries(): number {
     // The dedupe-key prefix also matches triggers whose muxMetadata was replaced by a
     // workspace-turn correlation (upward sends into a delegated turn keep the peer count).
-    // Family-message entries (task_message_parent/sibling) are recognized by their payload row:
-    // their triggers carry neither marker, and they share the same queue cap.
     return this.entries.filter(
       (entry) =>
         isAgentPeerMessageMetadata(entry.muxMetadata) ||
-        entry.dedupeKey?.startsWith(AGENT_PEER_MESSAGE_DEDUPE_PREFIX) === true ||
-        (entry.preTurnMessages?.some(
-          (row) => row.metadata?.muxMetadata?.type === "family-message"
-        ) ??
-          false)
+        entry.dedupeKey?.startsWith(AGENT_PEER_MESSAGE_DEDUPE_PREFIX) === true
     ).length;
   }
 
@@ -538,9 +598,7 @@ export class MessageQueue {
       const metadata = entry.muxMetadata;
       return (
         isWorkspaceTurnMetadata(metadata) &&
-        metadata.taskHandleId === taskHandleId &&
-        metadata.ownerWorkspaceId === ownerWorkspaceId &&
-        metadata.turnId === turnId
+        sameWorkspaceTurn(metadata, { taskHandleId, ownerWorkspaceId, turnId })
       );
     });
   }
@@ -589,9 +647,7 @@ export class MessageQueue {
     const metadata = this.nextDispatchableEntry()?.muxMetadata;
     return (
       isWorkspaceTurnMetadata(metadata) &&
-      metadata.taskHandleId === taskHandleId &&
-      metadata.ownerWorkspaceId === ownerWorkspaceId &&
-      metadata.turnId === turnId
+      sameWorkspaceTurn(metadata, { taskHandleId, ownerWorkspaceId, turnId })
     );
   }
 
@@ -663,18 +719,15 @@ export class MessageQueue {
       // Withdrawn entries drain as no-ops: neither predecessors nor correlation holders, as in
       // hasAllWorkspaceTurnContinuations.
       if (!isEntryDispatchable(entry)) continue;
-      const metadata = isWorkspaceTurnMetadata(entry.muxMetadata) ? entry.muxMetadata : undefined;
-      const matchesPriorCorrelation =
-        metadata != null &&
-        !hasUnrelatedPredecessor &&
-        (priorCorrelation == null ||
-          (metadata.taskHandleId === priorCorrelation.taskHandleId &&
-            metadata.ownerWorkspaceId === priorCorrelation.ownerWorkspaceId &&
-            metadata.turnId === priorCorrelation.turnId));
-
-      if (metadata == null) {
+      const metadata = entry.muxMetadata;
+      if (!isWorkspaceTurnMetadata(metadata)) {
         hasUnrelatedPredecessor = true;
-      } else if (!matchesPriorCorrelation) {
+        continue;
+      }
+      if (
+        hasUnrelatedPredecessor ||
+        (priorCorrelation != null && !sameWorkspaceTurn(metadata, priorCorrelation))
+      ) {
         hasUnrelatedPredecessor = true;
         if (entry.workspaceTurnContinuation) {
           // Mirror WorkspaceService.stripWorkspaceTurnCorrelation for entries whose correlation
@@ -683,8 +736,11 @@ export class MessageQueue {
           const peerTrigger = getValidAgentPeerTriggerMeta(metadata.agentPeerMessageTrigger);
           entry.muxMetadata =
             peerTrigger != null ? { type: "agent-peer-message", ...peerTrigger } : undefined;
-          entry.onCanceled = undefined;
-          entry.onAcceptedPreStreamFailure = undefined;
+          // A sender's receipt survives the downgrade; it does not settle the delegated owner.
+          if (entry.cliReceipt == null) {
+            entry.onCanceled = undefined;
+            entry.onAcceptedPreStreamFailure = undefined;
+          }
         }
       } else {
         priorCorrelation ??= metadata;
@@ -700,7 +756,7 @@ export class MessageQueue {
     const visibleEntries: QueueEntry[] = [];
     const hiddenEntries: QueueEntry[] = [];
     for (const entry of this.entries) {
-      if (entry.userAuthored) {
+      if (belongsToComposer(entry)) {
         entry.dispatchMode = mode;
         visibleEntries.push(entry);
       } else {
@@ -807,17 +863,13 @@ export class MessageQueue {
       queuedDigests.has(identity.id)
     );
 
-    const incomingHasAcceptedCallbacks =
-      internal?.onAccepted != null ||
-      internal?.onAcceptedPreStreamFailure != null ||
-      internal?.onCanceled != null ||
-      internal?.cancelSignal != null;
     const incomingIsUserAuthored =
       internal?.synthetic !== true && internal?.agentInitiated !== true;
     // Sealed entries must own their turn end-to-end: workspace-turn metadata and
     // internal callbacks correlate to exactly one dispatch, and display metadata
     // must not leak onto batched follow-ups.
     const incomingIsSealed =
+      hasDispatchCallbacks(internal) ||
       internal?.sealed === true ||
       overlapsQueuedSendIds ||
       // A keyed add owns its entry, so prefix removal takes exactly the keyed send.
@@ -828,7 +880,7 @@ export class MessageQueue {
       isPlanReviewMetadata(options?.muxMetadata) ||
       hasSnapshotRefs(options?.muxMetadata) ||
       // Pre-turn rows must stay 1:1 with their triggering text: batching two
-      // family sends would join their triggers while both payload rows pile
+      // agent messages would join their triggers while both payload rows pile
       // onto one entry, and the payloads would then persist adjacently.
       (internal?.preTurnMessages?.length ?? 0) > 0 ||
       // A staleness probe gates exactly one dispatch; batching would let one
@@ -844,8 +896,7 @@ export class MessageQueue {
       internal?.taskTurnKind != null ||
       // An ACP prompt's turn binds the one dispatch that carries its correlation (#5170):
       // batching would drop that correlation or lend it to other messages.
-      options?.acpPromptId != null ||
-      incomingHasAcceptedCallbacks;
+      options?.acpPromptId != null;
     const incomingMode = options?.queueDispatchMode ?? "tool-end";
 
     const tail = this.entries[this.entries.length - 1];
@@ -864,7 +915,7 @@ export class MessageQueue {
       }
     } else {
       entry = {
-        entryId: randomUUID(),
+        entryId: this.newEntryId(),
         messages: [],
         authoredMessages: [],
         fileParts: [],
@@ -881,6 +932,7 @@ export class MessageQueue {
         taskTurnKind: internal?.taskTurnKind,
         // Each of these seals its add, so only the add that creates an entry carries one.
         onCanceled: internal?.onCanceled,
+        cliReceipt: internal?.cliReceipt,
         onAccepted: internal?.onAccepted,
         onAcceptedPreStreamFailure: internal?.onAcceptedPreStreamFailure,
         cancelSignal: internal?.cancelSignal,
@@ -892,6 +944,7 @@ export class MessageQueue {
         addCount: 0,
         syntheticCount: 0,
         agentInitiatedCount: 0,
+        launchesTurnCount: 0,
         acceptanceOrigins: [],
         // 0, not Date.now(): every add (including the entry-creating one)
         // folds its authoring time in below via max(); seeding with the
@@ -942,13 +995,14 @@ export class MessageQueue {
     // the entry — a plain overwrite would let an older pre-goal message mask
     // a later post-goal stop/correction, satisfying the pre-goal guard and
     // granting the agent another autonomous turn despite the intervention.
-    entry.lastAddedAtMs = Math.max(entry.lastAddedAtMs, internal?.authoredAtMs ?? Date.now());
+    entry.lastAddedAtMs = Math.max(entry.lastAddedAtMs, internal?.authoredAtMs ?? this.now());
     if (internal?.synthetic === true) {
       entry.syntheticCount += 1;
     }
     if (internal?.agentInitiated === true) {
       entry.agentInitiatedCount += 1;
     }
+    entry.launchesTurnCount += Number(launchesTurnOf(internal));
 
     // Reorder only after muxMetadata/callbacks are populated: correlation revalidation must see
     // the promoted entry's own workspace-turn metadata, or skipped same-turn continuations would
@@ -989,7 +1043,7 @@ export class MessageQueue {
    * but must not appear in or restore over the user's composer.
    */
   private getVisibleEntries(): QueueEntry[] {
-    return this.entries.filter((entry) => entry.userAuthored);
+    return this.entries.filter(belongsToComposer);
   }
 
   /** The entry's artifact-send metadata (Artifacts M5b); entries carrying it are sealed sends. */
@@ -1145,7 +1199,7 @@ export class MessageQueue {
   private restorableEntries(entries: readonly QueueEntry[]): QueueEntry[] {
     return entries.filter(
       (entry) =>
-        entry.userAuthored &&
+        belongsToComposer(entry) &&
         this.getAcceptanceOrigin(entry) === "manual" &&
         !entry.cancelSignal?.aborted &&
         entry.admissionStale?.() !== true &&
@@ -1178,6 +1232,14 @@ export class MessageQueue {
    */
   getClearCallbacks(): QueueClearCallbacks[] {
     return clearCallbacksOfEntries(this.entries);
+  }
+
+  /** Editing the visible card withdraws only the sends whose text the composer gets back. */
+  clearComposer(): QueueClearCallbacks[] {
+    const removed = this.getVisibleEntries();
+    this.entries = this.entries.filter((entry) => !belongsToComposer(entry));
+    for (const entry of removed) entry.turnAdmission?.onDisposed("canceled-before-admission");
+    return clearCallbacksOfEntries(removed);
   }
 
   /**
@@ -1240,7 +1302,7 @@ export class MessageQueue {
    * Returns false when no user-authored entry is pending.
    */
   prioritizeNextUserEntry(): boolean {
-    const index = this.entries.findIndex((entry) => entry.userAuthored);
+    const index = this.entries.findIndex(belongsToComposer);
     if (index === -1) {
       return false;
     }
@@ -1309,7 +1371,7 @@ export class MessageQueue {
     // Same selection as a Stop restore minus the staleness probe (that probe is what refused it):
     // only the user's own manual input is held; automatic and synthetic sends are just refused.
     if (
-      !entry.userAuthored ||
+      !belongsToComposer(entry) ||
       this.getAcceptanceOrigin(entry) !== "manual" ||
       entry.cancelSignal?.aborted === true
     ) {
@@ -1437,15 +1499,15 @@ export class MessageQueue {
       ...(automaticAcceptance ? { acceptanceOrigin: "automatic" as const } : {}),
       ...(allAddsAreSynthetic ? { synthetic: true } : {}),
       ...(allAddsAreAgentInitiated ? { agentInitiated: true } : {}),
+      // A batch that mixes a launch with other input runs within the last launch's tools.
+      ...launchesTurnFields(entry.launchesTurnCount === entry.addCount),
       ...(entry.goalKind != null ? { goalKind: entry.goalKind, goalId: entry.goalId } : {}),
       ...(entry.taskTurnKind != null ? { taskTurnKind: entry.taskTurnKind } : {}),
-      ...(entry.onCanceled != null ? { onCanceled: entry.onCanceled } : {}),
+      ...clearCallbacksFor(entry),
       ...(entry.cancelState != null ? { cancelState: entry.cancelState } : {}),
       ...(entry.cancelSignal != null ? { cancelSignal: entry.cancelSignal } : {}),
+      ...(entry.cliReceipt != null ? { cliReceipt: entry.cliReceipt } : {}),
       ...(entry.onAccepted != null ? { onAccepted: entry.onAccepted } : {}),
-      ...(entry.onAcceptedPreStreamFailure != null
-        ? { onAcceptedPreStreamFailure: entry.onAcceptedPreStreamFailure }
-        : {}),
       ...(entry.preTurnMessages != null && entry.preTurnMessages.length > 0
         ? { preTurnMessages: entry.preTurnMessages }
         : {}),

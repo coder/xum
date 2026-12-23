@@ -32,6 +32,7 @@ export type ChatActivityId =
   | "todo"
   | "sub-agents"
   | "background-bashes"
+  | "watchers"
   | "reviews"
   | "chat-instructions";
 
@@ -43,8 +44,9 @@ export const CHAT_ACTIVITY_ORDER: Record<ChatActivityId, number> = {
   todo: 0,
   "sub-agents": 1,
   "background-bashes": 2,
-  reviews: 3,
-  "chat-instructions": 4,
+  watchers: 3,
+  reviews: 4,
+  "chat-instructions": 5,
 };
 
 /** What the line's one panel slot can hold: a chip's panel, or the "+N" chip's list of hidden chips. */

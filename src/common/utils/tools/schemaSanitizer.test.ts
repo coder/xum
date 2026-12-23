@@ -500,6 +500,24 @@ describe("schemaSanitizer", () => {
       expect(accepts(sanitized, { a: "x", b: null })).toBe(true);
     });
 
+    it("keeps a name the node requires non-nullable in the anyOf branch that declares it", () => {
+      const sanitized = sanitizeWorkflowAgentReportSchemaForOpenAI({
+        required: ["a"],
+        anyOf: [{ type: "object", properties: { a: { type: "string" }, b: { type: "string" } } }],
+      });
+
+      // A null on a is no omission (the host rejects it), so strict mode must not offer it.
+      expect(sanitized.anyOf).toEqual([
+        {
+          type: "object",
+          properties: { a: { type: "string" }, b: { type: ["string", "null"] } },
+          additionalProperties: false,
+          required: ["a", "b"],
+        },
+      ]);
+      expect(accepts(sanitized, { a: null, b: null })).toBe(false);
+    });
+
     it("makes type-list objects strict and drops object size bounds", () => {
       const sanitized = sanitizeWorkflowAgentReportSchemaForOpenAI({
         type: "object",

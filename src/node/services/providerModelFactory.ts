@@ -2385,8 +2385,8 @@ export class ProviderModelFactory {
         if (
           serviceTier.success &&
           serviceTierAvailable &&
-          // Ultrafast (and Flex on GPT-6.2) is model-gated: drop it rather than send a
-          // tier the model rejects.
+          // Ultrafast (and Flex on GPT-6.2 and GPT-6.3 Astra) is model-gated: drop it
+          // rather than send a tier the model rejects.
           openaiModelSupportsServiceTier(modelString, serviceTier.data, serviceTierRouteOptions)
         ) {
           serviceTierDefault = {
@@ -3553,13 +3553,16 @@ export class ProviderModelFactory {
     );
     if (!result.success) return result;
 
-    if (result.data.coderWire?.origin === "openai") {
+    const { coderWire } = result.data;
+    if (coderWire?.origin === "openai") {
       // Coder's SDK protocol comes from the selected instance, not direct
       // OpenAI preferences (or a caller's requested wire format).
       optionsMuxProviderOptions.openai = {
         ...optionsMuxProviderOptions.openai,
         wireFormat:
-          result.data.coderWire.providerType === "openai" ? "responses" : "chatCompletions",
+          coderGatewayWireProtocol(coderWire.providerType, coderWire.modelId) === "openai-responses"
+            ? "responses"
+            : "chatCompletions",
       };
     }
 

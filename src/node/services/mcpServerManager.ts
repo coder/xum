@@ -4,7 +4,7 @@ import { isPluginMcpServerAllowed, type PluginMcpPolicy } from "./agentPlugins/r
 import { getOwn } from "@/common/utils/getOwn";
 import * as fsPromises from "node:fs/promises";
 import * as path from "node:path";
-import type { OAuthClientProvider, PriorDiscovery } from "@modelcontextprotocol/client";
+import type { AuthProvider, PriorDiscovery } from "@modelcontextprotocol/client";
 import { jsonSchema, type Tool } from "ai";
 import { getExecutionScope } from "./tools/withExecutionScope";
 import { MCPIconRegistry, type MCPIconOwner } from "./mcpIconRegistry";
@@ -1082,7 +1082,7 @@ async function runServerTest(
         transport: "http" | "sse" | "auto";
         url: string;
         headers?: ResolvedHeaders;
-        authProvider?: OAuthClientProvider;
+        authProvider?: AuthProvider;
       },
   projectPath: string,
   logContext: string,

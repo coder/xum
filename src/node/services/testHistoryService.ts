@@ -40,11 +40,11 @@ export async function createTestHistoryService(options?: {
   tempDir: string;
   cleanup: () => Promise<void>;
 }> {
-  const tempDir = path.join(
-    os.tmpdir(),
-    `xum-test-history-${Date.now()}-${Math.random().toString(36).slice(2)}`
-  );
-  await fs.mkdir(tempDir, { recursive: true });
+  // mkdtemp, never a name from Date.now() and Math.random(): under a harness that seeds
+  // Math.random per test (the retired oracle gap check did), two copies of one test that ran in the
+  // same millisecond shared one root and removed each other's files. mkdtemp's name is not seeded,
+  // and it never reuses a path.
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "xum-test-history-"));
   const config = new Config(tempDir);
   const files = buildSessionFiles(options?.files ?? SessionFilesNode);
   const locks = buildSessionLocks(options?.locks ?? SessionLocksNode);

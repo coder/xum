@@ -301,6 +301,8 @@ describe("AgentSession edit precondition", () => {
    */
   function preparingStream() {
     const resolvers: Array<() => void> = [];
+    // A test can release before the turn's preparation reaches streamMessage.
+    let released = false;
     const streamMessage: AgentSessionHarness["aiService"]["streamMessage"] = (opts) =>
       new Promise((resolve) => {
         const resolveOk = () =>
@@ -311,11 +313,15 @@ describe("AgentSession edit precondition", () => {
               )
             )
           );
-        if (opts.abortSignal?.aborted === true) return resolveOk();
+        if (released || opts.abortSignal?.aborted === true) return resolveOk();
         opts.abortSignal?.addEventListener("abort", resolveOk, { once: true });
         resolvers.push(resolveOk);
       });
-    return { streamMessage, release: () => resolvers.forEach((resolve) => resolve()) };
+    const release = () => {
+      released = true;
+      resolvers.forEach((resolve) => resolve());
+    };
+    return { streamMessage, release };
   }
 
   it("(f1) an edit during a stream whose interruption leaves the range unchanged succeeds", async () => {

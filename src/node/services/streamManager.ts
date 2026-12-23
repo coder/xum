@@ -1,4 +1,5 @@
 import { estimateToolResultSize } from "@/common/utils/compaction/contextBudget";
+import { bashResultRequestsNewContext } from "@/common/utils/tools/bridgeCalls";
 import { ContextBudgetBlockedError } from "./contextBudgetError";
 import {
   createContextBudgetAnchor,
@@ -29,7 +30,7 @@ import {
   normalizeUsage,
   withCacheWriteMetadata,
 } from "@/common/utils/tokens/usageHelpers";
-import { buildRequiredToolPatterns } from "@/common/utils/tools/toolPolicy";
+import { buildBoundedRequiredToolPatterns } from "@/common/utils/tools/toolPolicy";
 import { isAgentToolsDisabled } from "@/node/utils/agentToolsDisabled";
 import {
   collectDeferLoadingToolNames,
@@ -40,7 +41,7 @@ import {
 import { StreamingTokenTracker } from "@/node/utils/main/StreamingTokenTracker";
 import { countTokens } from "@/node/utils/main/tokenizer";
 import type { MCPServerManager } from "@/node/services/mcpServerManager";
-import { ToolCallDisplayRegistry, type ExecutionScope } from "./toolCallDisplayRegistry";
+import { ToolCallDisplayRegistry } from "./toolCallDisplayRegistry";
 import type { Runtime } from "@/node/runtime/Runtime";
 import type { SessionUsageService } from "./sessionUsageService";
 import { resolveModelForMetadata } from "@/common/utils/providers/modelEntries";
@@ -62,7 +63,6 @@ import {
   metadataModelIdentity,
   TurnEventEmitter,
   TurnEvents,
-  type NestedToolEvent,
 } from "@/node/services/turnEngine/TurnEvents";
 import type { HostClock } from "@/node/utils/hostClock";
 import type {
@@ -115,6 +115,7 @@ import {
 } from "@/node/services/turnEngine/StepApply";
 import { TurnResources } from "@/node/services/turnEngine/TurnResources";
 import { TurnEngine, type TurnExecutionOptions } from "@/node/services/turnEngine/TurnEngine";
+import { raceWithAbortAndTimeout } from "@/node/utils/concurrency/withTimeout";
 export {
   createTurnCompletionController,
   type TurnExecutionOptions,
@@ -135,13 +136,27 @@ export interface StreamManagerOptions {
   hostClock?: HostClock;
 }
 
+/**
+ * Input that waits for a settled step (an owed bash-monitor wake) queues before the queued-input
+ * check reads the queue. An abort ends the wait: the code that aborted can hold what it needs.
+ */
+async function queueSettledStepInput(
+  request: Pick<StreamRequestConfig, "queueSettledStepInput">,
+  abortSignal: AbortSignal | undefined
+): Promise<void> {
+  const queued = request.queueSettledStepInput?.();
+  if (queued != null) await raceWithAbortAndTimeout(queued, { signal: abortSignal });
+}
+
 /** The request fields the stop conditions read, and the stop cause they record. */
 type StopWhenRequest = Pick<
   StreamRequestConfig,
   | "hasQueuedMessages"
   | "getQueuedInputStopCause"
+  | "queueSettledStepInput"
   | "stopCause"
   | "toolPolicy"
+  | "toolPolicyBound"
   | "onStepSettled"
   | "modelString"
   | "tools"
@@ -150,6 +165,7 @@ type StopWhenRequest = Pick<
   | "system"
   | "messages"
   | "toolSearchState"
+  | "bridgedTools"
 >;
 
 type StopConditionOptions = Parameters<ReturnType<typeof stepCountIs>>[0];
@@ -198,6 +214,29 @@ function hasSuccessfulRequiredToolResult(
         isSuccessfulToolOutput(toolResult.output)
     ) ?? false
   );
+}
+
+/**
+ * The tools a swap prefix lists (the same list as the turn's own transition: native deferred
+ * tools stay unlisted until loaded) and the native deferred ones its rows may reference.
+ */
+function prefixSwapToolNames(request: Pick<StreamRequestConfig, "tools" | "toolSearchState">) {
+  const tools = request.tools ?? {};
+  const deferLoadingToolNames = [...collectDeferLoadingToolNames(tools)];
+  return {
+    toolNamesForSentinel:
+      computeLoadedToolNames(request.toolSearchState)?.sort() ?? Object.keys(tools),
+    ...(deferLoadingToolNames.length > 0 ? { deferLoadingToolNames } : {}),
+  };
+}
+
+/**
+ * A tool result that asks for a new context window: a successful new_context call, or a bash call
+ * whose own `xum tool new_context` call succeeded while it ran in the foreground (bash-only).
+ */
+function requestsNewContext(result: { toolName: string; output: unknown }): boolean {
+  if (result.toolName === "bash") return bashResultRequestsNewContext(result.output);
+  return result.toolName === "new_context" && isSuccessfulToolOutput(result.output);
 }
 
 /**
@@ -322,7 +361,7 @@ export class StreamManager {
   private readonly usageLedger: UsageLedger;
   // Owns turn event delivery and workflow-run attachments (turnEngine/TurnEvents.ts).
   private readonly turnEvents: TurnEvents<WorkspaceStreamInfo>;
-  // Builds and emits part, stream-start and nested tool events, and replays streams.
+  // Builds and emits part and stream-start events, and replays streams.
   private readonly turnEventEmitter: TurnEventEmitter;
   // Builds each streamText call and prepares its steps (turnEngine/StepPreparation.ts).
   private readonly stepPreparation: StepPreparation;
@@ -463,6 +502,8 @@ export class StreamManager {
       getAggregatedProviderMetadata: (streamInfo) => this.getAggregatedProviderMetadata(streamInfo),
       buildPartialAssistantMessage: (streamInfo, options) =>
         this.buildPartialAssistantMessage(streamInfo, options),
+      flushPartialWrite: (workspaceId, streamInfo) =>
+        this.flushPartialWrite(workspaceId, streamInfo),
     });
     this.attemptLoop = new AttemptLoop({
       hostClock: this.hostClock,
@@ -507,8 +548,8 @@ export class StreamManager {
       providerRequest: this.providerRequest,
       historyService: this.historyService,
       streamTextOverride: this.streamTextOverride,
-      createStopWhenCondition: (request, stepTracker) =>
-        this.createStopWhenCondition(request, stepTracker),
+      createStopWhenCondition: (request, stepTracker, abortSignal) =>
+        this.createStopWhenCondition(request, stepTracker, abortSignal),
     });
     this.turnEventEmitter = new TurnEventEmitter(this.turnEvents, {
       // Forward to the field at call time: whitebox tests replace tokenTracker after
@@ -517,8 +558,6 @@ export class StreamManager {
         setModel: (model, metadataModel) => this.tokenTracker.setModel(model, metadataModel),
         countTokens: (text) => this.tokenTracker.countTokens(text),
       },
-      toolCallDisplayRegistry: this.toolCallDisplayRegistry,
-      getStream: (id) => this.workspaceStreams.get(id),
       flushPartialWrite: (id, info) => this.flushPartialWrite(id, info),
       schedulePartialWrite: (id, info) => this.schedulePartialWrite(id, info),
       turnReplayOffAfterServerTool,
@@ -921,9 +960,15 @@ export class StreamManager {
 
   private createStopWhenCondition(
     request: StopWhenRequest,
-    stepTracker?: StepMessageTracker
+    stepTracker?: StepMessageTracker,
+    abortSignal?: AbortSignal
   ): Array<ReturnType<typeof stepCountIs>> {
-    const requiredPatterns = buildRequiredToolPatterns(request.toolPolicy);
+    // A required tool the launch bound disables is not offered, so it is not required either.
+    const requiredPatterns = buildBoundedRequiredToolPatterns(
+      request.toolPolicy,
+      request.toolPolicyBound,
+      Object.keys(request.tools ?? {})
+    );
 
     return [
       ({ steps }) => {
@@ -934,7 +979,8 @@ export class StreamManager {
       // The SDK evaluates stop conditions only after every sibling tool result in the
       // model's current step settles. Do not move this to individual tool-call-end events:
       // that would abort the remaining calls the model emitted in the same batch.
-      (options) => this.stopAfterSettledStep(request, stepTracker, requiredPatterns, options),
+      (options) =>
+        this.stopAfterSettledStep(request, stepTracker, requiredPatterns, options, abortSignal),
       (options) => {
         if (!hasSuccessfulRequiredToolResult(options, requiredPatterns)) return false;
         request.stopCause ??= { kind: "required-tool" };
@@ -951,7 +997,8 @@ export class StreamManager {
     request: StopWhenRequest,
     stepTracker: StepMessageTracker | undefined,
     requiredPatterns: readonly RegExp[],
-    options: StopConditionOptions
+    options: StopConditionOptions,
+    abortSignal?: AbortSignal
   ): Promise<boolean> {
     const { steps } = options;
     const step = steps.at(-1);
@@ -962,6 +1009,7 @@ export class StreamManager {
         return true;
     }
     if (hasSuccessfulRequiredToolResult(options, requiredPatterns)) return false;
+    await queueSettledStepInput(request, abortSignal);
     const queuedInput = request.getQueuedInputStopCause?.();
     if (queuedInput != null) {
       request.stopCause ??= queuedInput;
@@ -995,34 +1043,32 @@ export class StreamManager {
       ...size,
       toolResultTokens,
       ...(nextRequestTokens != null ? { nextRequestTokens } : {}),
-      sessionHistoryAvailable: request.tools?.session_history != null,
-      newContextAvailable: request.tools?.new_context != null,
-      newContextRequested: step.toolResults.some(
-        (result) => result.toolName === "new_context" && isSuccessfulToolOutput(result.output)
-      ),
+      // Bash-only: the model calls bash and attach_file, and `xum tool` serves the turn's other tools.
+      sessionHistoryAvailable: (request.bridgedTools ?? request.tools)?.session_history != null,
+      newContextAvailable: (request.bridgedTools ?? request.tools)?.new_context != null,
+      newContextRequested: step.toolResults.some(requestsNewContext),
     });
     return applyContextBudgetDecision(request, outcome);
   }
 
   getPrefixSwapPreparation(workspaceId: string) {
     const info = this.workspaceStreams.get(workspaceId as WorkspaceId);
-    if (!info) return null;
-    const tools = info.request.tools ?? {};
-    const deferLoadingToolNames = [...collectDeferLoadingToolNames(tools)];
+    // The prefix is prepared for the provider the live request's messages were prepared for. A
+    // request that did not record it keeps its full context: a guessed provider rewrites the
+    // cached prefix and can send a form that provider rejects.
+    const providerForMessages = info?.request.providerForMessages;
+    if (!info || providerForMessages == null) return null;
     return {
-      requestProviderOptions: info.request.providerOptions,
       systemPrefix: requestSystemPrefix(info.request.messages),
       cacheEnabled: info.request.cacheEnabled ?? false,
       preparation: {
         effectiveAgentId: info.initialMetadata?.agentId ?? "exec",
-        // Same list as the turn's own transition: native deferred tools stay unlisted until loaded.
-        toolNamesForSentinel:
-          computeLoadedToolNames(info.request.toolSearchState)?.sort() ?? Object.keys(tools),
+        ...prefixSwapToolNames(info.request),
         effectiveThinkingLevel: ThinkingLevelSchema.parse(info.thinkingLevel ?? "off"),
         modelString: info.model,
-        providerForMessages: info.metadataModel.split(":", 1)[0],
+        providerForMessages,
         anthropicCacheTtl: info.request.anthropicCacheTtl,
-        ...(deferLoadingToolNames.length > 0 ? { deferLoadingToolNames } : {}),
+        toolCallReplayNamespace: info.request.toolCallReplayNamespace,
       },
     };
   }
@@ -1056,11 +1102,6 @@ export class StreamManager {
     stepTracker?: StepMessageTracker
   ): Awaited<ReturnType<typeof streamText>> {
     return this.stepPreparation.createStreamResult(request, abortController, stepTracker);
-  }
-
-  /** Emit a PTC code_execution nested tool event (TurnEventEmitter.emitNestedToolEvent). */
-  emitNestedToolEvent(scope: ExecutionScope, event: NestedToolEvent): void {
-    this.turnEventEmitter.emitNestedToolEvent(scope, event);
   }
 
   private emitStreamStart(

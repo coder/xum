@@ -39,6 +39,7 @@ function normalizeProfileFields(entry: Record<string, unknown>): AgentAiSubagent
 /** The entry fields other than the nested delegated `subagent` profile. */
 export const AGENT_AI_DEFAULTS_SCALAR_FIELDS = [
   ...AGENT_AI_SUBAGENT_PROFILE_FIELDS,
+  "chatServiceTier",
   "autoModelRouting",
   "autoThinkingLevel",
   "enabled",
@@ -99,6 +100,8 @@ export function normalizeAgentAiDefaults(raw: unknown): AgentAiDefaults {
 
     const normalized: AgentAiDefaultsEntry = {
       ...base,
+      // An invalid persisted chat speed is dropped so the chat inherits instead (self-healing).
+      chatServiceTier: ServiceTierSchema.safeParse(entry.chatServiceTier).data,
       autoModelRouting,
       autoThinkingLevel,
       enabled,

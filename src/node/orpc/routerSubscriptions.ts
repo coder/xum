@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type { FlightRecorderStatus } from "@/common/orpc/schemas/perfFlightRecorder";
 import type { ComputerUseStatus } from "@/common/orpc/schemas/computerUse";
 import type {
@@ -34,6 +35,7 @@ import { getSessionTapeReplay } from "@/node/services/sessionTapes/sessionTapeRe
 import { TIMELINE_DEFAULT_PAGE_LIMIT } from "@/node/services/timelineService";
 import type { LogEntry } from "@/node/services/logBuffer";
 import { subscribeLogFeed } from "@/node/services/logBuffer";
+import type { WatcherListItem } from "@/common/orpc/schemas/api";
 import {
   resolveMemoryProjectIdentity,
   toVirtualPath,
@@ -129,6 +131,23 @@ export function subscribeMcpAppEntrypointChanges(
     buffer: "latest",
     subscribe: (emit) =>
       context.mcpServerManager.onMcpAppCatalogChanged((changed) => {
+        if (changed === workspaceId) emit.push(undefined);
+      }),
+  });
+}
+
+/** Ticks when the workspace's goal board or goal history is written. */
+export function subscribeGoalBoardChanges(
+  context: ORPCContext,
+  workspaceId: string,
+  signal?: AbortSignal
+): AsyncGenerator<undefined> {
+  return runtimeSubscription<undefined>(context, {
+    signal,
+    // A tick only asks for a re-read: one pending tick covers any number of changes.
+    buffer: "latest",
+    subscribe: (emit) =>
+      context.workspaceGoalService.onBoardChanged((changed) => {
         if (changed === workspaceId) emit.push(undefined);
       }),
   });
@@ -567,6 +586,39 @@ export function subscribeWorkspaceActivity(
         context.workspaceService.off("usage-changed", onUsageChanged);
       };
     },
+  });
+}
+
+export function subscribeWatchers(context: ORPCContext, workspaceId: string, signal?: AbortSignal) {
+  const watchers = context.workspaceService.durableWatchers;
+  const service = context.workspaceService;
+  let reader: ReturnType<typeof createCoalescedReader> | undefined;
+  return runtimeSubscription<{ watchers: WatcherListItem[] }>(context, {
+    signal,
+    buffer: "latest",
+    subscribe: (emit) => {
+      let previous: WatcherListItem[] | undefined;
+      reader = createCoalescedReader({
+        read: async () => {
+          const current = await watchers.list(workspaceId);
+          if (isDeepStrictEqual(previous, current)) return;
+          previous = current;
+          emit.push({ watchers: current });
+        },
+        retryDelayMs: 1_000,
+      });
+      const onChange = (changedWorkspaceId: string) => {
+        if (changedWorkspaceId === workspaceId) reader?.trigger();
+      };
+      const unsubscribe = watchers.onChange(onChange);
+      service.onBackgroundBashChange(onChange);
+      return () => {
+        reader?.stop();
+        unsubscribe();
+        service.offBackgroundBashChange(onChange);
+      };
+    },
+    initialize: () => reader?.trigger(),
   });
 }
 

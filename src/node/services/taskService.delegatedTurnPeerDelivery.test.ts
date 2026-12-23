@@ -5,6 +5,7 @@ import { createMuxMessage } from "@/common/types/message";
 import type { WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
 import {
   streamEnd,
+  streamError,
   workspaceTurnManagerFor,
   workspaceTurnManagerInternals,
   workspaceTurnSnapshot,
@@ -17,9 +18,12 @@ import {
   startWorkspaceTurnForTest,
 } from "@/node/services/taskService.shared.testHarness";
 
-// #4997: a delegated workspace turn stays owner-only. A peer message from any other sender waits
+// #4997: a delegated workspace turn belongs to its owner. A peer message from another sender waits
 // until that turn settles and then runs as its own turn under the recipient's saved agent, so it
-// never runs inside the delegated turn, under its per-turn agent, or in the owner's result.
+// never runs inside the delegated turn, under its per-turn agent, or in the owner's result. The
+// exception is the turn's own work: a sub-agent the recipient created during the turn (or one of
+// its sub-agents) continues the turn, as the owner does (decision by Thomas Kosiewski (GitHub
+// ThomasK33), 2026-12-14, narrowing #5263 for the turn's own workers).
 
 type SendArgs = Parameters<WorkspaceHost["sendMessage"]>;
 
@@ -142,6 +146,13 @@ describe("TaskService delegated-turn peer delivery (#4997)", () => {
         update(workspace as unknown as Record<string, unknown>);
         return cfg;
       });
+    const addWorkspace = (workspace: Record<string, unknown>) =>
+      config.editConfig((cfg) => {
+        const project = cfg.projects.get(projectPath);
+        assert(project != null);
+        project.workspaces.push({ path: projectPath, ...workspace } as never);
+        return cfg;
+      });
     const holdPeerSends = () => {
       let release!: () => void;
       peerGate = new Promise((resolve) => (release = resolve));
@@ -160,6 +171,7 @@ describe("TaskService delegated-turn peer delivery (#4997)", () => {
       peerSendCount,
       nextPeerSend,
       edit,
+      addWorkspace,
       holdPeerSends,
       interceptNextPeerSend,
     };
@@ -167,14 +179,32 @@ describe("TaskService delegated-turn peer delivery (#4997)", () => {
 
   type Setup = Awaited<ReturnType<typeof setUp>>;
 
+  /** Adds a running sub-agent of `parentId`, created now (during the delegated turn). */
+  async function addSubAgentOf(s: Setup, parentId: string, id: string) {
+    await s.addWorkspace({
+      id,
+      name: id,
+      createdAt: new Date().toISOString(),
+      runtimeConfig: { type: "local" },
+      parentWorkspaceId: parentId,
+      taskStatus: "running",
+      agentType: "explore",
+      taskAttentionPolicy: "notify_on_terminal",
+    });
+  }
+
   const settle = {
     completed: (s: Setup) =>
       streamEnd(s.taskService, workspaceTurnStreamEndEvent(s.parentId, "msg_done", "Done")),
+    // A stream that failed with an error no retry recovers fails the turn.
     error: (s: Setup) =>
-      streamEnd(
-        s.taskService,
-        workspaceTurnStreamEndEvent(s.parentId, "msg_cut", "Partial", { finishReason: "length" })
-      ),
+      streamError(s.taskService, {
+        type: "error",
+        workspaceId: "childworkspace",
+        messageId: "msg_failed",
+        error: "Authentication failed",
+        errorType: "authentication",
+      }),
     interrupted: async (s: Setup) => {
       const result = await workspaceTurnManagerFor(s.taskService).interruptWorkspaceTurn(
         s.parentId,
@@ -186,7 +216,7 @@ describe("TaskService delegated-turn peer delivery (#4997)", () => {
 
   test.each([
     ["an opted-in unrelated root", "sender", "target_unrelated"],
-    ["a same-tree sub-agent", "sub", "target_ancestor"],
+    ["a sub-agent the recipient created before the turn", "sub", "target_ancestor"],
   ] as const)(
     "a message from %s waits for the delegated turn and runs as its own turn",
     async (_label, senderId, relation) => {
@@ -211,6 +241,48 @@ describe("TaskService delegated-turn peer delivery (#4997)", () => {
       });
     }
   );
+
+  test("a message from a sub-agent created during the turn continues the turn", async () => {
+    const s = await setUp();
+    // Spawned by the delegated turn: its creation time is after the turn's, and so is its own
+    // sub-agent's, whose work is the turn's work too.
+    await s.edit("sub", (workspace) => {
+      workspace.createdAt = new Date().toISOString();
+    });
+    await addSubAgentOf(s, "sub", "sub-of-sub");
+    for (const [index, senderId] of ["sub", "sub-of-sub"].entries()) {
+      const result = await s.taskService.sendAgentTreeMessage(
+        senderId,
+        TARGET_ID,
+        `Status ${index}`
+      );
+      expect(result).toMatchObject(
+        Ok({ delivery: "queued", relation: "target_ancestor", queueDispatchMode: "tool-end" })
+      );
+      expect(result.success && "awaitsDelegatedTurn" in result.data).toBe(false);
+      const [targetId, , options, internal] = s.peerSends[index];
+      expect(targetId).toBe(TARGET_ID);
+      expect(payloadText(s.peerSends[index])).toContain(`Status ${index}`);
+      // The delegated turn's correlation, so its response is the turn's work.
+      expect(options?.muxMetadata).toMatchObject({
+        type: "workspace-turn-task",
+        taskHandleId: HANDLE_ID,
+        ownerWorkspaceId: s.parentId,
+      });
+      expect(internal?.workspaceTurnContinuation).toBe(true);
+    }
+  });
+
+  test("a sub-agent of an older sub-agent waits, though it was created during the turn", async () => {
+    const s = await setUp();
+    // "sub" predates the turn, so the work it starts is not the turn's.
+    await addSubAgentOf(s, "sub", "late-grandchild");
+    const result = await s.taskService.sendAgentTreeMessage("late-grandchild", TARGET_ID, "Hi");
+    expect(result).toMatchObject(
+      Ok({ delivery: "queued", relation: "target_ancestor", awaitsDelegatedTurn: true })
+    );
+    expect(s.peerSends).toHaveLength(0);
+  });
 
   test("a fresh message queues behind messages still draining after the turn", async () => {
     const s = await setUp();
@@ -343,6 +415,33 @@ describe("TaskService delegated-turn peer delivery (#4997)", () => {
     expect(texts.filter((text) => text === "first")).toHaveLength(alreadyDelivered);
     expect(texts.at(-1)).toBe("later");
   }
+
+  // The sender was told the message waits and not to resend it, so its report (the normal end of
+  // its work) withdraws nothing. A stop, an archive or a removal still does (see above).
+  test("a waiting message from a sub-agent that reports before the turn ends is delivered once", async () => {
+    const s = await setUp();
+    expect(await s.taskService.sendAgentTreeMessage("sub", TARGET_ID, "first")).toMatchObject(
+      Ok({ delivery: "queued", relation: "target_ancestor", awaitsDelegatedTurn: true })
+    );
+    await s.edit("sub", (sub) => {
+      sub.taskStatus = "reported";
+      sub.reportedAt = new Date().toISOString();
+    });
+    const flushes = spyOn(s.taskService as unknown as TaskServiceInternals, "flushParkedPeerSends");
+    await settle.completed(s);
+    await Promise.all(flushes.mock.results.map((result) => result.value as Promise<void>));
+    flushes.mockRestore();
+    expect(s.peerSends).toHaveLength(1);
+    const [, , options, internal] = s.peerSends[0];
+    // Its own turn under the recipient's saved agent, after the delegated turn.
+    expect(options?.agentId).toBe("exec");
+    expect(options?.muxMetadata).toMatchObject({
+      type: "agent-peer-message",
+      fromWorkspaceId: "sub",
+    });
+    expect(internal?.workspaceTurnContinuation).toBe(false);
+    await expectOnlyLaterMessageDelivered(s, 1);
+  });
 
   test.each(["reserved", "accepted"] as const)(
     "a retry that meets a new %s delegated turn of its own sender is dropped, not correlated",

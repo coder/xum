@@ -13,11 +13,13 @@ import { parseThinkingInput, type ParsedThinkingInput } from "@/common/types/thi
 import { normalizeModelInput } from "@/common/utils/ai/normalizeModelInput";
 import assert from "@/common/utils/assert";
 import { getErrorMessage } from "@/common/utils/errors";
+import { formatJsonSchemaValidationErrors } from "@/common/utils/jsonSchemaSubset";
+import { jsonSchemaChecker } from "@/node/services/jsonSchemaCheck/boundedJsonSchemaCheck";
 import {
-  formatJsonSchemaValidationErrors,
-  validateJsonSchemaSubset,
-  validateJsonSchemaSubsetSchema,
-} from "@/common/utils/jsonSchemaSubset";
+  uncheckedReason,
+  type JsonSchemaCheckVerdict,
+  type JsonSchemaChecker,
+} from "@/node/services/jsonSchemaCheck/jsonSchemaCheckTasks";
 import {
   WORKFLOW_AGENT_RESERVATION_TIMEOUT_MS,
   WORKFLOW_ATTEMPT_SETTLEMENT_TIMEOUT_MS,
@@ -48,6 +50,28 @@ class WorkflowAgentOutputValidationError extends Error {
     super(message);
     this.name = "WorkflowAgentOutputValidationError";
   }
+}
+
+/** A step whose schema no worker could check does not start: nothing checks in its place. */
+function throwIfSchemaUnchecked(stepId: string, verdict: JsonSchemaCheckVerdict): void {
+  const reason = uncheckedReason(verdict);
+  if (reason != null) throw new Error(`Workflow agent step ${stepId} did not start: ${reason}`);
+}
+
+/**
+ * The error of a step result its check refused. Output that fails its schema is retried; a
+ * result no worker could check is the host's fault, and another attempt would fail the same way.
+ */
+function resultCheckError(
+  stepId: string,
+  verdict: Extract<JsonSchemaCheckVerdict, { success: false }>
+): Error {
+  const reason = uncheckedReason(verdict);
+  return reason != null
+    ? new Error(`agent ${stepId} structured output was not checked: ${reason}`)
+    : new WorkflowAgentOutputValidationError(
+        `agent ${stepId} structured output failed schema validation: ${formatJsonSchemaValidationErrors(verdict.errors)}`
+      );
 }
 
 const WORKFLOW_RUN_ALREADY_ACTIVE_PREFIX = "Workflow run is already active: ";
@@ -417,6 +441,7 @@ export class WorkflowRunnerLeaseHold {
 }
 
 export interface WorkflowRunnerRunOptions {
+  attentionPolicy?: WorkflowRunRecord["attentionPolicy"];
   onLeaseAcquired?: () => void;
   abortSignal?: AbortSignal;
   backgroundOnMessageQueued?: boolean;
@@ -451,6 +476,11 @@ export interface WorkflowRunnerOptions {
   clock?: WorkflowRunnerClock;
   /** Reservation liveness backstop; defaults to WORKFLOW_AGENT_RESERVATION_TIMEOUT_MS (tests shorten it). */
   reservationTimeoutMs?: number;
+  /**
+   * Checks each step's outputSchema and each child's structured output: the script and the
+   * child are model-written, so the process's schema-check worker by default.
+   */
+  jsonSchemaChecker?: JsonSchemaChecker;
 }
 
 const WORKFLOW_AGENT_MAX_ATTEMPTS = 3;
@@ -614,6 +644,7 @@ export class WorkflowRunner {
   private readonly runnerId: string;
   private readonly clock: WorkflowRunnerClock;
   private readonly reservationTimeoutMs: number;
+  private readonly jsonSchemaChecker: JsonSchemaChecker;
   private readonly taskEventMutex = new AsyncMutex();
   /**
    * Checkpointed attempts per active run, keyed by step identity. The cancellation drain settles
@@ -634,6 +665,7 @@ export class WorkflowRunner {
     this.reservationTimeoutMs =
       options.reservationTimeoutMs ?? WORKFLOW_AGENT_RESERVATION_TIMEOUT_MS;
     assert(this.reservationTimeoutMs > 0, "WorkflowRunner: reservationTimeoutMs must be positive");
+    this.jsonSchemaChecker = options.jsonSchemaChecker ?? jsonSchemaChecker();
   }
 
   async run(runId: string, options?: WorkflowRunnerRunOptions): Promise<WorkflowResult> {
@@ -1103,12 +1135,15 @@ export class WorkflowRunner {
     options: WorkflowRunnerRunOptions | undefined
   ): Promise<WorkflowRunRecord> {
     const script = options?.replaceScript;
-    if (script == null) {
-      return await this.runStore.getRun(runId);
+    const run =
+      script == null
+        ? await this.runStore.getRun(runId)
+        : await this.runStore.replaceScript(runId, script, { expectedLeaseOwnerId: this.runnerId });
+    // A bridged resume that loses the lease race must not change the active run's wake policy.
+    if (options?.attentionPolicy != null && options.attentionPolicy !== run.attentionPolicy) {
+      await this.runStore.setAttentionPolicy(runId, options.attentionPolicy);
     }
-    return await this.runStore.replaceScript(runId, script, {
-      expectedLeaseOwnerId: this.runnerId,
-    });
+    return run;
   }
 
   private async appendFailureStatus(
@@ -1501,7 +1536,7 @@ export class WorkflowRunner {
       createHandleId: (stepId: string) => string;
     }
   ): Promise<StartedWorkflowAgentHandle> {
-    const spec = parseWorkflowAgentSpec(rawSpec, {
+    const spec = await this.parseAgentSpec(rawSpec, {
       allowMissingOutputSchema: options.allowLegacyMissingOutputSchema,
     });
     assertWorkflowStepId(spec.id, "agent");
@@ -1598,7 +1633,7 @@ export class WorkflowRunner {
       );
     }
 
-    const resultSpec = normalizeWorkflowAgentSpecForExecution(spec, {
+    const resultSpec = await this.normalizeAgentSpecForExecution(spec, {
       allowMissingOutputSchema: options.allowLegacyMissingOutputSchema,
     });
     const startedAt =
@@ -1795,7 +1830,7 @@ export class WorkflowRunner {
       leaseGuard: WorkflowRunnerLeaseGuard;
     }
   ): Promise<StructuredTaskOutput> {
-    const spec = parseWorkflowAgentSpec(rawSpec, {
+    const spec = await this.parseAgentSpec(rawSpec, {
       allowMissingOutputSchema: options.allowLegacyMissingOutputSchema,
     });
     assertWorkflowStepId(spec.id, "agent");
@@ -1851,12 +1886,8 @@ export class WorkflowRunner {
     const { maxParallel } = parseParallelAgentsOptions(options.rawOptions);
 
     const results = new Array<StructuredTaskOutput>(rawSpecs.length);
-    const parsedSteps = rawSpecs.map((rawSpec) => {
-      const spec = parseWorkflowAgentSpec(rawSpec, {
-        allowMissingOutputSchema: options.allowLegacyMissingOutputSchema,
-      });
-      assertWorkflowStepId(spec.id, "parallel");
-      return { spec, inputHash: hashWorkflowStepInput(spec.id, spec) };
+    const parsedSteps = await this.parseParallelAgentSpecs(rawSpecs, {
+      allowMissingOutputSchema: options.allowLegacyMissingOutputSchema,
     });
     options.leaseGuard.throwIfLost();
     const existingSteps = await this.runStore.getSteps(
@@ -2657,7 +2688,7 @@ export class WorkflowRunner {
       // is reattached or discarded: a persisted report wins, a live child is awaited, and only
       // a positively absent report after settlement allows exactly one replacement.
       const resultSpec = usesTimeoutWait
-        ? normalizeWorkflowAgentSpecForExecution(step.spec, {
+        ? await this.normalizeAgentSpecForExecution(step.spec, {
             allowMissingOutputSchema: step.allowMissingOutputSchema,
           })
         : step.allowMissingOutputSchema
@@ -2719,7 +2750,7 @@ export class WorkflowRunner {
       }
     }
 
-    const resultSpec = normalizeWorkflowAgentSpecForExecution(step.spec, {
+    const resultSpec = await this.normalizeAgentSpecForExecution(step.spec, {
       allowMissingOutputSchema: step.allowMissingOutputSchema,
     });
     if (usesTimeoutWait || this.taskAdapter.createAgentTasks != null) {
@@ -3880,6 +3911,66 @@ export class WorkflowRunner {
     });
   }
 
+  /**
+   * parseWorkflowAgentSpec, then the step's outputSchema check. The script is model-written, so
+   * the check runs in the schema-check worker, before the step reserves or spawns anything.
+   */
+  private async parseAgentSpec(
+    rawSpec: unknown,
+    options: { allowMissingOutputSchema: boolean }
+  ): Promise<WorkflowAgentSpec> {
+    const spec = parseWorkflowAgentSpec(rawSpec, options);
+    if (options.allowMissingOutputSchema || spec.outputSchema === undefined) return spec;
+    const verdict = await this.jsonSchemaChecker.checkSchema(spec.outputSchema, {
+      requireObjectSchema: true,
+    });
+    throwIfSchemaUnchecked(spec.id, verdict);
+    if (!verdict.success) {
+      throw new Error(
+        `Workflow agent step ${spec.id} has invalid outputSchema: ${formatJsonSchemaValidationErrors(
+          verdict.errors
+        )}`
+      );
+    }
+    return spec;
+  }
+
+  /** A parallel() call's specs, parsed in order: the first invalid one names the failure. */
+  private async parseParallelAgentSpecs(
+    rawSpecs: unknown[],
+    options: { allowMissingOutputSchema: boolean }
+  ): Promise<Array<{ spec: WorkflowAgentSpec; inputHash: string }>> {
+    const parsedSteps: Array<{ spec: WorkflowAgentSpec; inputHash: string }> = [];
+    for (const rawSpec of rawSpecs) {
+      const spec = await this.parseAgentSpec(rawSpec, options);
+      assertWorkflowStepId(spec.id, "parallel");
+      parsedSteps.push({ spec, inputHash: hashWorkflowStepInput(spec.id, spec) });
+    }
+    return parsedSteps;
+  }
+
+  /**
+   * A legacy run's step (allowMissingOutputSchema) as it executes: no schema reads as `{}`, and
+   * one the subset rejects is dropped, so the step reports prose.
+   */
+  private async normalizeAgentSpecForExecution(
+    spec: WorkflowAgentSpec,
+    options: { allowMissingOutputSchema: boolean }
+  ): Promise<WorkflowAgentSpec> {
+    if (!options.allowMissingOutputSchema) {
+      return spec;
+    }
+    if (spec.outputSchema === undefined) {
+      return spec.markdownOnly === true ? spec : { ...spec, outputSchema: {} };
+    }
+    const verdict = await this.jsonSchemaChecker.checkSchema(spec.outputSchema, {
+      requireObjectSchema: true,
+    });
+    // Only a schema the subset rejects is dropped; one no worker could check is not.
+    throwIfSchemaUnchecked(spec.id, verdict);
+    return verdict.success ? spec : omitWorkflowAgentOutputSchema(spec);
+  }
+
   private async recordAgentResult(
     runId: string,
     sequence: WorkflowEventSequence,
@@ -3912,11 +4003,14 @@ export class WorkflowRunner {
         await this.recordFailedAgentAttempt(runId, sequence, step, message, settlement);
         throw new WorkflowAgentOutputValidationError(message);
       }
-      const validation = validateJsonSchemaSubset(step.spec.outputSchema, result.structuredOutput);
+      const validation = await this.jsonSchemaChecker.checkValue(
+        step.spec.outputSchema,
+        result.structuredOutput
+      );
       if (!validation.success) {
-        const message = `agent ${step.spec.id} structured output failed schema validation: ${formatJsonSchemaValidationErrors(validation.errors)}`;
-        await this.recordFailedAgentAttempt(runId, sequence, step, message, settlement);
-        throw new WorkflowAgentOutputValidationError(message);
+        const error = resultCheckError(step.spec.id, validation);
+        await this.recordFailedAgentAttempt(runId, sequence, step, error.message, settlement);
+        throw error;
       }
     }
     step.leaseGuard.throwIfLost();
@@ -4216,38 +4310,9 @@ function formatWorkflowApplyPatchReport(result: WorkflowApplyPatchResult): strin
   return `Patch from task ${result.taskId} failed: ${result.error ?? "unknown error"}`;
 }
 
-function normalizeWorkflowAgentSpecForExecution(
-  spec: WorkflowAgentSpec,
-  options: { allowMissingOutputSchema: boolean }
-): WorkflowAgentSpec {
-  if (!options.allowMissingOutputSchema) {
-    return spec;
-  }
-  if (spec.outputSchema === undefined) {
-    return spec.markdownOnly === true ? spec : { ...spec, outputSchema: {} };
-  }
-  const outputSchemaValidation = validateJsonSchemaSubsetSchema(spec.outputSchema, {
-    requireObjectSchema: true,
-  });
-  return outputSchemaValidation.success ? spec : omitWorkflowAgentOutputSchema(spec);
-}
-
 function omitWorkflowAgentOutputSchema(spec: WorkflowAgentSpec): WorkflowAgentSpec {
   const { outputSchema: _outputSchema, ...schemaLessSpec } = spec;
   return schemaLessSpec;
-}
-
-function validateWorkflowAgentOutputSchema(stepId: string, outputSchema: unknown): void {
-  const outputSchemaValidation = validateJsonSchemaSubsetSchema(outputSchema, {
-    requireObjectSchema: true,
-  });
-  if (!outputSchemaValidation.success) {
-    throw new Error(
-      `Workflow agent step ${stepId} has invalid outputSchema: ${formatJsonSchemaValidationErrors(
-        outputSchemaValidation.errors
-      )}`
-    );
-  }
 }
 
 function parseStartedWorkflowAgentHandle(rawHandle: unknown): StartedWorkflowAgentHandle {
@@ -4386,9 +4451,7 @@ function parseWorkflowAgentSpec(
       `Workflow agent step ${parsed.id} must declare outputSchema`
     );
   } else {
-    if (!options.allowMissingOutputSchema) {
-      validateWorkflowAgentOutputSchema(parsed.id, spec.outputSchema);
-    }
+    // WorkflowRunner.parseAgentSpec checks it, in the schema-check worker.
     parsed.outputSchema = spec.outputSchema;
   }
   if (spec.onRefusal !== undefined) {

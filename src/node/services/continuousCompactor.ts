@@ -19,7 +19,7 @@ import {
   type MuxMetadata,
 } from "@/common/types/message";
 import { selectRollingCut, type RollingCut } from "@/common/utils/compaction/rollingCut";
-import { estimateMuxMessageTokens } from "@/common/utils/messages/keepRecentTail";
+import { estimateMuxMessageTokens } from "@/common/utils/messages/messageTokenEstimate";
 import { isModelHiddenMessage } from "@/common/utils/messages/modelHiddenMessages";
 import { stripModelProviderPrefixes } from "@/common/types/thinking";
 import {
@@ -86,7 +86,6 @@ interface Dependencies {
   prepareSwap?(head: MuxMessage[]): Promise<{
     preparation: ContinuousCompactionJournal["preparation"];
     systemPrefix: ModelMessage[];
-    requestProviderOptions?: Record<string, unknown>;
     attachments: PostCompactionAttachment[];
     cacheEnabled: boolean;
     /** Provider-copy filter for the rebuilt prefix's source rows (see rebuildContinuousPrefix). */
@@ -605,10 +604,6 @@ export class ContinuousCompactor {
         sourceFingerprint: fingerprint(journalSourceRows(visibleRows, source, partIndex)),
         postCompactionAttachments: prepared.attachments,
         preparation: prepared.preparation,
-        requestProviderOptions:
-          prepared.requestProviderOptions == null
-            ? undefined
-            : exactJson(prepared.requestProviderOptions),
         providerFamily: prepared.preparation.providerForMessages,
         parentModel: context.model,
         summaryModel: staged.model,

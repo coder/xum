@@ -20,7 +20,7 @@ import * as agentDefinitionsService from "./agentDefinitions/agentDefinitionsSer
 import { RuntimeError } from "@/node/runtime/Runtime";
 import { getLegacyModeForAgentMetadata, resolveAgentForStream } from "./agentResolution";
 import { buildStreamSystemContext } from "./turnContextAssembler";
-import { applyToolPolicyAndExperiments } from "./toolAssembly";
+import { applyToolPolicyAndGrants } from "./toolAssembly";
 import { applyToolPolicy, type ToolPolicy } from "@/common/utils/tools/toolPolicy";
 import type { Tool } from "ai";
 import { z } from "zod";
@@ -49,11 +49,11 @@ function createSubagentMetadata(params: {
 
 describe("getLegacyModeForAgentMetadata", () => {
   test("omits legacy mode metadata for custom or derived agents", () => {
-    expect(getLegacyModeForAgentMetadata("explore", "exec")).toBeUndefined();
-    expect(getLegacyModeForAgentMetadata("custom-plan", "plan")).toBeUndefined();
-    expect(getLegacyModeForAgentMetadata("exec", "exec")).toBe("exec");
-    expect(getLegacyModeForAgentMetadata("plan", "plan")).toBe("plan");
-    expect(getLegacyModeForAgentMetadata("compact", "compact")).toBe("compact");
+    expect(getLegacyModeForAgentMetadata("explore", "exec", undefined)).toBeUndefined();
+    expect(getLegacyModeForAgentMetadata("custom-plan", "plan", undefined)).toBeUndefined();
+    expect(getLegacyModeForAgentMetadata("exec", "exec", undefined)).toBe("exec");
+    expect(getLegacyModeForAgentMetadata("plan", "plan", undefined)).toBe("plan");
+    expect(getLegacyModeForAgentMetadata("compact", "compact", undefined)).toBe("compact");
   });
 });
 
@@ -93,6 +93,7 @@ describe("resolveAgentForStream transport failures (#4438)", () => {
     );
     try {
       return await resolveAgentForStream({
+        launchBound: null,
         runtimeFactory: nodeRuntimeFactory,
         workspaceId: CHILD_WORKSPACE_ID,
         metadata,
@@ -156,6 +157,7 @@ describe("resolveAgentForStream agent identity", () => {
     };
 
     const result = await resolveAgentForStream({
+      launchBound: null,
       runtimeFactory: nodeRuntimeFactory,
       workspaceId: CHILD_WORKSPACE_ID,
       metadata,
@@ -223,6 +225,7 @@ describe("resolveAgentForStream agent identity", () => {
     };
 
     const result = await resolveAgentForStream({
+      launchBound: null,
       runtimeFactory: nodeRuntimeFactory,
       workspaceId: CHILD_WORKSPACE_ID,
       metadata,
@@ -293,6 +296,7 @@ describe("resolveAgentForStream agent identity", () => {
     };
 
     const result = await resolveAgentForStream({
+      launchBound: null,
       runtimeFactory,
       workspaceId: CHILD_WORKSPACE_ID,
       metadata: createSubagentMetadata({ projectPath, agentId: "", agentType: customAgentId }),
@@ -361,6 +365,7 @@ describe("resolveAgentForStream agent identity", () => {
     };
 
     const result = await resolveAgentForStream({
+      launchBound: null,
       runtimeFactory: nodeRuntimeFactory,
       workspaceId: CHILD_WORKSPACE_ID,
       metadata,
@@ -429,6 +434,7 @@ describe("resolveAgentForStream agent identity", () => {
     };
 
     const result = await resolveAgentForStream({
+      launchBound: null,
       runtimeFactory: nodeRuntimeFactory,
       workspaceId: CHILD_WORKSPACE_ID,
       metadata,
@@ -483,6 +489,7 @@ describe("resolveAgentForStream agent identity", () => {
     };
 
     const result = await resolveAgentForStream({
+      launchBound: null,
       runtimeFactory: nodeRuntimeFactory,
       workspaceId: CHILD_WORKSPACE_ID,
       metadata,
@@ -548,6 +555,7 @@ describe("resolveAgentForStream agent identity", () => {
     };
 
     const result = await resolveAgentForStream({
+      launchBound: null,
       runtimeFactory: nodeRuntimeFactory,
       workspaceId: CHILD_WORKSPACE_ID,
       metadata,
@@ -611,6 +619,7 @@ describe("resolveAgentForStream strict resolution", () => {
       ...(params.agentAiDefaults ? { agentAiDefaults: params.agentAiDefaults } : {}),
     };
     return await resolveAgentForStream({
+      launchBound: null,
       runtimeFactory: nodeRuntimeFactory,
       workspaceId: PARENT_WORKSPACE_ID,
       metadata: createTopLevelMetadata(params.projectPath),
@@ -946,6 +955,7 @@ describe("resolveAgentForStream per-request agent definition cache", () => {
       runtimeConfig: DEFAULT_RUNTIME_CONFIG,
     };
     const resolved = await resolveAgentForStream({
+      launchBound: null,
       runtimeFactory: nodeRuntimeFactory,
       workspaceId: metadata.id,
       metadata,
@@ -1137,7 +1147,15 @@ describe("resolveAgentForStream per-request agent definition cache", () => {
 describe("resolveAgentForStream caller tool policy keeps the advertised tool set", () => {
   // A per-turn caller policy must refuse calls, not remove tools: a removed tool changes the
   // tool block and misses the whole prompt cache (the turn-end TODO nudge did this).
-  const toolNames = ["bash", "file_read", "file_edit_insert", "todo_write", "task", "agent_report"];
+  const toolNames = [
+    "bash",
+    "file_read",
+    "file_edit_insert",
+    "todo_write",
+    "task",
+    "task_await",
+    "agent_report",
+  ];
   const fakeTools = (): Record<string, Tool> =>
     Object.fromEntries(
       toolNames.map((name) => [
@@ -1178,6 +1196,8 @@ describe("resolveAgentForStream caller tool policy keeps the advertised tool set
   interface ResolveParams {
     projectPath: string;
     subagent: boolean;
+    bashOnlyWorkspace?: boolean;
+    taskSettings?: ProjectsConfig["taskSettings"];
     callerToolPolicy: ToolPolicy | undefined;
   }
 
@@ -1192,6 +1212,7 @@ describe("resolveAgentForStream caller tool policy keeps the advertised tool set
           runtimeConfig: DEFAULT_RUNTIME_CONFIG,
         };
     const resolved = await resolveAgentForStream({
+      launchBound: null,
       runtimeFactory: nodeRuntimeFactory,
       workspaceId: metadata.id,
       metadata,
@@ -1200,7 +1221,8 @@ describe("resolveAgentForStream caller tool policy keeps the advertised tool set
       requestedAgentId: params.subagent ? "explore" : "exec",
       disableWorkspaceAgents: false,
       callerToolPolicy: params.callerToolPolicy,
-      cfg: createConfig(params.projectPath),
+      bashOnlyWorkspace: params.bashOnlyWorkspace,
+      cfg: { ...createConfig(params.projectPath), taskSettings: params.taskSettings },
       emitError: () => undefined,
     });
     if (!resolved.success) throw new Error("agent resolution failed");
@@ -1209,17 +1231,28 @@ describe("resolveAgentForStream caller tool policy keeps the advertised tool set
 
   async function advertisedTools(params: ResolveParams): Promise<Record<string, Tool>> {
     const resolved = await resolve(params);
-    return applyToolPolicyAndExperiments({
+    return applyToolPolicyAndGrants({
       allTools: fakeTools(),
       effectiveToolPolicy: resolved.effectiveToolPolicy,
       switchableAgentToolPolicies: resolved.switchableAgents?.map((agent) => agent.toolPolicy),
       callerToolPolicy: params.callerToolPolicy,
       activeAgentId: resolved.effectiveAgentId,
-      emitNestedToolEvent: () => undefined,
     });
   }
 
   const callOptions = { toolCallId: "call-1", messages: [], context: undefined };
+
+  test("at the flat task depth limit, bash-only can still await its background processes", async () => {
+    using tempDir = new DisposableTempDir("agent-resolution-jobs");
+    const input = {
+      projectPath: tempDir.path,
+      subagent: true,
+      callerToolPolicy: undefined,
+      taskSettings: { maxParallelAgentTasks: 1, maxTaskNestingDepth: 1 },
+    };
+    expect((await advertisedTools(input)).task_await).toBeUndefined();
+    expect((await advertisedTools({ ...input, bashOnlyWorkspace: true })).task_await).toBeDefined();
+  });
 
   test("a root exec turn with a caller deny advertises the same tools and refuses the call", async () => {
     using tempDir = new DisposableTempDir("agent-resolution-caller-policy-root");
@@ -1311,6 +1344,7 @@ describe("resolveAgentForStream agentAiSettingsChain (Cursor model: fast)", () =
     process.env.XUM_ROOT = path.join(tempDir.path, "xum-home");
     try {
       const result = await resolveAgentForStream({
+        launchBound: null,
         runtimeFactory: nodeRuntimeFactory,
         workspaceId: CHILD_WORKSPACE_ID,
         metadata,
@@ -1396,6 +1430,7 @@ describe("resolveAgentForStream with an unreachable foreign plugin agent (plugin
     };
     const resolve = (requestedAgentId: string) =>
       resolveAgentForStream({
+        launchBound: null,
         runtimeFactory: nodeRuntimeFactory,
         workspaceId: "main-workspace",
         metadata,
@@ -1467,6 +1502,7 @@ describe("resolveAgentForStream with the project's secrets", () => {
     };
     const resolve = (sandboxEnv?: NodeJS.ProcessEnv) =>
       resolveAgentForStream({
+        launchBound: null,
         runtimeFactory: nodeRuntimeFactory,
         workspaceId: metadata.id,
         metadata,

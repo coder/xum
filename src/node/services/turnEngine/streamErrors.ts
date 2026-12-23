@@ -221,6 +221,11 @@ const OPENAI_ENCRYPTED_CONTENT_UNVERIFIED_PATTERN =
 // index lives there). Routes without the drop_block control
 // (Coder gateway, custom providers) otherwise fail every retry identically.
 const ANTHROPIC_THINKING_SIGNATURE_INVALID_PATTERN = /Invalid `signature` in `thinking` block/;
+// Anthropic rejecting a replayed thinking block as changed. A row stored while a refusal
+// fallback still kept the refused response's output replays that response's thinking and
+// the fallback's as one assistant message, which fails every retry identically.
+const ANTHROPIC_THINKING_MODIFIED_PATTERN =
+  /blocks in the latest assistant message cannot be modified/;
 
 /**
  * The provider's Retry-After in ms from a failed request's response headers, or null when it
@@ -776,7 +781,9 @@ export function getReasoningReplayRejection(
   const cause: unknown = RetryError.isInstance(error) ? error.lastError : error;
   const statusCode = extractStatusCode(cause);
   if (isAnthropicMessagesModel(model)) {
-    return statusCode === 400 && errorMentions(cause, ANTHROPIC_THINKING_SIGNATURE_INVALID_PATTERN)
+    return statusCode === 400 &&
+      (errorMentions(cause, ANTHROPIC_THINKING_SIGNATURE_INVALID_PATTERN) ||
+        errorMentions(cause, ANTHROPIC_THINKING_MODIFIED_PATTERN))
       ? "anthropic"
       : null;
   }

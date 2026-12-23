@@ -95,8 +95,9 @@ export interface ProjectsConfig {
    */
   keepScreenAwake?: boolean;
   /**
-   * Defer MCP tool definitions out of the model-visible tool list until the model
-   * discovers them via tool_catalog_search. Absent = on; only `false` disables it.
+   * Defer MCP tool definitions (and, on Anthropic, rarely used built-ins) out of the
+   * model-visible tool list until the model discovers them via tool_catalog_search.
+   * Absent = on; only `false` disables it.
    */
   toolSearchEnabled?: boolean;
   /**

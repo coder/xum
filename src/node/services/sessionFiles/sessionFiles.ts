@@ -5,7 +5,7 @@
  * (historyService.ts, historyAppendProvenance.ts, historyScanner.ts, historyReplacementRows.ts,
  * sendIds.ts, compactionPendingState.ts, compactionCancellation.ts,
  * continuousCompactionJournal.ts, and extractStagedAttachmentPathsFromFile), with their node:fs
- * signatures, plus the three helpers they use. Add a member only when one of those files starts
+ * signatures, plus the helpers they use. Add a member only when one of those files starts
  * to call it. Type-only imports keep this module free of runtime dependencies, so di/tags.ts can
  * import it without a cycle.
  */
@@ -18,6 +18,8 @@ export interface SessionFiles {
     typeof nodeFsPromises,
     | "access"
     | "appendFile"
+    // The floor write removes a link or an empty directory at the floor path (historyService.ts).
+    | "lstat"
     | "mkdir"
     | "open"
     | "readdir"
@@ -46,4 +48,7 @@ export interface SessionFiles {
   ): Promise<void>;
   fsyncParentDirectory(target: string): Promise<void>;
   ensurePrivateDir(dirPath: string): Promise<void>;
+  // runtimeScratchDir.ts names a linked sessions dir by its real path for agent commands. Not
+  // promises.realpath: under Bun that reads `a\b` as `a/b` (src/node/utils/fs.ts says why).
+  realpathKeepingBackslash(target: string): Promise<string>;
 }

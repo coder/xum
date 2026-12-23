@@ -56,7 +56,7 @@ import {
 import { hasAnyConfiguredProvider, buildProvidersFromEnv } from "@/node/utils/providerRequirements";
 import { runBestEffortCleanup } from "./runCleanup";
 import { getParseOptions } from "./argv";
-import { exitAfterStdoutFlush } from "./processExit";
+import { exitAfterStdoutFlush, trackStdioWrites } from "./processExit";
 import { replaceRunConfig, resolveProjectDir, resolveProjectTrusted } from "./trust";
 
 const THINKING_LABELS_LIST = [...new Set(Object.values(THINKING_DISPLAY_LABELS))].join(", ");
@@ -277,7 +277,12 @@ async function disposeWorkflowResources(input: {
       { name: "agentSandbox.dispose", run: () => input.agentSandbox.dispose() },
       // Last: release the Effect runtime that owns the core graph; never rejects.
       ...(services
-        ? [{ name: "appRuntime.dispose", run: () => disposeAppRuntime(services.runtime.managed) }]
+        ? [
+            // After the processes end, so none keeps the bridge into teardown.
+            { name: "workspaceCli.stop", run: () => services.workspaceCli.stop() },
+            { name: "xumToolBridge.stop", run: () => services.xumToolBridge.stop() },
+            { name: "appRuntime.dispose", run: () => disposeAppRuntime(services.runtime.managed) },
+          ]
         : []),
     ],
     (stepName, error) => {
@@ -355,6 +360,8 @@ async function createWorkflowContext(options: {
     });
     codexOauthService = new CodexOauthService(runProvidersStore, services.providerService);
     services.turnRequestBuilderBindings.codexOauthService = codexOauthService;
+    // No user can answer a question or an approval card in any workspace of this workflow.
+    services.turnRequestBuilderBindings.noInteractiveUser = true;
     // Bind Coder OAuth to the REAL config (not the ephemeral tempDir copy):
     // Coder rotates the refresh token on every use, so persisting rotations
     // only to tempDir would strand ~/.xum/providers.jsonc with a consumed
@@ -672,6 +679,7 @@ export async function main(): Promise<number> {
 }
 
 if (require.main === module) {
+  trackStdioWrites();
   main()
     .then(exitAfterStdoutFlush)
     .catch((error: unknown) => {

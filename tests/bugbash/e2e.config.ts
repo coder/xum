@@ -145,7 +145,9 @@ const mockOrRealContext = [
   "fullscreen returns focus to the Artifacts panel; Artifacts shortcuts work only while focus is in",
   "the panel; the notifications bell button toggles notifications and opens its popover; the",
   "creation form remembers the last source branch, agent and model; sidebar draft previews update",
-  "after about one second; Ctrl+/ cycles to the next model; Fast mode is unavailable in this setup.",
+  "after about one second; Ctrl+/ cycles to the next model; Ctrl+Shift+F turns Fast mode on only",
+  "for a model that has it (on others a toast says why), and with real AI the test proxy refuses",
+  "Fast mode requests.",
 ].join(" ");
 
 const context = scenario === "bash-ai-proxy" ? bashAiProxyContext : mockOrRealContext;

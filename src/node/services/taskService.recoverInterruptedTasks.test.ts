@@ -10,6 +10,7 @@ import * as path from "node:path";
 import type { Config, Workspace as WorkspaceConfigEntry } from "@/node/config";
 import type { TaskService } from "@/node/services/taskService";
 import { log } from "@/node/services/log";
+import { createMuxMessage, type MuxMessage } from "@/common/types/message";
 import { Err, Ok, type Result } from "@/common/types/result";
 import {
   createTestConfig,
@@ -50,6 +51,7 @@ interface SendInternal {
   onAccepted?: () => Promise<void> | void;
   taskTurnKind?: string;
   queueDedupeKey?: string;
+  preTurnMessages?: MuxMessage[];
 }
 
 describe("TaskService.recoverInterruptedTasks paths before the split", () => {
@@ -104,6 +106,7 @@ describe("TaskService.recoverInterruptedTasks paths before the split", () => {
       testTaskSettings()
     );
     const sent: string[] = [];
+    const payloadRows: MuxMessage[] = [];
     const sendMessage = mock(
       async (
         workspaceId: string,
@@ -113,6 +116,7 @@ describe("TaskService.recoverInterruptedTasks paths before the split", () => {
       ): Promise<Result<void, { type: "unknown"; raw: string }>> => {
         const kind = internal?.taskTurnKind ?? internal?.queueDedupeKey ?? "untagged";
         sent.push(`${workspaceId}:${kind}`);
+        payloadRows.push(...(internal?.preTurnMessages ?? []));
         if ([options.failSendsTo].flat().includes(workspaceId)) {
           return Err({ type: "unknown", raw: "provider unavailable" });
         }
@@ -124,13 +128,16 @@ describe("TaskService.recoverInterruptedTasks paths before the split", () => {
       (workspaceId: string) => options.busy?.includes(workspaceId) ?? false
     );
     const { workspaceService } = createWorkspaceServiceMocks({ sendMessage, isBusyForMessage });
-    const { taskService } = createTaskServiceHarness(config, { workspaceService });
+    const { taskService, historyService } = createTaskServiceHarness(config, { workspaceService });
     const prompted = spyOn(internals(taskService), "promptTaskForRequiredCompletionTool");
     const settle = trackBackgroundWork(taskService);
     settles.push(settle);
     return {
       taskService,
+      historyService,
       sent,
+      /** The rows the sends put ahead of their user row: agent message payloads. */
+      payloadRows,
       /** Task ids the awaiting-report re-drive entered the completion prompt for. */
       promptedForCompletion: () => prompted.mock.calls.map(([taskId]) => taskId),
       recover: async () => {
@@ -264,6 +271,36 @@ describe("TaskService.recoverInterruptedTasks paths before the split", () => {
       "guidance-2",
     ]);
   });
+
+  test.each([true, false])(
+    "a guidance replay takes its provenance from the sender's context (project skill content: %s)",
+    async (senderCarries) => {
+      const { historyService, sent, payloadRows, recover } = await setup([
+        task("child", {
+          taskStatus: "running",
+          taskPendingGuidance: [{ ...GUIDANCE[0], fromWorkspaceId: PARENT_ID }],
+        }),
+      ]);
+      await historyService.appendToHistory(
+        PARENT_ID,
+        createMuxMessage("snapshot", "user", "SKILL BODY", {
+          timestamp: 1,
+          synthetic: true,
+          agentSkillSnapshot: {
+            skillName: "done",
+            scope: senderCarries ? "project" : "global",
+            sha256: "s",
+          },
+        })
+      );
+
+      await recover();
+
+      expect(sent).toEqual(["child:guidance-1"]);
+      expect(payloadRows).toHaveLength(1);
+      expect(payloadRows[0].metadata?.carriesProjectSkillContent === true).toBe(senderCarries);
+    }
+  );
 
   test("a guidance replay whose attempt another writer retired after the rotation sends nothing", async () => {
     const { taskService, sent, recover } = await setup([

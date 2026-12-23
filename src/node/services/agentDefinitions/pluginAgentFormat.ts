@@ -1,4 +1,4 @@
-import { KNOWN_MODELS, MODEL_ABBREVIATIONS } from "@/common/constants/knownModels";
+import { KNOWN_AND_RETIRED_MODEL_IDS, MODEL_ABBREVIATIONS } from "@/common/constants/knownModels";
 import { ThinkingLevelSchema } from "@/common/types/thinking";
 import assert from "@/common/utils/assert";
 import { TOOL_DEFINITIONS } from "@/common/utils/tools/toolDefinitions";
@@ -95,7 +95,7 @@ const CLAUDE_TOOLS: Readonly<Record<string, ClaudeToolMapping>> = {
   // The Xum tools for these do more than the Claude tool, so they are denylist-only.
   // task_stop and task_send_message/task_list reach outside the agent tree.
   TaskStop: denyOnly(["task_stop", "bash_background_terminate"]),
-  SendMessage: denyOnly(["task_send_message", "task_message_parent", "task_message_sibling"]),
+  SendMessage: denyOnly(["task_send_message"]),
   ListAgents: denyOnly(["task_list"]),
   // TaskOutput read background task output, as task_await and bash_output do.
   TaskOutput: denyOnly(["task_await", "bash_output"]),
@@ -355,8 +355,6 @@ function mapToolLists(raw: Record<string, unknown>): { remove: string[] } | unde
   return remove.length > 0 ? { remove } : undefined;
 }
 
-const KNOWN_MODEL_IDS = new Set<string>(Object.values(KNOWN_MODELS).map((model) => model.id));
-
 /**
  * Claude `model`: alias, bare Claude ID or `inherit`; Cursor `model`: `inherit`
  * or a Cursor ID. Map only what names a known Xum model: anything else
@@ -368,7 +366,7 @@ function mapModel(value: unknown): string | undefined {
   const model = value.trim();
   if (Object.hasOwn(MODEL_ABBREVIATIONS, model)) return model;
   const anthropicId = `anthropic:${model}`;
-  return KNOWN_MODEL_IDS.has(anthropicId) ? anthropicId : undefined;
+  return KNOWN_AND_RETIRED_MODEL_IDS.includes(anthropicId) ? anthropicId : undefined;
 }
 
 /**

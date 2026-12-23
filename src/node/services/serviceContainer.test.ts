@@ -63,7 +63,6 @@ import {
   Provider,
   ProvidersConfigStoreTag,
   QuickJSRuntimeFactoryTag,
-  Refine,
   SecretsStoreTag,
   Server,
   ServerAuth,
@@ -117,6 +116,7 @@ const ORPC_FIELD_TAGS: Record<
     ORPCContext,
     | "headers"
     | "rowTreeClient"
+    | "workspaceCli"
     | "effect/context"
     | "effect/wrap"
     | "perfFlightRecorder"
@@ -165,7 +165,6 @@ const ORPC_FIELD_TAGS: Record<
   memoryService: Memory,
   memoryMetaService: MemoryMeta,
   memoryConsolidationService: MemoryConsolidation,
-  refineService: Refine,
   sessionUsageService: SessionUsage,
   evaluationService: Evaluation,
   instructionsService: Instructions,
@@ -933,6 +932,7 @@ describe("ServiceContainer", () => {
     "projectService.watchProjectTrust",
     "agentResourceLimits.start",
     "agentSandbox.start",
+    "workspaceService.startDurableWatchers",
     "taskService.recoverInterruptedTasks",
   ];
 
@@ -1285,7 +1285,7 @@ describe("ServiceContainer", () => {
 
     const effectContext = services.toORPCContext()["effect/context"];
 
-    // One instance: constructor-wired consumers (memoryService, refineService)
+    // One instance: constructor-wired consumers (memoryService)
     // and Effect-native oRPC handlers (`yield* MemoryMeta`) must share state.
     expect(Context.get(effectContext, MemoryMeta)).toBe(services.memoryMetaService);
     expect(services.runtime.get(MemoryMeta)).toBe(services.memoryMetaService);
@@ -1750,6 +1750,7 @@ describe("ServiceContainer", () => {
     expect(orpcContext.perfReports).toBe(services.perfReports);
     expect(orpcContext.sessionTapes).toBe(services.sessionTapes);
     expect(orpcContext.agentResourceLimits).toBe(services.agentResourceLimits);
+    expect(orpcContext.workspaceCli).toBe(services.workspaceCli);
     expect(orpcContext.agentSandbox).toBe(services.agentSandbox);
     expect(services.runtime.get(IdleDispatcherTag)).toBe(services.idleDispatcher);
     expect(services.runtime.get(StreamManagerTag).effectRunner).toBe(
@@ -1776,14 +1777,12 @@ describe("ServiceContainer", () => {
     const workspaceInternals = services.workspaceService as unknown as {
       terminalService?: unknown;
       desktopSessionManager?: unknown;
-      refinePassCanceller?: unknown;
       timelineRecorder?: unknown;
       worktreeArchiveSnapshotService?: unknown;
       workspaceLifecycleHooks?: unknown;
     };
     expect(workspaceInternals.terminalService).toBe(services.terminalService);
     expect(workspaceInternals.desktopSessionManager).toBe(services.desktopSessionManager);
-    expect(workspaceInternals.refinePassCanceller).toBe(services.refineService);
     expect(workspaceInternals.timelineRecorder).toBe(services.timelineService);
     expect(workspaceInternals.worktreeArchiveSnapshotService).toBe(
       services.runtime.get(WorktreeArchiveSnapshot)

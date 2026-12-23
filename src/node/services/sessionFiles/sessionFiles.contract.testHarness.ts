@@ -112,6 +112,37 @@ export function describeSessionFilesContract(
       { posixOnly: true }
     );
 
+    it(
+      "lstat reports a symlink and a directory without following the link",
+      async (files, dir) => {
+        const target = path.join(dir, "target.json");
+        await files.promises.appendFile(target, "{}");
+        const link = path.join(dir, "link.json");
+        await symlink(files, target, link);
+        expect((await files.promises.lstat(link)).isSymbolicLink()).toBe(true);
+        expect((await files.promises.lstat(target)).isFile()).toBe(true);
+        expect((await files.promises.lstat(dir)).isDirectory()).toBe(true);
+        expect(await errorCode(() => files.promises.lstat(path.join(dir, "no")))).toBe("ENOENT");
+      },
+      { posixOnly: true }
+    );
+
+    it(
+      "realpath follows a directory link to its target and fails with ENOENT on a missing path",
+      async (files, dir) => {
+        const target = path.join(dir, "target");
+        await files.promises.mkdir(target);
+        const link = path.join(dir, "link");
+        await symlink(files, target, link);
+        const realTarget = await files.realpathKeepingBackslash(target);
+        expect(await files.realpathKeepingBackslash(link)).toBe(realTarget);
+        expect(await errorCode(() => files.realpathKeepingBackslash(path.join(dir, "no")))).toBe(
+          "ENOENT"
+        );
+      },
+      { posixOnly: true }
+    );
+
     it("a FileHandle reads, writes, syncs, stats and closes", async (files, dir) => {
       const file = path.join(dir, "chat.jsonl");
       const handle = await files.promises.open(file, "a+", 0o600);

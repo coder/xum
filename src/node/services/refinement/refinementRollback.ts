@@ -44,7 +44,6 @@ import { AsyncMutex } from "@/node/utils/concurrency/asyncMutex";
 import type { ProcessFileLock } from "@/node/utils/concurrency/fileLock";
 import { nodeSessionLocks } from "@/node/services/sessionLocks/nodeSessionLocks";
 import type { SessionLocks } from "@/node/services/sessionLocks/sessionLocks";
-import type { SessionFiles } from "@/node/services/sessionFiles/sessionFiles";
 import { sharedDurableEventJournal } from "@/node/utils/journal/durableEventJournal";
 import type { BlobQuotaEntry } from "@/node/utils/journal/blobReclamation";
 import { log } from "@/node/services/log";
@@ -64,19 +63,14 @@ import {
   isPathAtOrUnder,
   realpathOfNearest,
 } from "@/node/runtime/sandbox/sandboxPaths";
+import { realpathKeepingBackslash } from "@/node/utils/fs";
 
 export type RefinementEvent = Extract<DurableEvent, { kind: "refinement" }>;
 
-/**
- * All refinement rows in the session journal (byId-deduped, seq order). `layers`: the session's
- * file and lock layers (RefineService passes its history's). Absent: the Node layers.
- */
-export async function listRefinements(
-  sessionDir: string,
-  layers?: { files: SessionFiles; locks: SessionLocks }
-): Promise<RefinementEvent[]> {
+/** All refinement rows in the session journal (byId-deduped, seq order). */
+export async function listRefinements(sessionDir: string): Promise<RefinementEvent[]> {
   assert(sessionDir.length > 0, "listRefinements requires a session dir");
-  const events = await sharedDurableEventJournal(sessionDir, layers).read();
+  const events = await sharedDurableEventJournal(sessionDir).read();
   return events.filter((event): event is RefinementEvent => event.kind === "refinement");
 }
 
@@ -444,14 +438,14 @@ async function assertRootComponentsNotSymlinked(rootAbs: string): Promise<void> 
 async function assertNoSymlinkEscape(rootAbs: string, targetAbs: string): Promise<void> {
   let realRoot: string;
   try {
-    realRoot = await fsPromises.realpath(rootAbs);
+    realRoot = await realpathKeepingBackslash(rootAbs);
   } catch {
     return;
   }
   let candidate = targetAbs;
   for (;;) {
     try {
-      const real = await fsPromises.realpath(candidate);
+      const real = await realpathKeepingBackslash(candidate);
       const rel = path.relative(realRoot, real);
       if (rel !== "" && (rel.startsWith("..") || path.isAbsolute(rel))) {
         throw new RollbackError(

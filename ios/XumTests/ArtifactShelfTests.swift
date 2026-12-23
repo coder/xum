@@ -6,35 +6,36 @@ import Testing
 @MainActor
 struct ArtifactShelfTests {
     /// Answers each procedure from `replies` and records every request body.
-    nonisolated final class Server: @unchecked Sendable {
-        private let lock = NSLock()
+    @MainActor
+    final class Server {
         private var calls: [(String, JSONValue)] = []
-        private var log: [String] = []
-        var events: [String] { lock.withLock { log } }
+        private(set) var events: [String] = []
         let replies: [String: String]
-        let delay: [String: Duration]
+        var onFirstWrite: (() -> Void)?
 
-        init(_ replies: [String: String], delay: [String: Duration] = [:]) {
-            self.replies = replies
-            self.delay = delay
-        }
+        init(_ replies: [String: String]) { self.replies = replies }
 
-        func bodies(_ procedure: String) -> [JSONValue] { lock.withLock { calls.filter { $0.0 == procedure }.map(\.1) } }
+        func bodies(_ procedure: String) -> [JSONValue] { calls.filter { $0.0 == procedure }.map(\.1) }
 
         func reply(_ req: URLRequest) async throws -> (Data, URLResponse) {
             let procedure = String((req.url?.path() ?? "").split(separator: "/api/").last ?? "")
-            let body = JSONValue.parse(req.httpBody ?? Data()) ?? .null
-            let first = lock.withLock { calls.append((procedure, body)); log.append("start " + procedure); return calls.filter { $0.0 == procedure }.count == 1 }
-            if first, let d = delay[procedure] { try await Task.sleep(for: d) }
-            lock.withLock { log.append("end " + procedure) }
+            calls.append((procedure, JSONValue.parse(req.httpBody ?? Data()) ?? .null))
+            events.append("start " + procedure)
+            if procedure == "artifacts/setState" {
+                onFirstWrite?()
+                onFirstWrite = nil
+            }
+            events.append("end " + procedure)
             let json = replies[procedure] ?? #"{"success":true}"#
             return (Data(json.utf8), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
         }
     }
 
-    private func store(_ server: Server, workspace: String = "w", base: String = "http://127.0.0.1:9/") -> WorkspaceInfoStore {
+    private let writes = ArtifactStateWrites()
+
+    private func store(_ server: Server, workspace: String = "w", base: String = "http://127.0.0.1:9/") -> ArtifactStore {
         let client = APIClient(baseURL: URL(string: base)!, credential: nil, transport: HTTPTransport { try await server.reply($0) })
-        return WorkspaceInfoStore(workspaceId: workspace, client: client)
+        return WorkspaceInfoStore(workspaceId: workspace, client: client, artifactWrites: writes).artifacts
     }
 
     private static let shelf = #"""
@@ -52,7 +53,7 @@ struct ArtifactShelfTests {
             "artifacts/readPinned": ##"{"success":true,"data":{"status":"ok","content":"# A","encoding":"utf8"}}"##,
         ])
         let store = store(server)
-        await store.loadArtifacts()
+        await store.load()
         #expect(store.pinnedFiles.map(\.path) == ["docs/a.md"])
         #expect(store.pinnedFiles.first?.size == nil)
         #expect(store.shelfEntries.map(\.path) == ["plan.html", "notes.md"])
@@ -68,7 +69,7 @@ struct ArtifactShelfTests {
     @Test func pinsAnArtifactToTheChosenShelfAndUnpinsAShelfEntryAtItsPinTime() async throws {
         let server = Server(["artifacts/listShelf": Self.shelf, "artifacts/pinToShelf": #"{"success":true,"data":{"name":"x"}}"#])
         let store = store(server)
-        await store.loadArtifacts()
+        await store.load()
         try await store.pinToShelf("status.html", scope: "global")
         #expect(server.bodies("artifacts/pinToShelf") == [["workspaceId": "w", "path": "status.html", "scope": "global"]])
         try await store.unpinShelf(store.shelfEntries[0])
@@ -78,47 +79,48 @@ struct ArtifactShelfTests {
     }
 
     @Test(arguments: [
-        (#"{"error":"simulated failure"}"#, "simulated failure"),
-        (#"{"message":"Artifacts are disabled"}"#, "Artifacts are turned off on this server. Turn on the Artifacts experiment in Xum's Settings → Experiments."),
-        (#"{"code":"boom"}"#, "Server error 500"),
+        (#"{"error":"simulated failure"}"#, "simulated failure", false),
+        (#"{"message":"Artifacts are disabled"}"#, "Artifacts are turned off on this server. Turn on the Artifacts experiment in Xum's Settings → Experiments.", true),
+        (#"{"code":"boom"}"#, "Server error 500", false),
     ])
-    func aFailedListingShowsTheServersWordsNotItsBody(body: String, shown: String) async {
+    func aFailedListingShowsTheServersWordsNotItsBody(body: String, shown: String, clearsPins: Bool) async {
         let client = APIClient(baseURL: URL(string: "http://127.0.0.1:9/")!, credential: nil, transport: HTTPTransport { req in
             let failing = req.url?.path().hasSuffix("artifacts/list") == true
-            let data = failing ? body : #"{"success":true}"#
+            let data = failing ? body : #"{"success":true,"data":{"files":[{"path":"docs/a.md"}]}}"#
             return (Data(data.utf8), HTTPURLResponse(url: req.url!, statusCode: failing ? 500 : 200, httpVersion: nil, headerFields: nil)!)
         })
-        let store = WorkspaceInfoStore(workspaceId: "w", client: client)
-        await store.loadArtifacts()
-        #expect(store.artifactsUnavailable == shown)
+        let store = WorkspaceInfoStore(workspaceId: "w", client: client).artifacts
+        await store.load()
+        #expect(store.unavailable == shown)
+        #expect(store.pinnedFiles.isEmpty == clearsPins)
     }
 
     @Test func aMultiProjectWorkspaceHasNoProjectShelf() async {
         let server = Server(["artifacts/listShelf": #"{"success":true,"data":{"project":{"available":false,"reason":"multi"},"global":[]}}"#])
         let store = store(server)
-        await store.loadArtifacts()
+        await store.load()
         #expect(!store.projectShelfAvailable)
         #expect(store.shelfEntries.isEmpty)
     }
 
-    @Test func stateWritesKeepOrderAndTheLastStateWins() async throws {
-        let server = Server(["artifacts/getState": #"{"success":true,"data":{"state":{"n":3}}}"#], delay: ["artifacts/setState": .milliseconds(200)])
-        let store = store(server, workspace: "w-state")
-        store.setArtifactState("a.html", ["n": .number(1)])
-        store.setArtifactState("a.html", ["n": .number(2)])
-        store.setArtifactState("a.html", ["n": .number(3)])
-        // A fresh frame reads only after this tab's writes have landed.
-        let state = await store.artifactState("a.html")
-        #expect(state == ["n": .number(3)])
-        let written = server.bodies("artifacts/setState").map { $0["state"] }
-        #expect(written.last == ["n": .number(3)])
-        #expect(!written.contains(["n": .number(2)]), "A queued state is replaced, not sent after a newer one")
-        let events = server.events
-        #expect(events.lastIndex(of: "end artifacts/setState")! < events.firstIndex(of: "start artifacts/getState")!)
+    @Test func reopenedPreviewWaitsForWritesAcrossStoresAndCoalescesPendingState() async throws {
+        let server = Server(["artifacts/getState": #"{"success":true,"data":{"state":{"n":3}}}"#])
+        let previous = store(server)
+        let reopened = store(server)
+        server.onFirstWrite = {
+            previous.setArtifactState("a.html", ["n": 2])
+            reopened.setArtifactState("a.html", ["n": 3])
+        }
+        previous.setArtifactState("a.html", ["n": 1])
+        let state = await reopened.artifactState("a.html")
+        #expect(state == ["n": 3])
+        #expect(server.bodies("artifacts/setState").map { $0["state"] } == [["n": 1], ["n": 3]])
+        #expect(server.events == ["start artifacts/setState", "end artifacts/setState", "start artifacts/setState",
+                                  "end artifacts/setState", "start artifacts/getState", "end artifacts/getState"])
     }
 
     @Test func stateWritesNeverCrossToAnotherServer() async throws {
-        let a = Server([:], delay: ["artifacts/setState": .milliseconds(200)])
+        let a = Server([:])
         let b = Server([:])
         let storeA = store(a, workspace: "w-same", base: "http://127.0.0.1:9/")
         let storeB = store(b, workspace: "w-same", base: "http://127.0.0.2:9/")

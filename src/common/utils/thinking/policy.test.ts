@@ -110,7 +110,8 @@ describe("getThinkingPolicyForModel", () => {
   });
 
   // GPT-6.2 model pages: "The API rejects requests that set reasoning effort to `none`."
-  test("gpt-6.1-sol, GPT-6.2 and their aliases follow Astra: 5 levels (no off), off and unset clamp to low", () => {
+  // https://developers.openai.com/api/docs/models/gpt-6.3-astra lists low through max only.
+  test("gpt-6.1-sol, GPT-6.2, GPT-6.3 Astra and their aliases follow Astra: 5 levels (no off), off and unset clamp to low", () => {
     const fiveLevels: ThinkingLevel[] = ["low", "medium", "high", "xhigh", "max"];
     for (const id of [
       "openai:gpt-6.1-sol",
@@ -118,6 +119,7 @@ describe("getThinkingPolicyForModel", () => {
       "openai:gpt-6.2-sol",
       "openai:gpt-6.2-astra",
       "openrouter:openai/gpt-6.2-sol-2026-11-17",
+      "openrouter:openai/gpt-6.3-astra",
       KNOWN_MODELS.GPT.id,
       KNOWN_MODELS.GPT_6_ASTRA.id,
     ]) {
@@ -469,6 +471,16 @@ describe("getThinkingPolicyForModel", () => {
       "xhigh",
       "max",
     ]);
+  });
+
+  test.each([
+    "anthropic:claude-opus-5-6",
+    "anthropic:claude-sonnet-5-6",
+    "coder:anthropic/claude-opus-5-6",
+    "bedrock:global.anthropic.claude-sonnet-5-6",
+  ])("%s requires thinking with native xhigh and max", (model) => {
+    expect(getThinkingPolicyForModel(model)).toEqual(["low", "medium", "high", "xhigh", "max"]);
+    expect(resolveEffectiveThinkingLevel(model, "off")).toBe("low");
   });
 
   test("offers 'off' for Sonnet 5.5 (between_tools) but not for Opus 5.5", () => {

@@ -1,6 +1,6 @@
 import { isSyntheticSnapshotUserMessage, type MuxMessage } from "@/common/types/message";
 import assert from "@/common/utils/assert";
-import { estimateMuxMessageTokens } from "@/common/utils/messages/keepRecentTail";
+import { estimateMuxMessageTokens } from "@/common/utils/messages/messageTokenEstimate";
 import {
   MIN_HEAD_TOKENS,
   TAIL_FRACTION,

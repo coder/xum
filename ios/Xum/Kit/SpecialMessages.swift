@@ -5,7 +5,6 @@ import Foundation
 /// `muxMetadata`, `kind`) or from envelopes inside rows the backend marked synthetic, so a user
 /// who types a lookalike envelope still sees an ordinary bubble.
 enum SpecialMessage: Hashable, Sendable {
-    /// A compact right-aligned row, "summary ›", that expands to the raw prompt.
     case machine(MachineRow)
     case subagentReport(SubagentReport)
     case subagentFailure(SubagentFailure)
@@ -14,7 +13,6 @@ enum SpecialMessage: Hashable, Sendable {
     case localCommand(String)
     /// A user bubble with a label: "from artifact", or "auto" (dimmed) for other machine prompts.
     case labeled(UserRowLabel)
-    /// The left-aligned "Message from …" card of an agent peer message.
     case peerMessage(PeerMessage)
     /// A context reset row (a rollover's fresh window): a labelled divider.
     case contextBoundary(String)
@@ -37,6 +35,7 @@ struct MachineRow: Hashable, Sendable {
     var content: String
     /// A peer trigger's payload row ("historyId\nfromWorkspaceId"): the trigger hides while that card shows.
     var peerPayloadKey: String?
+    var records: [BashMonitorRecord] = []
 }
 
 struct SubagentReport: Hashable, Sendable {
@@ -125,7 +124,8 @@ extension SpecialMessage {
         let mux = meta?["muxMetadata"]
         if synthetic, let row = contextBudgetRow(text: text, mux: mux) { return .machine(row) }
         if let records = BashMonitorRecord.records(mux) {
-            return .machine(MachineRow(kind: .bashMonitor, summary: BashMonitorRecord.summary(records), content: text))
+            return .machine(MachineRow(kind: .bashMonitor, summary: BashMonitorRecord.summary(records),
+                                       content: text, records: records))
         }
         if synthetic, let trigger = peerTrigger(mux) {
             return .machine(MachineRow(kind: .peerTrigger, summary: "Agent message notification", content: text,
@@ -233,7 +233,7 @@ extension SpecialMessage {
         var payloadMessageId: String?
     }
 
-    static let peerRelationships: Set<String> = ["sibling", "descendant", "unrelated", "main_chat", "side_chat", "tagged"]
+    static let peerRelationships: Set<String> = ["sibling", "descendant", "ancestor", "unrelated", "main_chat", "side_chat", "tagged"]
 
     /// getValidAgentPeerMessageMeta / getValidAgentPeerTriggerMeta: corrupted attribution fails closed.
     static func peerAttribution(_ value: JSONValue?, requireType: Bool) -> PeerAttribution? {
@@ -414,6 +414,29 @@ struct BashMonitorRecord: Hashable, Sendable {
 
     var settlement: Settlement? { terminal ?? staleTerminal }
 
+    enum Outcome: Equatable {
+        case exited(code: Int?), killed, failed, settledUnknown, matched, monitorFailed, monitorStopped
+    }
+
+    var outcome: Outcome {
+        if kind == .monitorLost { return lostReason == "runtime-failure" ? .monitorFailed : .monitorStopped }
+        guard let settlement else { return .matched }
+        switch settlement.status {
+        case "exited": return .exited(code: settlement.exitCode)
+        case "killed": return .killed
+        case "failed": return .failed
+        default: return .settledUnknown
+        }
+    }
+
+    var isFailure: Bool {
+        switch outcome {
+        case .exited(let code): (code ?? 0) != 0
+        case .killed, .failed: true
+        case .settledUnknown, .matched, .monitorFailed, .monitorStopped: false
+        }
+    }
+
     /// getValidBashMonitorWakeRecords: every record valid, else the row is ordinary; a malformed
     /// settlement drops only that field.
     static func records(_ mux: JSONValue?) -> [BashMonitorRecord]? {
@@ -541,12 +564,13 @@ enum MachinePrompts {
     ]
     static let layoutNudge = "<notification>\nYou ended your turn, but Xum checked the layout of a published HTML artifact that changed since you last published it and found an issue that no publish result has shown you. Publish each HTML artifact that changed since you last published it again with the artifact tool: its result lists the layout issues. Fix the ones that matter and publish again to confirm. Do not redo work you already did.\n</notification>"
     static let nudgeSeparator = "\n\n"
+    static let failedBackgroundWake = "Background sub-agents failed"
     /// getBackgroundWorkWakeSummary, in its order.
     static let backgroundWakes: [(opening: String, summary: String)] = [
         ("Background workspace turn(s) have reached a terminal state:", "Background workspace turn finished"),
         ("You have active background ", "Waiting for background work"),
         ("Background sub-agent task(s) have completed.", "Background sub-agents finished"),
-        ("Background sub-agent task(s) failed terminally and will not produce reports.", "Background sub-agents failed"),
+        ("Background sub-agent task(s) failed terminally and will not produce reports.", failedBackgroundWake),
         ("The workflow below has finished.", "Background workflow finished"),
     ]
     static let subagentFailureFooter = "This sub-agent task failed terminally and will not produce a report. Do not re-await it."

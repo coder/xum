@@ -1,3 +1,4 @@
+import { DEFAULT_MODEL } from "@/common/constants/knownModels";
 import { getDraftStore } from "@/browser/stores/DraftStore";
 import {
   createBlankCreationDraft,
@@ -1807,7 +1808,7 @@ describe("useCreationWorkspace", () => {
     // No user turn is queued, but the workspace still runs init, so the creation card is carried.
     expect(onWorkspaceCreated.mock.calls[0][1]).toEqual({
       autoNavigate: true,
-      pendingStreamModel: "anthropic:claude-opus-5-5",
+      pendingStreamModel: DEFAULT_MODEL,
       markPendingInitialSend: false,
       pendingUserMessage: undefined,
       pendingCreationInit: {
@@ -2677,7 +2678,7 @@ describe("useCreationWorkspace", () => {
     expect(onWorkspaceCreated.mock.calls.length).toBe(1);
     expect(onWorkspaceCreated.mock.calls[0][1]).toEqual({
       autoNavigate: true,
-      pendingStreamModel: "anthropic:claude-opus-5-5",
+      pendingStreamModel: DEFAULT_MODEL,
       markPendingInitialSend: true,
       pendingUserMessage: {
         content: "test message",

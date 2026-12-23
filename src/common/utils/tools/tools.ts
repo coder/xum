@@ -1,4 +1,5 @@
 import type { HistoryService } from "@/node/services/historyService";
+import type { DurableWatchers } from "@/node/services/watchers/durableWatchers";
 import type { HistoryIndexService } from "@/node/services/historyIndex/historyIndexService";
 import { nodeClock, type HostClock } from "@/node/utils/hostClock";
 import { createSessionHistoryTool } from "@/node/services/tools/session_history";
@@ -30,6 +31,7 @@ import {
   createReviewPaneGetTool,
 } from "@/node/services/tools/review_pane";
 import { createHeartbeatTool } from "@/node/services/tools/heartbeat";
+import { createSetBudgetTool } from "@/node/services/tools/set_budget";
 import { createSetGoalTool } from "@/node/services/tools/set_goal";
 import { createGetGoalTool } from "@/node/services/tools/get_goal";
 import { createCompleteGoalTool } from "@/node/services/tools/complete_goal";
@@ -52,8 +54,6 @@ import { createTaskTool } from "@/node/services/tools/task";
 import { createTaskApplyGitPatchTool } from "@/node/services/tools/task_apply_git_patch";
 import { createTaskAwaitTool } from "@/node/services/tools/task_await";
 import { createTaskSendMessageTool } from "@/node/services/tools/task_send_message";
-import { createTaskMessageParentTool } from "@/node/services/tools/task_message_parent";
-import { createTaskMessageSiblingTool } from "@/node/services/tools/task_message_sibling";
 import { createTaskRetitleTool } from "@/node/services/tools/task_retitle";
 import { createTaskStopTool } from "@/node/services/tools/task_stop";
 import { createTaskRemoveTool } from "@/node/services/tools/task_remove";
@@ -74,7 +74,8 @@ import { createXumConfigReadTool } from "@/node/services/tools/xum_config_read";
 import { createXumConfigWriteTool } from "@/node/services/tools/xum_config_write";
 import { createWorkflowRunTool } from "@/node/services/tools/workflow_run";
 import { createWorkflowResumeTool } from "@/node/services/tools/workflow_resume";
-import { createAgentReportTool } from "@/node/services/tools/agent_report";
+import { createCheckedAgentReportTool } from "@/node/services/tools/agent_report";
+import type { JsonSchemaChecker } from "@/node/services/jsonSchemaCheck/jsonSchemaCheckTasks";
 import { wrapWithInitWait } from "@/node/services/tools/wrapWithInitWait";
 import type { HookTurn } from "@/node/services/events/eventSpine";
 import { deriveToolHookConfig, withHooks } from "@/node/services/tools/withHooks";
@@ -86,14 +87,21 @@ import {
 import { NotificationEngine } from "@/node/services/agentNotifications/NotificationEngine";
 import { TodoListReminderSource } from "@/node/services/agentNotifications/sources/TodoListReminderSource";
 import { HomeClutterReminderSource } from "@/node/services/agentNotifications/sources/HomeClutterReminderSource";
-import { getAvailableTools } from "@/common/utils/tools/toolDefinitions";
+import { WorkBudgetSource } from "@/node/services/agentNotifications/sources/WorkBudgetSource";
+import { bridgedCallOf } from "@/node/services/xumToolBridge/bridgedCall";
+import { canSetWorkBudget, type WorkBudgetToolContext } from "@/node/services/workBudget";
+import { BashOnlyBashArgsSchema, getAvailableTools } from "@/common/utils/tools/toolDefinitions";
+import { bashInput } from "@/common/utils/tools/bashInput";
+import assert from "@/common/utils/assert";
 import { sanitizeMCPToolsForOpenAI } from "@/common/utils/tools/schemaSanitizer";
 import type { ToolSearchRuntime } from "@/common/utils/tools/toolCatalog";
 import type { MCPPromptDescriptor } from "@/common/orpc/schemas/mcp";
 
 import type { Result } from "@/common/types/result";
 import type { Runtime } from "@/node/runtime/Runtime";
+import type { ForegroundWorkflowOptions } from "@/node/services/workflows/WorkflowService";
 import type { InitStateManager } from "@/node/services/initStateManager";
+import type { BashCallBridge } from "@/node/services/xumToolBridge/xumToolBridgeService";
 import type { BackgroundProcessManager } from "@/node/services/backgroundProcessManager";
 import type { DesktopSessionManager } from "@/node/services/desktop/DesktopSessionManager";
 import type { DesktopNotifications } from "@/node/services/desktopNotifications/desktopNotifications";
@@ -125,7 +133,6 @@ import {
   formatPathSkillsResultField,
   type PathSkillActivation,
 } from "@/node/services/agentSkills/pathSkillActivation";
-import { isPtcBridgedExecution } from "@/node/services/ptc/toolBridge";
 import type { GoalDefaults } from "@/constants/goals";
 import type { ProjectRef, WorkspaceMetadata } from "@/common/types/workspace";
 
@@ -159,6 +166,8 @@ export interface WorkflowResumeServiceInput {
   /** A corrected script the run continues from in place of its stored one. */
   script?: WorkflowServiceScriptInput;
 }
+
+export type BashVariant = "flat" | "bashOnly";
 
 export interface ToolConfiguration {
   /** Working directory for command execution - actual path in runtime's context (local or remote) */
@@ -203,8 +212,17 @@ export interface ToolConfiguration {
   xaiSearchParameters?: NonNullable<NonNullable<MuxProviderOptions["xai"]>["searchParameters"]>;
   /** Overflow policy for bash tool output (optional, not exposed to AI) */
   overflow_policy?: "truncate" | "tmpfile";
+  bashVariant?: BashVariant;
   /** Background process manager for bash tool (optional, AI-only) */
   backgroundProcessManager?: BackgroundProcessManager;
+  /**
+   * The `xum tool` bridge of this turn attempt (bash-only experiment on, local or worktree
+   * runtime). Present: each bash call gets its own bridge token and the `xum` shim, and loses
+   * the instance API token.
+   */
+  xumToolBridge?: BashCallBridge;
+  /** Durable watchers (bash monitor.durable): list and end them by name. */
+  watchers?: Pick<DurableWatchers, "list" | "stop" | "stopRun" | "saved" | "arming">;
   /** Live session queue decision, shared with stream boundaries; never cached by process managers. */
   hasQueuedMessages?: (dispatchMode?: "tool-end" | "turn-end") => boolean;
   /**
@@ -333,6 +351,7 @@ export interface ToolConfiguration {
       projectTrusted: boolean;
       args: unknown;
       abortSignal?: AbortSignal;
+      backgroundOnMessageQueued?: boolean;
       onRunCreated?: (event: {
         runId: string;
         status: "pending";
@@ -342,13 +361,13 @@ export interface ToolConfiguration {
     }): Promise<{ runId: string; status: string; result: unknown }>;
     interruptRun?(input: { workspaceId: string; runId: string }): Promise<unknown>;
     resumeRun?(
-      input: WorkflowResumeServiceInput & { abortSignal?: AbortSignal }
+      input: WorkflowResumeServiceInput & ForegroundWorkflowOptions
     ): Promise<{ runId: string; status: string; result: unknown }>;
     resumeRunInBackground?(
       input: WorkflowResumeServiceInput
     ): Promise<{ runId: string; status: string; result: unknown }>;
     retryRunFromCheckpoint?(
-      input: WorkflowResumeServiceInput & { abortSignal?: AbortSignal }
+      input: WorkflowResumeServiceInput & ForegroundWorkflowOptions
     ): Promise<{ runId: string; status: string; result: unknown }>;
     retryRunFromCheckpointInBackground?(
       input: WorkflowResumeServiceInput
@@ -373,25 +392,38 @@ export interface ToolConfiguration {
    * check these plus the live goal status at execution time (#5247).
    */
   goalToolContext?: GoalToolContext;
-  /** Optional JSON Schema subset required by a workflow-spawned task report. */
+  /** Work budget (work-budget experiment): set_budget and its status line exist only with it. */
+  workBudget?: WorkBudgetToolContext;
+  /**
+   * The JSON Schema subset of this workspace's structured result (resolveTaskOutputSchema: a
+   * workflow step's, or `xum run --output-schema`'s on its run's root; the name predates the
+   * second). Only a workspace with one gets agent_report, whose input schema it is.
+   */
   workflowAgentOutputSchema?: unknown;
-  /** Allow pre-upgrade workflow child tasks with schemas now rejected by strict validation. */
-  allowLegacyInvalidWorkflowAgentOutputSchema?: boolean;
-  /** Enable agent_report tool (only valid for child task workspaces) */
-  enableAgentReport?: boolean;
+  /**
+   * Checks agent_report's schema and each report: both are model-written for a workflow step.
+   * Absent: the process's schema-check worker (jsonSchemaChecker()).
+   */
+  jsonSchemaChecker?: JsonSchemaChecker;
+  /** A sub-agent (child task) workspace. */
+  isSubagent?: boolean;
+  /**
+   * This stream runs work another agent delegated: a sub-agent's, a turn sent with
+   * task(kind: "workspace"), the wake of a process such work spawned, or a send other than the
+   * user's own in a workspace a sub-agent's work created. Unlike isSubagent it holds per stream,
+   * so the user's own turns outside a sub-agent are never delegated work. Such work arms no
+   * durable watcher.
+   */
+  delegatedWork?: boolean;
+  /**
+   * The handle of the delegated workspace turn this stream runs (its workspace-turn correlation):
+   * the background processes it spawns are that turn's own (BackgroundProcess.workspaceTurnHandleId).
+   */
+  workspaceTurnHandleId?: string;
   /** A scratch chat (no repository). */
   scratchWorkspace?: boolean;
-  /**
-   * Enable RLM family messaging tools (task_message_parent / task_message_sibling).
-   * Only valid for child task workspaces whose task record was stamped with the rlm
-   * experiment at spawn.
-   */
-  enableFamilyMessaging?: boolean;
   /** Experiments inherited from parent (for subagent spawning) */
   experiments?: {
-    programmaticToolCalling?: boolean;
-    /** RLM mode: inherited to subagent spawns so children are stamped at spawn time. */
-    rlm?: boolean;
     tokenBudget?: boolean;
     /** Continuous compaction takes precedence over token-budget rollover (new_context). */
     continuousCompaction?: boolean;
@@ -436,7 +468,7 @@ export interface ToolConfiguration {
   };
   /**
    * Runtime holder for the tool_catalog_search tool (present only when tool
-   * search is enabled and MCP tools exist for this stream).
+   * search is enabled and this stream may defer MCP or built-in tools).
    * `state` is assigned by aiService after policy filtering builds the catalog.
    */
   toolSearchRuntime?: ToolSearchRuntime;
@@ -516,6 +548,7 @@ function wrapToolExecuteWithModelOnlyNotifications(
   const wrappedToolRecord = wrappedTool as any as Record<string, unknown>;
 
   wrappedToolRecord.execute = async (args: unknown, options: unknown) => {
+    const bridged = bridgedCallOf(options) !== undefined;
     try {
       const result: unknown = await executeFn.call(baseTool, args, options);
 
@@ -525,6 +558,7 @@ function wrapToolExecuteWithModelOnlyNotifications(
           toolName,
           toolSucceeded: true,
           resultCanCarryNotifications: canCarryModelOnlyToolNotifications(result),
+          bridged,
           now: clock.nowMs(),
         });
       } catch (error) {
@@ -537,6 +571,7 @@ function wrapToolExecuteWithModelOnlyNotifications(
         await engine.pollAfterToolCall({
           toolName,
           toolSucceeded: false,
+          bridged,
           now: clock.nowMs(),
         });
       } catch (pollError) {
@@ -561,18 +596,16 @@ function asSuccessfulToolResult(result: unknown): Record<string, unknown> | unde
 
 /**
  * Attach the persisted `path_skills` pointer to a successful direct file tool result
- * whose file matches a path-scoped skill. PTC-bridged calls are skipped: their results
- * go to the code_execution guest, not straight to the model.
+ * whose file matches a path-scoped skill.
  */
 function attachPathSkills(
   result: unknown,
   args: unknown,
-  options: unknown,
   activation: PathSkillActivation
 ): unknown {
   const record = asSuccessfulToolResult(result);
   const filePath = extractToolFilePath(args);
-  if (record === undefined || filePath === undefined || isPtcBridgedExecution(options)) {
+  if (record === undefined || filePath === undefined) {
     return result;
   }
   const matches = activation.takeMatches(filePath);
@@ -596,6 +629,21 @@ function markReadSkillSurfaced(
   if (asSuccessfulToolResult(result) !== undefined && typeof name === "string") {
     activation.markSurfaced(name);
   }
+}
+
+function workspaceTaskTools(
+  config: ToolConfiguration,
+  wrap: (tool: Tool) => Tool
+): Record<string, Tool> {
+  if (config.bashVariant === "bashOnly") return {};
+  return {
+    task: wrap(createTaskTool(config)),
+    task_apply_git_patch: wrap(createTaskApplyGitPatchTool(config)),
+    task_send_message: wrap(createTaskSendMessageTool(config)),
+    task_retitle: wrap(createTaskRetitleTool(config)),
+    task_remove: wrap(createTaskRemoveTool(config)),
+    task_workspace_lifecycle: wrap(createTaskWorkspaceLifecycleTool(config)),
+  };
 }
 
 /** The slice of an AI SDK tool this wrapper reads and replaces (no `any` casts). */
@@ -624,7 +672,7 @@ function wrapToolExecuteWithPathSkills(
         markReadSkillSurfaced(result, args, activation);
         return result;
       }
-      return attachPathSkills(result, args, options, activation);
+      return attachPathSkills(result, args, activation);
     } catch (error) {
       log.debug("[getToolsForModel] path skill activation failed", { error, toolName });
       return result;
@@ -653,6 +701,21 @@ function wrapFileToolsWithPathSkills(
   return wrappedTools;
 }
 
+/**
+ * Always register all three goal tools when a goal service exists, whatever
+ * the goal status or turn kind: adding or removing them per turn changes the
+ * tool block and misses the provider prompt cache. The handlers enforce the
+ * gates at execution time with typed refusals (#5247).
+ */
+function goalTools(config: ToolConfiguration): Record<string, Tool> {
+  if (!config.goalService) return {};
+  return {
+    set_goal: createSetGoalTool(config),
+    get_goal: createGetGoalTool(config),
+    complete_goal: createCompleteGoalTool(config),
+  };
+}
+
 function wrapToolsWithModelOnlyNotifications(
   tools: Record<string, Tool>,
   config: ToolConfiguration
@@ -666,15 +729,10 @@ function wrapToolsWithModelOnlyNotifications(
       workspaceSessionDir: config.workspaceSessionDir,
       // mutation-equivalent: sessionFiles is a SessionFiles object or undefined, so ?? and || agree
       sessionFiles: config.sessionFiles ?? nodeSessionFiles,
+      bashOnly: config.bashVariant === "bashOnly",
     }),
-    // Only commands on this host can clutter this host's home dir, so gate on the runtime type
-    // (XUM_RUNTIME), not on XUM_SCRATCH_DIR, which SSH/Docker/devcontainer export too. The
-    // env value also covers multi-project local workspaces, whose MultiProjectRuntime wrapper is
-    // not a LocalBaseRuntime. The reminder points at $XUM_SCRATCH_DIR, so it must be set.
-    ...((config.xumEnv?.XUM_RUNTIME === "local" || config.xumEnv?.XUM_RUNTIME === "worktree") &&
-    config.xumEnv.XUM_SCRATCH_DIR != null
-      ? [homeClutterSource(config)]
-      : []),
+    ...(cluttersThisHost(config) ? [homeClutterSource(config)] : []),
+    ...(config.workBudget != null ? [new WorkBudgetSource(config.workBudget)] : []),
   ]);
 
   const wrappedTools: Record<string, Tool> = {};
@@ -691,6 +749,19 @@ function wrapToolsWithModelOnlyNotifications(
   return wrappedTools;
 }
 
+/**
+ * Only commands on this host can clutter this host's home dir, so gate on the runtime type
+ * (XUM_RUNTIME), not on XUM_SCRATCH_DIR, which SSH/Docker/devcontainer export too. The
+ * env value also covers multi-project local workspaces, whose MultiProjectRuntime wrapper is
+ * not a LocalBaseRuntime. The reminder points at $XUM_SCRATCH_DIR, so it must be set.
+ */
+function cluttersThisHost({ xumEnv }: ToolConfiguration): boolean {
+  return (
+    (xumEnv?.XUM_RUNTIME === "local" || xumEnv?.XUM_RUNTIME === "worktree") &&
+    xumEnv.XUM_SCRATCH_DIR != null
+  );
+}
+
 function homeClutterSource(config: ToolConfiguration): HomeClutterReminderSource {
   // The host user's real home is where clutter piles up. A HOME override (project
   // secret, .xum/tool_env) already sends writes elsewhere, so it is not tracked.
@@ -705,7 +776,24 @@ function homeClutterSource(config: ToolConfiguration): HomeClutterReminderSource
   });
 }
 
-export { deriveToolHookConfig } from "@/node/services/tools/withHooks";
+function wrapBashForBashOnly(
+  tools: Record<string, Tool>,
+  config: ToolConfiguration
+): Record<string, Tool> {
+  const internalBash = tools.bash;
+  if (config.bashVariant !== "bashOnly" || internalBash?.execute == null) return tools;
+
+  const internalExecute = internalBash.execute;
+  const modelBash: Tool = Object.assign(cloneToolPreservingDescriptors(internalBash), {
+    inputSchema: BashOnlyBashArgsSchema,
+    execute: (modelArgs: unknown, options: Parameters<typeof internalExecute>[1]): unknown => {
+      const view = bashInput(modelArgs);
+      assert(view != null, "the bash-only schema admitted an input bashInput cannot read");
+      return internalExecute.call(internalBash, view, options);
+    },
+  });
+  return { ...tools, bash: modelBash };
+}
 
 /**
  * Wrap tools with hook support.
@@ -994,6 +1082,99 @@ export function getForcedXaiSearchToolNames(
 }
 
 /**
+ * The provider-native web tools a model gets; a native web_fetch replaces Xum's. Bash-only mode
+ * gets none: its model calls bash and attach_file alone, a native tool's schema would ride every
+ * request's prompt prefix (Anthropic's web_search is about 2.4k tokens), and the bridge cannot run
+ * one. Xum's web_fetch stays, so bash-only fetches pages with `xum tool web_fetch`. Provider SDKs
+ * load lazily, so startup does not load them all.
+ */
+async function providerWebTools(
+  provider: string,
+  capabilityModelString: string,
+  capabilityModelId: string,
+  config: ToolConfiguration
+): Promise<Record<string, Tool>> {
+  if (config.bashVariant === "bashOnly") return {};
+  switch (provider) {
+    case "anthropic":
+      return anthropicWebTools(capabilityModelId, config);
+    case "openai":
+      return openaiWebTools(capabilityModelId, config);
+    case "xai":
+      return xaiWebTools(capabilityModelString, config);
+    // Gemini (google, google-vertex) gets no built-in tools: google_search broke Gemini's
+    // implicit caching, and agents never called it or url_context.
+    default:
+      return {};
+  }
+}
+
+async function anthropicWebTools(
+  capabilityModelId: string,
+  config: ToolConfiguration
+): Promise<Record<string, Tool>> {
+  const { anthropic } = await import("@ai-sdk/anthropic");
+  // Tool hooks (.xum/tool_pre, .xum/tool_post) can run only here (trusted project). A
+  // provider-native tool runs on the provider, so no hook can gate it. While hooks can run,
+  // fetch goes through Xum's hook-wrapped client web_fetch instead of native fetch
+  // (Anthropic web_fetch_20250910), so every fetch is gated, including
+  // after a hook is added mid-turn: withHooks finds hook files again on each call. User
+  // decision (#5840, Option A): trusted projects lose native fetch even with no hook file.
+  // Native web search has no client version and stays unhooked.
+  const hooksCanRun = deriveToolHookConfig(config) !== null;
+
+  // webFetch_20250910 was introduced with the Claude 4.6 generation.
+  // Sending it to an older model (e.g. claude-sonnet-4-5) causes an API error,
+  // so only override web_fetch when the model is >= 4.6.
+  //
+  // Known limitations when the native override is active:
+  // - Cannot reach private/localhost URLs (Anthropic's servers can't see workspace network).
+  // - Tool hooks are skipped (no execute()), so it is used only where hooks cannot run.
+  // - Only the first-party API runs it: proxies and Vertex/Bedrock reject the whole
+  //   request on the unknown tool type, so those routes keep the client web_fetch.
+  return {
+    // Provider-specific tool types are compatible with Tool at runtime
+    web_search: anthropic.tools.webSearch_20250305({ maxUses: 1000 }) as Tool,
+    ...(offersAnthropicNativeWebFetch(capabilityModelId, hooksCanRun, config) && {
+      web_fetch: anthropic.tools.webFetch_20250910({ maxUses: 1000 }) as Tool,
+    }),
+  };
+}
+
+async function openaiWebTools(
+  capabilityModelId: string,
+  config: ToolConfiguration
+): Promise<Record<string, Tool>> {
+  // Only the Responses API has web search, and only some models support it (not o1, o3, etc.).
+  if (
+    config.openaiWireFormat === "chatCompletions" ||
+    !(capabilityModelId.includes("gpt-5") || capabilityModelId.includes("gpt-4"))
+  ) {
+    return {};
+  }
+  const { openai } = await import("@ai-sdk/openai");
+  return { web_search: openai.tools.webSearch({ searchContextSize: "high" }) as Tool };
+}
+
+function xaiWebTools(
+  capabilityModelString: string,
+  config: ToolConfiguration
+): Record<string, Tool> {
+  if (!isGrokFrontierModel(capabilityModelString) || config.xaiNativeToolsEnabled === false) {
+    return {};
+  }
+  const nativeSearch = getXaiNativeSearchConfiguration(config.xaiSearchParameters);
+  return {
+    ...(nativeSearch.webSearch != null && {
+      web_search: xai.tools.webSearch(nativeSearch.webSearch) as Tool,
+    }),
+    ...(nativeSearch.xSearch != null && {
+      x_search: xai.tools.xSearch(nativeSearch.xSearch) as Tool,
+    }),
+  };
+}
+
+/**
  * session_history reads sealed context windows (token budget) and, with Agent Memory, the
  * transcripts of every workspace in the project (scope "project"). new_context stays
  * token-budget only.
@@ -1003,7 +1184,7 @@ function isSessionHistoryEnabled(config: ToolConfiguration): boolean {
 }
 
 /**
- * Continuous compaction and PTC+RLM take precedence over token-budget rollover
+ * Continuous compaction takes precedence over token-budget rollover
  * (AgentSession.isTokenBudgetActive), so new_context is not offered with them. A 100% threshold
  * also disables sealing, but that is a settings edit during the workspace's life: the tool stays
  * registered (stable tool block for prompt caching, #5249) and refuses at execution, so no stale
@@ -1011,19 +1192,14 @@ function isSessionHistoryEnabled(config: ToolConfiguration): boolean {
  */
 function isNewContextOffered(config: ToolConfiguration): boolean {
   const experiments = config.experiments;
-  return (
-    experiments?.tokenBudget === true &&
-    experiments.continuousCompaction !== true &&
-    !(experiments.programmaticToolCalling === true && experiments.rlm === true)
-  );
+  return experiments?.tokenBudget === true && experiments.continuousCompaction !== true;
 }
 
 function toolAllowlistOptions(
   config: ToolConfiguration
 ): NonNullable<Parameters<typeof getAvailableTools>[1]> {
   return {
-    enableAgentReport: config.enableAgentReport,
-    enableFamilyMessaging: config.enableFamilyMessaging,
+    enableAgentReport: config.workflowAgentOutputSchema != null,
     enableAnalyticsQuery: Boolean(config.analyticsService),
     enableDynamicWorkflows: Boolean(config.workflowService),
     enableSessionHistory: isSessionHistoryEnabled(config),
@@ -1033,12 +1209,12 @@ function toolAllowlistOptions(
     enableArtifacts:
       config.experiments?.artifacts === true && config.xumEnv?.XUM_SCRATCH_DIR != null,
     enableStatusUpdate: isStatusUpdateEnabled(config),
+    enableWorkBudget: canSetWorkBudget(config.workBudget),
     enableToolSearch: Boolean(config.toolSearchRuntime),
     enableMcpPromptGet: Boolean(config.mcpPromptRuntime),
-    // Sub-agents (enableAgentReport is set iff the workspace has a parentWorkspaceId) do not get
-    // the parent's Review pane, which keeps the toolset in sync with the system prompt, and
-    // scratch chats have no repository to review.
-    enableReviewPane: !config.enableAgentReport && !config.scratchWorkspace,
+    // Sub-agents do not get the parent's Review pane, which keeps the toolset in sync with the
+    // system prompt, and scratch chats have no repository to review.
+    enableReviewPane: !config.isSubagent && !config.scratchWorkspace,
     // Scratch sub-agents share the chat's folder and never produce patches.
     enableGitPatches: !config.scratchWorkspace,
   };
@@ -1077,15 +1253,11 @@ export async function getToolsForModel(
     // miscalculations. Its TOOL_DEFINITIONS entry and renderers stay so older
     // transcripts containing it still render.
 
-    // Sub-agent task orchestration (child workspaces)
-    task: wrap(createTaskTool(config)),
+    // In bash-only mode workspace operations are CLI commands, never model tools (even
+    // for a custom agent that requires a task tool). The shared tools serve only jobs.
+    ...workspaceTaskTools(config, wrap),
     task_await: wrap(createTaskAwaitTool(config)),
-    task_apply_git_patch: wrap(createTaskApplyGitPatchTool(config)),
-    task_send_message: wrap(createTaskSendMessageTool(config)),
-    task_retitle: wrap(createTaskRetitleTool(config)),
     task_stop: wrap(createTaskStopTool(config)),
-    task_remove: wrap(createTaskRemoveTool(config)),
-    task_workspace_lifecycle: wrap(createTaskWorkspaceLifecycleTool(config)),
     task_list: wrap(createTaskListTool(config)),
 
     // Bash execution (foreground/background). Manage background output via task_await/task_list/task_terminate.
@@ -1109,8 +1281,7 @@ export async function getToolsForModel(
   };
 
   // HeartbeatService intentionally skips child task workspaces.
-  const shouldExposeHeartbeatTool =
-    config.workspaceHeartbeatService != null && !config.enableAgentReport;
+  const shouldExposeHeartbeatTool = config.workspaceHeartbeatService != null && !config.isSubagent;
 
   // Non-runtime tools execute immediately (no init wait needed)
   // Note: Tool availability is controlled by agent tool policy (allowlist), not mode checks here.
@@ -1158,27 +1329,14 @@ export async function getToolsForModel(
           workflow_resume: createWorkflowResumeTool(config),
         }
       : {}),
-    ...(config.enableAgentReport ? { agent_report: createAgentReportTool(config) } : {}),
-    // RLM family messaging: children talk back to their parent and coordinate with
-    // same-parent siblings. Absent unless the child was spawned under the rlm experiment.
-    ...(config.enableFamilyMessaging
+    ...(config.workflowAgentOutputSchema != null
       ? {
-          task_message_parent: createTaskMessageParentTool(config),
-          task_message_sibling: createTaskMessageSiblingTool(config),
+          agent_report: await createCheckedAgentReportTool(config),
         }
       : {}),
     ...(shouldExposeHeartbeatTool ? { heartbeat: createHeartbeatTool(config) } : {}),
-    // Always register all three goal tools when a goal service exists, whatever
-    // the goal status or turn kind: adding or removing them per turn changes the
-    // tool block and misses the provider prompt cache. The handlers enforce the
-    // gates at execution time with typed refusals (#5247).
-    ...(config.goalService
-      ? {
-          set_goal: createSetGoalTool(config),
-          get_goal: createGetGoalTool(config),
-          complete_goal: createCompleteGoalTool(config),
-        }
-      : {}),
+    ...goalTools(config),
+    ...(canSetWorkBudget(config.workBudget) ? { set_budget: createSetBudgetTool(config) } : {}),
     todo_write: createTodoWriteTool(config),
     todo_read: createTodoReadTool(config),
     review_pane_update: createReviewPaneUpdateTool(config),
@@ -1207,104 +1365,17 @@ export async function getToolsForModel(
     ...computerUseTools,
   };
 
-  // Tool hooks (.xum/tool_pre, .xum/tool_post) can run only here (trusted project). A
-  // provider-native tool runs on the provider, so no hook can gate it. While hooks can run,
-  // fetch goes through Xum's hook-wrapped client web_fetch instead of native fetch
-  // (Anthropic web_fetch_20250910), so every fetch is gated, including
-  // after a hook is added mid-turn: withHooks finds hook files again on each call. User
-  // decision (#5840, Option A): trusted projects lose native fetch even with no hook file.
-  // Native web search has no client version and stays unhooked.
-  const hooksCanRun = deriveToolHookConfig(config) !== null;
-
-  // Try to add provider-specific web search tools if available
-  // Lazy-load providers to avoid loading all AI SDKs at startup
   let allTools = { ...baseTools, ...(mcpTools ?? {}) };
   try {
-    switch (provider) {
-      case "anthropic": {
-        const { anthropic } = await import("@ai-sdk/anthropic");
-
-        // webFetch_20250910 was introduced with the Claude 4.6 generation.
-        // Sending it to an older model (e.g. claude-sonnet-4-5) causes an API error,
-        // so only override web_fetch when the model is >= 4.6.
-        //
-        // Known limitations when the native override is active:
-        // - Cannot reach private/localhost URLs (Anthropic's servers can't see workspace network).
-        // - Not bridgeable in the PTC sandbox because provider-native tools have no execute().
-        // - Tool hooks are skipped (no execute()), so it is used only where hooks cannot run.
-        // - Only the first-party API runs it: proxies and Vertex/Bedrock reject the whole
-        //   request on the unknown tool type, so those routes keep the client web_fetch.
-        if (offersAnthropicNativeWebFetch(capabilityModelId, hooksCanRun, config)) {
-          allTools = {
-            ...baseTools,
-            ...(mcpTools ?? {}),
-            // Provider-specific tool types are compatible with Tool at runtime
-            web_search: anthropic.tools.webSearch_20250305({ maxUses: 1000 }) as Tool,
-            web_fetch: anthropic.tools.webFetch_20250910({ maxUses: 1000 }) as Tool,
-          };
-        } else {
-          allTools = {
-            ...baseTools,
-            ...(mcpTools ?? {}),
-            web_search: anthropic.tools.webSearch_20250305({ maxUses: 1000 }) as Tool,
-          };
-        }
-        break;
-      }
-
-      case "openai": {
-        // Sanitize MCP tools for OpenAI's stricter JSON Schema validation.
-        // OpenAI's Responses API doesn't support certain schema properties like
-        // minLength, maximum, default, etc. that are valid JSON Schema but not
-        // accepted by OpenAI's Structured Outputs implementation.
-        const sanitizedMcpTools = mcpTools ? sanitizeMCPToolsForOpenAI(mcpTools) : {};
-
-        const useResponsesTools = config.openaiWireFormat !== "chatCompletions";
-
-        // Only add web search for models that support it
-        if (
-          useResponsesTools &&
-          (capabilityModelId.includes("gpt-5") || capabilityModelId.includes("gpt-4"))
-        ) {
-          const { openai } = await import("@ai-sdk/openai");
-          allTools = {
-            ...baseTools,
-            ...sanitizedMcpTools,
-            // Provider-specific tool types are compatible with Tool at runtime
-            web_search: openai.tools.webSearch({
-              searchContextSize: "high",
-            }) as Tool,
-          };
-        } else {
-          // For other OpenAI models (o1, o3, etc.), still use sanitized MCP tools
-          allTools = {
-            ...baseTools,
-            ...sanitizedMcpTools,
-          };
-        }
-        break;
-      }
-
-      case "xai": {
-        if (isGrokFrontierModel(capabilityModelString) && config.xaiNativeToolsEnabled !== false) {
-          const nativeSearch = getXaiNativeSearchConfiguration(config.xaiSearchParameters);
-          allTools = {
-            ...baseTools,
-            ...(mcpTools ?? {}),
-            ...(nativeSearch.webSearch != null && {
-              web_search: xai.tools.webSearch(nativeSearch.webSearch) as Tool,
-            }),
-            ...(nativeSearch.xSearch != null && {
-              x_search: xai.tools.xSearch(nativeSearch.xSearch) as Tool,
-            }),
-          };
-        }
-        break;
-      }
-
-      // Gemini (google, google-vertex) gets no built-in tools: google_search broke Gemini's
-      // implicit caching, and agents never called it or url_context.
-    }
+    // OpenAI's Responses API rejects JSON Schema keywords that MCP servers use (minLength,
+    // maximum, default, ...), so OpenAI gets sanitized MCP schemas on either wire.
+    const providerMcpTools =
+      provider === "openai" && mcpTools ? sanitizeMCPToolsForOpenAI(mcpTools) : mcpTools;
+    allTools = {
+      ...baseTools,
+      ...(providerMcpTools ?? {}),
+      ...(await providerWebTools(provider, capabilityModelString, capabilityModelId, config)),
+    };
   } catch (error) {
     // If tools aren't available, just use base tools
     log.error(`No web search tools available for ${provider}:`, error);
@@ -1344,6 +1415,9 @@ export async function getToolsForModel(
 
   // Apply hook wrapping (hooks wrap each tool execution)
   finalTools = wrapToolsWithHooks(finalTools, config);
+
+  // Outside the hooks, so they see the internal view the model's bash-only input maps to.
+  finalTools = wrapBashForBashOnly(finalTools, config);
 
   // Then apply model-only notifications (adds notifications to results)
   finalTools = wrapToolsWithModelOnlyNotifications(finalTools, config);

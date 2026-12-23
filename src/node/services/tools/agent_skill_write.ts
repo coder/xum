@@ -1,9 +1,7 @@
-import { createHash } from "node:crypto";
 import * as path from "path";
 import { tool } from "ai";
 
 import { getCanonicalProjectMetadataRelativePath } from "@/common/compat/legacyMux";
-import { SkillNameSchema } from "@/common/orpc/schemas";
 import { REFINEMENT_CAPTURE_MAX_FILE_BYTES } from "@/common/types/refinement";
 import type { AgentSkillWriteToolResult } from "@/common/types/tools";
 import { FILE_EDIT_DIFF_OMITTED_MESSAGE } from "@/common/types/tools";
@@ -23,7 +21,6 @@ import {
   isSkillMarkdownRootFile,
   parseSkillNameForChange,
   resolveContainedSkillFilePath,
-  resolveSkillFilePath,
   SKILL_FILENAME,
   validateLocalSkillDirectory,
 } from "./skillFileUtils";
@@ -114,131 +111,11 @@ function injectSkillNameIntoFrontmatter(content: string, skillName: string): str
   return lines.join("\n");
 }
 
-/**
- * Non-mutating validation for a proposed skill write, extracted from the
- * execute path so refine staging can reject proposals the real tool would
- * reject (invalid name, traversal-shaped filePath, invalid SKILL.md
- * frontmatter, the parser's size cap) BEFORE they are staged, rendered, and
- * approved. Built from the same primitives execute uses (SkillNameSchema,
- * resolveSkillFilePath — the write path's lexical resolver —
- * injectSkillNameIntoFrontmatter, parseSkillMarkdown, isSkillMarkdownRootFile)
- * so it cannot drift. Deliberately excludes state/filesystem checks
- * (symlink/realpath containment, workspace bounds): staging validation is
- * advisory — the real tool re-validates authoritatively at apply time.
- */
-export function validateSkillWriteProposal(args: {
-  name: string;
-  filePath?: string | null;
-  content: string;
-}): { ok: true } | { ok: false; error: string } {
-  const parsedName = SkillNameSchema.safeParse(args.name);
-  if (!parsedName.success) {
-    return { ok: false, error: parsedName.error.message };
-  }
-  const relativeFilePath = args.filePath ?? SKILL_FILENAME;
-  // NORMALIZE FIRST with the write path's own lexical resolver (against a
-  // synthetic root — no filesystem access): a prefix-only ".." check missed
-  // interior traversal like "nested/../../escape.md", and checking SKILL.md
-  // against the unnormalized input let "docs/../SKILL.md" bypass
-  // frontmatter validation at staging.
-  let normalizedRelativePath: string;
-  try {
-    normalizedRelativePath = resolveSkillFilePath(
-      path.resolve(path.sep, "staged-skill-validation"),
-      relativeFilePath
-    ).normalizedRelativePath;
-  } catch (error) {
-    return { ok: false, error: getErrorMessage(error) };
-  }
-  if (isSkillMarkdownRootFile(normalizedRelativePath)) {
-    const contentToWrite = injectSkillNameIntoFrontmatter(args.content, parsedName.data);
-    try {
-      parseSkillMarkdown({
-        content: contentToWrite,
-        byteSize: Buffer.byteLength(contentToWrite, "utf-8"),
-        directoryName: parsedName.data,
-      });
-    } catch (error) {
-      return { ok: false, error: getErrorMessage(error) };
-    }
-  }
-  return { ok: true };
-}
-
-/**
- * Lexically resolve the host-local project-scope path a skill write would
- * land on. Used by refine staging/apply to fingerprint the CURRENT target
- * content so apply can refuse staged writes whose target changed after
- * staging (r49). Built from the same primitives the execute path uses
- * (SkillNameSchema, resolveSkillFilePath, isSkillMarkdownRootFile,
- * SKILL_FILENAME) so it cannot drift lexically; deliberately excludes
- * symlink/containment checks — the real tool re-validates those
- * authoritatively when the write executes, and a fingerprint read through a
- * divergent path only fails the apply closed.
- */
-export function resolveProjectSkillWriteTargetPath(args: {
-  projectRoot: string;
-  name: string;
-  filePath?: string | null;
-}): { ok: true; path: string } | { ok: false; error: string } {
-  const parsedName = SkillNameSchema.safeParse(args.name);
-  if (!parsedName.success) {
-    return { ok: false, error: parsedName.error.message };
-  }
-  const skillDir = path.join(
-    args.projectRoot,
-    getCanonicalProjectMetadataRelativePath("skills"),
-    parsedName.data
-  );
-  try {
-    const resolved = resolveSkillFilePath(skillDir, args.filePath ?? SKILL_FILENAME);
-    // Same casing canonicalization as the execute path: any SKILL.md casing
-    // variant writes the canonical filename.
-    const normalizedRelativePath = isSkillMarkdownRootFile(resolved.normalizedRelativePath)
-      ? SKILL_FILENAME
-      : resolved.normalizedRelativePath;
-    return { ok: true, path: path.join(skillDir, normalizedRelativePath) };
-  } catch (error) {
-    return { ok: false, error: getErrorMessage(error) };
-  }
-}
-
-/**
- * Fingerprint of a skill write target's content for staged-edit verification
- * (r49/r50): sha256 hex of the utf-8 content, or the "absent" sentinel when
- * the file does not exist. Shared by refine staging (which records it) and
- * the in-lock verification below (which recomputes it) so the two sides can
- * never diverge in encoding or sentinel.
- */
-export function hashSkillWriteTargetContent(content: string | null): string {
-  return content === null ? "absent" : createHash("sha256").update(content, "utf8").digest("hex");
-}
-
 /** Create or update files in the contextual skills directory. */
 export const createAgentSkillWriteTool: ToolFactory = (config: ToolConfiguration) =>
-  makeAgentSkillWriteTool(config, undefined);
+  makeAgentSkillWriteTool(config);
 
-/**
- * Refine-apply variant (r50): verifies each staged edit's recorded target
- * fingerprint INSIDE the per-root mutation lock immediately before writing.
- * The apply loop's own pre-check is unlocked — a concurrent writer landing
- * between that check and this tool's lock acquisition would still be
- * silently clobbered by the stale full-file overwrite; comparing under the
- * same lock every ordinary skill writer and the rollback engine hold closes
- * that window (the prior content read in-lock IS the content the write
- * replaces). Keyed by toolCallId; calls without an entry verify nothing.
- */
-export function createStagedAgentSkillWriteTool(
-  config: ToolConfiguration,
-  expectedTargetHashes: ReadonlyMap<string, string>
-): ReturnType<ToolFactory> {
-  return makeAgentSkillWriteTool(config, expectedTargetHashes);
-}
-
-function makeAgentSkillWriteTool(
-  config: ToolConfiguration,
-  expectedTargetHashes: ReadonlyMap<string, string> | undefined
-): ReturnType<ToolFactory> {
+function makeAgentSkillWriteTool(config: ToolConfiguration): ReturnType<ToolFactory> {
   return tool({
     description: TOOL_DEFINITIONS.agent_skill_write.description,
     inputSchema: TOOL_DEFINITIONS.agent_skill_write.schema,
@@ -288,16 +165,6 @@ function makeAgentSkillWriteTool(
         }
 
         if (skillCtx.kind === "project-runtime") {
-          // Staged-target verification is host-local only (refine never
-          // constructs runtime-backed writers, and runtime writes hold no
-          // target lock). Fail closed rather than silently skipping the
-          // guard if that assumption ever breaks.
-          if (expectedTargetHashes?.get(toolCallId) !== undefined) {
-            return {
-              success: false,
-              error: "staged-target verification requires a host-local skill write",
-            };
-          }
           const skillsRoot = config.runtime.normalizePath(
             getCanonicalProjectMetadataRelativePath("skills"),
             skillCtx.workspacePath
@@ -547,23 +414,6 @@ function makeAgentSkillWriteTool(
             } catch (error) {
               if (!hasErrorCode(error, "ENOENT")) {
                 throw error;
-              }
-            }
-
-            // Staged-target verification (r50), authoritative because it runs
-            // under the same mutation lock as the write: refuse the full-file
-            // overwrite when the target no longer matches the fingerprint the
-            // refine proposal was staged against. The prior content read
-            // above IS the content this write would destroy.
-            const expectedTargetHash = expectedTargetHashes?.get(toolCallId);
-            if (expectedTargetHash !== undefined) {
-              const currentHash = hashSkillWriteTargetContent(fileExisted ? originalContent : null);
-              if (currentHash !== expectedTargetHash) {
-                return {
-                  success: false,
-                  error:
-                    "target file changed since this proposal was staged; run /refine again to restage",
-                };
               }
             }
 

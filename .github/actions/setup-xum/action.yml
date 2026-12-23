@@ -175,7 +175,7 @@ runs:
         key: xum-electron-zip-${{ runner.os }}-${{ runner.arch }}-${{ env.ELECTRON_ZIP_SLUG }}-${{ hashFiles('node_modules/electron/checksums.json') }}
 
     # The 15 minute budget fits both callers: E2E has no job time limit, and a Stories run
-    # (4 to 5 minutes warm) stops at 50 minutes in the merge queue.
+    # (4 to 5 minutes warm) stops at 110 minutes.
     - name: Download Electron zip
       if: ${{ inputs.electron-zip == 'true' && steps.cache-electron-zip.outputs.cache-hit != 'true' }}
       shell: bash

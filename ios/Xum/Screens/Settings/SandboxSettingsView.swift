@@ -32,6 +32,7 @@ struct SandboxSettingsView: View {
                                   isOn: s.preference(SandboxSettings.artifactsCdnPath)?.bool ?? true) { on in
                         await s.setPreference(SandboxSettings.artifactsCdnPath, .bool(on))
                     }
+                    .settingsAnchor(.artifactsCdn)
                 } header: { SettingsHeader("Artifacts") } footer: { SettingsFooter("Shown while the Artifacts experiment is on.") }
             }
         }
@@ -56,6 +57,7 @@ struct SandboxSettingsView: View {
                 await saveSandbox(SandboxCalls.set(["enabled": .bool(on)]))
             }
             .disabled(busy || state?.switchDisabled == true)
+            .settingsAnchor(.agentSandbox)
             SettingPicker(title: "Network", detail: state?.network == "allowlist" ? state?.allowedHostsSummary : nil,
                           options: SandboxSettings.networkOptions, selection: state?.network ?? "allowlist") { v in
                 await saveSandbox(SandboxCalls.set(["network": .string(v)]))
@@ -115,6 +117,7 @@ struct SandboxSettingsView: View {
                 await sendLimits(SandboxCalls.setLimitsEnabled(on))
             }
             .disabled(state == nil || state?.switchDisabled == true)
+            .settingsAnchor(.resourceLimits)
             if !projects.isEmpty {
                 Picker(selection: Binding(get: { project?.path ?? "" }, set: { setLimitsScope($0.isEmpty ? nil : $0) })) {
                     Text("All projects").tag("")
@@ -308,7 +311,7 @@ struct ProjectTrustSettingsView: View {
                     }
                     .surfaceListRow(minHeight: 56)
                 }
-            } header: { SettingsHeader("Trusted projects") } footer: {
+            } header: { SettingsHeader("Trusted projects").settingsAnchor(.trustedProjects) } footer: {
                 SettingsFooter("Trusted projects can run hooks and scripts from the repository. Untrusted projects have all hook and script execution disabled for security.")
             }
         }

@@ -156,6 +156,10 @@ const SERVICE_TIER_FACTORS: Readonly<
   // No Flex: the GPT-6.2 tiers are missing from the pricing page's Flex table.
   "gpt-6.2-astra": { fast: DOUBLE_BOTH_BANDS, ultrafast: ULTRAFAST_SIX_BOTH_BANDS },
   "gpt-6.2-sol": { fast: DOUBLE_BOTH_BANDS, ultrafast: ULTRAFAST_SIX_BOTH_BANDS },
+  // No Flex or Ultrafast: the pricing page lists neither for GPT-6.3 Astra, and Xum
+  // never requests Ultrafast for it. A reported Ultrafast response still prices at the
+  // 6x fallback in withServiceTierPricing, so it is never under-counted.
+  "gpt-6.3-astra": { fast: DOUBLE_BOTH_BANDS },
   // Unsupported older models stay here: they remain routable as custom/persisted
   // strings and LiteLLM still prices their Standard rates, so dropping the factor
   // would bill a reported Fast/Flex response at Standard (under-counting budgets).
@@ -184,11 +188,12 @@ const SERVICE_TIER_FACTORS: Readonly<
   "gpt-4o-2024-05-13": { fast: fastShortOnly(1.75) },
   "gpt-4o-mini": { fast: fastShortOnly(5 / 3) },
   // Anthropic Fast mode: 2× Standard across the full context window, with prompt
-  // caching multipliers applied on top (Fable/Mythos 5.2 $16/$80, Opus 5.5 $8/$40,
+  // caching multipliers applied on top (Fable/Mythos 5.2 $16/$80, Opus 5.5 and 5.6 $8/$40,
   // Opus 5 and 4.8 $10/$50).
   // https://platform.claude.com/docs/en/build-with-claude/fast-mode#pricing
   "claude-fable-5-2": { fast: DOUBLE_BOTH_BANDS },
   "claude-mythos-5-2": { fast: DOUBLE_BOTH_BANDS },
+  "claude-opus-5-6": { fast: DOUBLE_BOTH_BANDS },
   "claude-opus-5-5": { fast: DOUBLE_BOTH_BANDS },
   "claude-opus-5": { fast: DOUBLE_BOTH_BANDS },
   "claude-opus-4-8": { fast: DOUBLE_BOTH_BANDS },

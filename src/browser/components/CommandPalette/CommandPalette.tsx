@@ -125,8 +125,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   const memoryConsolidationExperimentEnabled = useExperimentValue(
     EXPERIMENT_IDS.MEMORY_CONSOLIDATION
   );
-  const rlmExperimentEnabled = useExperimentValue(EXPERIMENT_IDS.RLM);
-  const ptcExperimentEnabled = useExperimentValue(EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING);
   const slashContext = getSlashContext?.();
   const slashWorkspaceId = slashContext?.workspaceId;
 
@@ -295,8 +293,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           resolveSlashCommandExperimentValue(experimentId, {
             memory: memoryExperimentEnabled,
             memoryConsolidation: memoryConsolidationExperimentEnabled,
-            rlm: rlmExperimentEnabled,
-            programmaticToolCalling: ptcExperimentEnabled,
           }),
       });
       const section = "Slash Commands";
@@ -372,8 +368,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     agentSkills,
     memoryExperimentEnabled,
     memoryConsolidationExperimentEnabled,
-    rlmExperimentEnabled,
-    ptcExperimentEnabled,
   ]);
 
   useEffect(() => {

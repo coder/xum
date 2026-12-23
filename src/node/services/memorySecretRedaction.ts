@@ -13,7 +13,9 @@
  * Do not add a pass that rewrites redaction output after the existing passes: an output change
  * after a context-dependent pass (URL userinfo bounds, cookie frames) can make inputs that redact
  * stably redact differently on a second pass (#8126). Whether position-tracked removal is allowed
- * is open in #8143.
+ * is open in #8143. The one exception is the reading of a note's JSON strings (see `decodedTexts`,
+ * decided on 2026-12-15): its markers go over spans of the note, and a text that it adds to is read
+ * again until it stays (see `redactSecretLike`).
  */
 
 import assert from "@/common/utils/assert";
@@ -36,23 +38,31 @@ interface Edit extends Span {
 }
 
 /**
+ * Where each of the ascending `places` of the text before a pass is in the text after it, or -1
+ * where an edit replaced it (and where it already was -1).
+ */
+function followPlaces(places: readonly number[], edits: readonly Edit[]): number[] {
+  const followed: number[] = [];
+  let shift = 0;
+  let next = 0;
+  for (const place of places) {
+    while (place !== -1 && next < edits.length && edits[next].at + edits[next].removed <= place) {
+      shift += edits[next].added - edits[next].removed;
+      next++;
+    }
+    const replaced = place === -1 || (next < edits.length && edits[next].at <= place);
+    followed.push(replaced ? -1 : place + shift);
+  }
+  return followed;
+}
+
+/**
  * Where positions of the text before a pass are in the text after it. Both lists are ascending. A
  * position that an edit replaced is gone.
  */
 function followPositions(positions: number[], edits: Edit[]): number[] {
-  const followed: number[] = [];
-  let shift = 0;
-  let next = 0;
-  for (const position of positions) {
-    while (next < edits.length && edits[next].at + edits[next].removed <= position) {
-      shift += edits[next].added - edits[next].removed;
-      next++;
-    }
-    // mutation-equivalent: no edit starts at a tracked `]`, a marker's head comes before it
-    if (next < edits.length && edits[next].at <= position) continue;
-    followed.push(position + shift);
-  }
-  return followed;
+  // mutation-equivalent: no edit starts at a tracked `]`, a marker's head comes before it
+  return followPlaces(positions, edits).filter((place) => place !== -1);
 }
 
 /**
@@ -275,8 +285,11 @@ const UNQUOTED_VALUE_END = String.raw`\s"'\\,;&}\])`;
 // `'token:'`) leaves the value out. Read as a value's opening quote, it would pair with the next
 // quote of its kind in the text: the value would take the text up to it, and a quoted value that
 // the next quote opens (`credential: "<value>"` on a later line) would stay readable. A quote that
-// a value character follows opens a value even there (`"password: "<value>"`).
-const NOT_THE_KEYS_CLOSING_QUOTE = String.raw`(?!(?<=(?<keyQuote>\\{0,${ESCAPE_RUN_MAX}}["'])[\w-]{1,${NAME_RUN_MAX}}${BLANK_CHAR}{0,${GAP_MAX}}[:=]${BLANK_CHAR}{0,${GAP_MAX}})\k<keyQuote>(?=[\s.,;:!?)\]}>\x60]|$))`;
+// a value character follows opens a value even there (`"password: "<value>"`). So does one behind
+// a key whose own quote cannot open a string, after a word, a marker or a closing quote
+// (`"Cookie: a"password="<LF>bar"'<value>'`, #8741): as the reader pairs quotes
+// (QUOTE_OPENS_AFTER), that quote closes a string, and none holds the key.
+const NOT_THE_KEYS_CLOSING_QUOTE = String.raw`(?!(?<=(?<![^\s=([{,:])(?<keyQuote>\\{0,${ESCAPE_RUN_MAX}}["'])[\w-]{1,${NAME_RUN_MAX}}${BLANK_CHAR}{0,${GAP_MAX}}[:=]${BLANK_CHAR}{0,${GAP_MAX}})\k<keyQuote>(?=[\s.,;:!?)\]}>\x60]|$))`;
 // A quote that closes the JSON string the key's line sits in (`{"title": "## Deploy token:"}`) still
 // opens a value, which takes the rest of the text, as on main: a quoted value may start with `,`,
 // `}` or `]` (`{"password": ", <value>"}`), so no rule here can tell that close from a value's
@@ -295,7 +308,8 @@ const AFTER_QUOTED_MARKER_END = String.raw`\s"'\\,;&}`;
 const MARKER_FOLLOW = String.raw`[\])]*[.\u3002]?(?:[${AFTER_QUOTED_MARKER_END}]|$)`;
 const NOT_A_MARKER = String.raw`(?!(?:${AUTH_SCHEME})?\[redacted\]|\\{0,${ESCAPE_RUN_MAX}}["']\[redacted\]\\{0,${ESCAPE_RUN_MAX}}["'](?=${MARKER_FOLLOW}))`;
 // Text glued to a quoted value's closing quote goes on the value, as a shell word does, except
-// punctuation that ends a sentence (`"<value>".`).
+// punctuation that ends a sentence (`"<value>".`). Quoted segments glued behind it go on too (see
+// `keyValueEnd`).
 const QUOTE_GLUE = String.raw`(?:[^${UNQUOTED_VALUE_END}]*[^${UNQUOTED_VALUE_END}.\u3002])?`;
 // An unquoted value of Markdown's structure alone (`*`, `_`, `~`, `` ` ``, `>`, `|`) or of a
 // placeholder's dots and dashes is the rest of a note that left the value out (`` `DB_PASSWORD=` ``,
@@ -307,21 +321,350 @@ const NOT_ONLY_MARKUP = String.raw`(?![*_~\x60>|.-]+${MARKUP_END})`;
 // An unquoted value is a shell word: quoted runs glued to it on its line are part of it
 // (`ab"<value>"`, `_'<value>'`). Each piece starts with a quote, so the scan stays linear.
 const UNQUOTED_VALUE = String.raw`[^${UNQUOTED_VALUE_END}]+(?:(?:"[^"\r\n]*"|'[^'\r\n]*')[^${UNQUOTED_VALUE_END}]*)*`;
+const KEY_VALUE_START = String.raw`(?![=])${NOT_A_MARKER}${NOT_THE_KEYS_CLOSING_QUOTE}${NOT_A_KEY}`;
 const SECRET_KEY_VALUE_PATTERN = new RegExp(
   `(${KEY_VALUE_PREFIX})` +
-    String.raw`(?![=])${NOT_A_MARKER}${NOT_THE_KEYS_CLOSING_QUOTE}${NOT_A_KEY}(?:(?:${QUOTED_VALUE}|${ESCAPED_QUOTED_VALUE})${QUOTE_GLUE}|(?:${AUTH_SCHEME}${NOT_A_KEY})?${NOT_ONLY_MARKUP}${UNQUOTED_VALUE})`,
+    String.raw`${KEY_VALUE_START}(?:(?:${QUOTED_VALUE}|${ESCAPED_QUOTED_VALUE})${QUOTE_GLUE}|(?:${AUTH_SCHEME}${NOT_A_KEY})?${NOT_ONLY_MARKUP}${UNQUOTED_VALUE})`,
   "gi"
 );
 
-/** Where the marker goes over each key pair's value in `text`, in order; the key stays. */
-function keyValueEdits(text: string, onRemoved: (removed: string) => void): Span[] {
-  const edits: Span[] = [];
-  for (const match of text.matchAll(SECRET_KEY_VALUE_PATTERN)) {
-    const at = match.index + match[1].length;
-    onRemoved(match[0].slice(match[1].length));
-    edits.push({ at, removed: match[0].length - match[1].length });
+// The key pattern, with a quoted value that ends at a raw line break (or the backslash before one)
+// when the next line holds a key pair. Read whole, such a value takes that key's name, so the key
+// pattern never reads that key, and its value would stay readable (#8356): `password="` over
+// `{"password": ", <value>"}` takes `{"password`, and `password='` over `{"output":
+// "password=:'Cookie:\n<value>"}` takes the cookie header's name, which only the reader behind the
+// inner key's marker sees. The key pass reads both ways and the marker goes over both (see
+// `keyValueEdits`), so a value whose later line holds a key still goes whole (`password="<a>\n
+// api_key=x <b>"`). The body checks the next line only at a line break (the `\n` of a `\r\n` is
+// part of the break) and stops only where its end matches, so it never backtracks. It reads a run
+// of plain characters in one step.
+const LINE_BREAK_CHARS = String.raw`\r\n\u2028\u2029`;
+const NEXT_LINE_HOLDS_NO_KEY = String.raw`(?!\n?[^${LINE_BREAK_CHARS}]*?${KEY_VALUE_PREFIX})`;
+const BREAK_IN_VALUE = String.raw`[${LINE_BREAK_CHARS}]${NEXT_LINE_HOLDS_NO_KEY}`;
+const QUOTED_VALUE_TO_KEY_LINE = String.raw`(?<valueQuote>["'])(?:[^\\${LINE_BREAK_CHARS}"']+|(?!\k<valueQuote>)["']|\\[^${LINE_BREAK_CHARS}]|\\$|\\?${BREAK_IN_VALUE})*(?:\k<valueQuote>|$|(?=\\?[${LINE_BREAK_CHARS}]))`;
+const ESCAPED_QUOTED_VALUE_TO_KEY_LINE = String.raw`(?<run>\\{1,${ESCAPE_RUN_MAX}})(?<quote>["'])(?:[^\\${LINE_BREAK_CHARS}]+|${BREAK_IN_VALUE}|(?!${ESCAPED_CLOSE})\\+)*(?:${ESCAPED_CLOSE}|$|(?=[${LINE_BREAK_CHARS}]))`;
+const KEY_VALUE_TO_KEY_LINE_PATTERN = new RegExp(
+  `(${KEY_VALUE_PREFIX})` +
+    String.raw`${KEY_VALUE_START}(?:(?:${QUOTED_VALUE_TO_KEY_LINE}|${ESCAPED_QUOTED_VALUE_TO_KEY_LINE})${QUOTE_GLUE}|(?:${AUTH_SCHEME}${NOT_A_KEY})?${NOT_ONLY_MARKUP}${UNQUOTED_VALUE})`,
+  "gi"
+);
+
+// The key pattern again, for a note that a JSON string holds, where a line break is escaped (`\n`,
+// `\r`): the same value reads over `\n{\"password\": ...` and takes the key's name. It reads the
+// text with each escaped break's letter as a U+2028 (`withEscapedBreaksAsSeparators`), so its
+// quoted values end as KEY_VALUE_TO_KEY_LINE_PATTERN's do, at a break whose next line holds a key
+// pair. A quoted segment glued to an unquoted value never crosses a raw `\r` or `\n`, as in
+// UNQUOTED_VALUE, and crosses a U+2028 or U+2029 (an escaped break among them) only where the next
+// line holds no key (`password=:'` over U+2028 and `curl -H 'Cookie:''token='\\n'' <value>`), so
+// in raw text it never reads over more lines than UNQUOTED_VALUE does. A segment's characters and
+// its breaks never overlap, so a failed segment backtracks over each character once. Where this
+// read ends a value before the break's letter, the key pattern's read takes the rest (see
+// `keyValueEdits`). KEY_VALUE_TO_KEY_LINE_PATTERN still reads the text as it is: where its value
+// reads on over an escaped break, it can take a value that this read leaves to a key of its own.
+const SEPARATOR_IN_VALUE = String.raw`[\u2028\u2029]${NEXT_LINE_HOLDS_NO_KEY}`;
+const SEGMENT_TO_KEY_LINE = (quote: string): string =>
+  String.raw`${quote}(?:[^${quote}${LINE_BREAK_CHARS}]|${SEPARATOR_IN_VALUE})*${quote}`;
+const UNQUOTED_VALUE_TO_KEY_LINE = String.raw`[^${UNQUOTED_VALUE_END}]+(?:(?:${SEGMENT_TO_KEY_LINE('"')}|${SEGMENT_TO_KEY_LINE("'")})[^${UNQUOTED_VALUE_END}]*)*`;
+const KEY_VALUE_TO_ANY_KEY_LINE_PATTERN = new RegExp(
+  `(${KEY_VALUE_PREFIX})` +
+    String.raw`${KEY_VALUE_START}(?:(?:${QUOTED_VALUE_TO_KEY_LINE}|${ESCAPED_QUOTED_VALUE_TO_KEY_LINE})${QUOTE_GLUE}|(?:${AUTH_SCHEME}${NOT_A_KEY})?${NOT_ONLY_MARKUP}${UNQUOTED_VALUE_TO_KEY_LINE})`,
+  "gi"
+);
+// The letter of each escaped line break, `n` or `r` behind a backslash, as a U+2028: the text keeps
+// its length, so a span of it is a span of the text.
+const ESCAPED_BREAK_LETTER = /(?<=\\)[nr]/g;
+const withEscapedBreaksAsSeparators = (text: string): string =>
+  text.replace(ESCAPED_BREAK_LETTER, "\u2028");
+const ANY_LINE_BREAK = new RegExp(String.raw`[${LINE_BREAK_CHARS}]|\\[nr]`);
+
+/**
+ * Whether the keys inside the quoted value `value` are read: not where it lies under the segments
+ * glued to an earlier value, which end at `glueEnd`, or under the value of a key inside an earlier
+ * quoted value, which ends at `innerEnd`. That value's marker covers them, and reading them would
+ * read on to the end of the line once for each such key.
+ */
+const readsKeysInside = (
+  value: { at: number; end: number },
+  glueEnd: number,
+  innerEnd: number
+): boolean => value.end > glueEnd && value.at >= innerEnd;
+
+/** Where the furthest of `spans` ends, or `from` where none ends past it. */
+const furthestEnd = (spans: readonly Span[], from: number): number =>
+  spans.reduce((end, span) => Math.max(end, span.at + span.removed), from);
+
+/**
+ * Where the furthest value of a key inside a quoted value ends, for the key pass's own read (`own`)
+ * and for the reader's (`across`). The keys inside a later value under it are not read again: the
+ * key pattern's match of the earlier one already read that far, so reading them would read on once
+ * for each such key. The reader's values read on to their own delimiter, over line breaks, to a
+ * quote that can stand lines below. The key pass is under no marker of theirs there, so for `own`
+ * they count only to the end of the raw line their key's value starts on (`lineEnd`, where the
+ * last such line ends): past it, whether the key pass takes a value would hang on a quote lines
+ * below, and deleting that line would change the values the guards count. A line break that a
+ * JSON string escapes does not end the line here: counting it would read the keys under such a
+ * value on each escaped line again, and the guards' limits already cover a value that reads on in
+ * a JSON-escaped file.
+ */
+interface InnerEnds {
+  own: number;
+  across: number;
+  lineEnd: number;
+}
+
+/**
+ * The reader's read of the key value `value` (see `keyValueSpans`): the value itself, unless
+ * OWN_QUOTE_BEHIND_A_CLOSE opens it, and, where `inside` says its keys are read, the values of the
+ * keys inside it, read on to their own delimiter. `inside.found` holds the key pass's values inside
+ * it where `inside.readsInside` says the key pass read them.
+ */
+function readAcross(
+  read: { text: string; pattern: RegExp; across: Span[]; ends: InnerEnds },
+  value: { at: number; end: number },
+  inside: { found: Span[]; readsInside: boolean } | null
+): void {
+  const { text, pattern, across, ends } = read;
+  OWN_QUOTE_BEHIND_A_CLOSE.lastIndex = value.at;
+  if (!OWN_QUOTE_BEHIND_A_CLOSE.test(text)) {
+    across.push({ at: value.at, removed: value.end - value.at });
   }
-  return edits;
+  if (inside === null) return;
+  const readOn = keysInsideQuotedValue(text, pattern, value, true);
+  for (const span of readOn) across.push(span);
+  // The key pass's values that the reader's gate reads too count for it, as when one end served
+  // both: a value that reads on can end before the key pass's value of the same key, which takes
+  // the word behind.
+  const own = inside.readsInside ? inside.found : keysInsideQuotedValue(text, pattern, value);
+  ends.across = furthestEnd(readOn, furthestEnd(own, ends.across));
+  if (value.at > ends.lineEnd) ends.lineEnd = lineEndFrom(text, value.at);
+  ends.own = Math.max(ends.own, Math.min(furthestEnd(readOn, ends.own), ends.lineEnd));
+}
+
+/**
+ * Where `pattern` (a key pattern) puts the marker over each key pair's value in `text`, in order. A
+ * key inside the segments glued to an earlier value is a key pair of its own, as on main: its value
+ * can lie past them (`password="a"'b'secret: <value>`). So is a key name inside a quoted value (see
+ * `keysInsideQuotedValue`). `across` collects the spans that the reader reads behind as well: there
+ * the values inside a quoted value read on to their own delimiter, and a value that
+ * OWN_QUOTE_BEHIND_A_CLOSE opens is left out, so the keys inside it read as pairs of their own.
+ */
+function keyValueSpans(text: string, pattern: RegExp, across?: Span[]): Span[] {
+  const spans: Span[] = [];
+  let glueEnd = 0;
+  const ends: InnerEnds = { own: 0, across: 0, lineEnd: -1 };
+  for (const match of text.matchAll(pattern)) {
+    const at = match.index + match[1].length;
+    const end = keyValueEnd(text, match, glueEnd);
+    const value = { at, end };
+    const readsInside = readsKeysInside(value, glueEnd, ends.own);
+    const readsAcross = readsKeysInside(value, glueEnd, ends.across);
+    glueEnd = Math.max(glueEnd, end);
+    spans.push({ at, removed: end - at });
+    const found = readsInside ? keysInsideQuotedValue(text, pattern, value) : [];
+    // Loops, not `push(...found)`: a quoted value can hold more keys than a call takes arguments.
+    for (const span of found) spans.push(span);
+    ends.own = furthestEnd(found, ends.own);
+    if (across !== undefined) {
+      readAcross(
+        { text, pattern, across, ends },
+        value,
+        readsAcross ? { found, readsInside } : null
+      );
+    }
+  }
+  across?.sort((a, b) => a.at - b.at);
+  return spans.sort((a, b) => a.at - b.at);
+}
+
+// A key's value that opens at a quote like the one before the key's name, behind a word, a marker
+// or a closing quote (`"d"secret:",secret:"`): NOT_THE_KEYS_CLOSING_QUOTE opens it, though the
+// quote may close the string the key sits in. The reader also reads the key pass's output without
+// such a value, with the keys inside it as pairs of their own (#8757), as it read before the rule
+// opened it.
+const OWN_QUOTE_BEHIND_A_CLOSE = new RegExp(
+  String.raw`(?<=(?<keyQuote>\\{0,${ESCAPE_RUN_MAX}}["'])[\w-]{1,${NAME_RUN_MAX}}${BLANK_CHAR}{0,${GAP_MAX}}[:=]${BLANK_CHAR}{0,${GAP_MAX}})\k<keyQuote>(?=[\s.,;:!?)\]}>\x60]|$)`,
+  "y"
+);
+// The quoted part of a key's quoted value, without the text glued behind it.
+const QUOTED_PART = new RegExp(String.raw`(?:${QUOTED_VALUE}|${ESCAPED_QUOTED_VALUE})`, "y");
+
+/**
+ * Where the quoted part of the quoted value that starts at `at` ends: behind the delimiter that
+ * closes it, or at the end of the text, which a value that no delimiter closes reads to. -1 where no
+ * quoted value starts at `at`.
+ */
+function quotedPartEnd(text: string, at: number): number {
+  QUOTED_PART.lastIndex = at;
+  return QUOTED_PART.test(text) ? QUOTED_PART.lastIndex : -1;
+}
+
+/**
+ * The values of the key names inside the quoted part of the quoted value that starts at `at` and,
+ * with what is glued to it, ends at `end` (#8758): such a name opens a value of its own, so the
+ * redaction fails toward redacting (`"d"secret:",secret:" <value>`). Its value ends no later than
+ * the shell word behind the quoted value, on that value's line, so it never takes a line below. The
+ * reader's read (`readOn`) lets a value that a delimiter of its own closes read on to it, over a
+ * line break, as the value of a key outside a quoted value reads (#8757). The text glued behind
+ * the quoted part holds no such name: there a key name goes with the value
+ * (`password="decoy"token: secret: <value>`).
+ */
+function keysInsideQuotedValue(
+  text: string,
+  pattern: RegExp,
+  { at, end }: { at: number; end: number },
+  readOn = false
+): Span[] {
+  const partEnd = quotedPartWithNames(text, at, end);
+  if (partEnd === -1) return [];
+  // A value that ends before its quoted part's delimiter (at a line break) holds only the names
+  // before its end: below it, a name is a key of its own.
+  const searchEnd = Math.min(partEnd, end);
+  WORD_BEHIND.lastIndex = end;
+  WORD_BEHIND.test(text);
+  const bounds = { partEnd, limit: WORD_BEHIND.lastIndex };
+  const sticky = stickyOf(pattern);
+  const spans: Span[] = [];
+  // Each key is matched once, at its name.
+  let pos = at + 1;
+  for (;;) {
+    const name = KEY_NAME.exec(text.slice(pos, searchEnd));
+    if (name === null) return spans;
+    sticky.lastIndex = pos + name.index;
+    const match = sticky.exec(text);
+    if (match === null) {
+      pos += name.index + 1;
+      continue;
+    }
+    spans.push(insideValueSpan(text, match, bounds, readOn));
+    pos = match.index + match[0].length;
+  }
+}
+
+/**
+ * Where the quoted part of the quoted value that starts at `at` and ends at `end` ends, or -1 where
+ * that value holds no key name.
+ */
+function quotedPartWithNames(text: string, at: number, end: number): number {
+  // Most quoted values hold no key name: they cost one search of their text.
+  if (!QUOTED_VALUE_START.test(text.charAt(at)) || !KEY_NAME.test(text.slice(at + 1, end))) {
+    return -1;
+  }
+  return quotedPartEnd(text, at);
+}
+
+/**
+ * The span of the value of a key that `match` found inside a quoted value. It ends no later than
+ * `bounds.limit`, the end of the shell word behind the quoted value, and one that reaches the quoted part's end (`bounds.partEnd`) takes that word whole: the value
+ * opens at the close, and how it pairs the word's quotes is no shell's reading. In the reader's read
+ * (`readOn`) a value also reads to its own end, unless it is a quoted value that no delimiter
+ * closes, which would take the lines below to the end of the text.
+ */
+function insideValueSpan(
+  text: string,
+  match: RegExpExecArray,
+  bounds: { partEnd: number; limit: number },
+  readOn: boolean
+): Span {
+  const valueAt = match.index + match[1].length;
+  const matchEnd = match.index + match[0].length;
+  const readsOn = readOn && quotedPartEnd(text, valueAt) !== text.length;
+  const own = readsOn ? matchEnd : Math.min(matchEnd, bounds.limit);
+  const valueEnd = matchEnd >= bounds.partEnd ? Math.max(own, bounds.limit) : own;
+  // A value that would start past the word behind (behind a line break in its key's gap) is empty:
+  // an empty span marks nothing.
+  return { at: valueAt, removed: Math.max(valueEnd - valueAt, 0) };
+}
+
+// The sticky copy of each key pattern, which matches only where it is asked to.
+const STICKY_PATTERNS = new Map<RegExp, RegExp>();
+function stickyOf(pattern: RegExp): RegExp {
+  let sticky = STICKY_PATTERNS.get(pattern);
+  if (sticky === undefined) {
+    sticky = new RegExp(pattern.source, pattern.flags.replace("g", "") + "y");
+    STICKY_PATTERNS.set(pattern, sticky);
+  }
+  return sticky;
+}
+
+// A quoted segment glued behind a quoted value's glue is part of the word too (`"bar"'<value>'`,
+// #8741), where it holds no blank: one that does reads as text around the value (`"a" + "b"` in
+// code). The last segment's closing quote stays, as a shell argument's does around a value that it
+// closes (`"Cookie: a"password="\nbar""<value>" -o out.txt`). Each segment starts with a quote, so
+// the scan stays linear. It reads on where QUOTE_GLUE stops rather than inside the key patterns: in
+// a pattern of their size, each round of a loop costs several times as much.
+const GLUED_SEGMENT = String.raw`(?:"[^"\s]*"|'[^'\s]*')`;
+const LAST_GLUED_SEGMENT = String.raw`(?:"[^"\s]*(?=")|'[^'\s]*(?='))`;
+const GLUED_SEGMENTS = new RegExp(
+  String.raw`[^${UNQUOTED_VALUE_END}]*(?:${GLUED_SEGMENT}[^${UNQUOTED_VALUE_END}]*)*(?:[^${UNQUOTED_VALUE_END}.\u3002]|${LAST_GLUED_SEGMENT})`,
+  "y"
+);
+// The blanks behind a quoted value and the shell word behind them, on the value's line: a quoted
+// value to its close on that line, then the text and the quoted segments glued to it
+// (`"d"secret:",secret:" "a"'<value>'`). Only the first may hold a blank: a word of quoted segments
+// with blanks would be read from each key in it to its end.
+const WORD_BEHIND = new RegExp(
+  String.raw`${BLANK_CHAR}*(?:${QUOTED_VALUE_TO_KEY_LINE}|${ESCAPED_QUOTED_VALUE_TO_KEY_LINE})?(?:${GLUED_SEGMENT}|[^${UNQUOTED_VALUE_END}]+)*`,
+  "y"
+);
+// Only a quoted value starts with a quote, or with the backslash of an escaped one.
+const QUOTED_VALUE_START = /["'\\]/;
+
+/**
+ * Where the value of a key pattern's `match` in `text` ends, with the segments glued to it. A value
+ * that ends inside the segments glued to an earlier value, which end at `glueEnd`, gets none of its
+ * own: the earlier value's marker goes over them, and a span to their end for each key inside them
+ * would have the passes over the spans read them once per key.
+ */
+function keyValueEnd(text: string, match: RegExpExecArray, glueEnd: number): number {
+  const end = match.index + match[0].length;
+  if (end <= glueEnd) return end;
+  if (!QUOTED_VALUE_START.test(text.charAt(match.index + match[1].length))) return end;
+  GLUED_SEGMENTS.lastIndex = end;
+  return GLUED_SEGMENTS.test(text) ? GLUED_SEGMENTS.lastIndex : end;
+}
+
+const sameSpans = (a: Span[], b: Span[]): boolean =>
+  a.length === b.length &&
+  a.every((span, i) => span.at === b[i].at && span.removed === b[i].removed);
+
+/**
+ * Where the marker goes over each key pair's value in `text` (`edits`; the key stays), and the key
+ * pass's outputs that the reader reads behind (`outputs`, see `readsBehindKeys`). `onRemoved` hears
+ * each value once. The key pattern reads a quoted value whole, as main's key pass read it. Where
+ * one of its values crosses a line break, raw or escaped, KEY_VALUE_TO_KEY_LINE_PATTERN and
+ * KEY_VALUE_TO_ANY_KEY_LINE_PATTERN end such a value before a line that holds a key: the marker goes
+ * over what any read takes, and the reader reads behind the markers of each read that adds a value.
+ * Elsewhere the reads agree, and the others are not run.
+ */
+function keyValueEdits(
+  text: string,
+  onRemoved: (removed: string) => void
+): { edits: Span[]; outputs: Span[][] } {
+  const across: Span[] = [];
+  const whole = keyValueSpans(text, SECRET_KEY_VALUE_PATTERN, across);
+  const crossesLine = (span: Span): boolean =>
+    ANY_LINE_BREAK.test(text.slice(span.at, span.at + span.removed));
+  const reads = whole.some(crossesLine)
+    ? [
+        keyValueSpans(text, KEY_VALUE_TO_KEY_LINE_PATTERN),
+        keyValueSpans(withEscapedBreaksAsSeparators(text), KEY_VALUE_TO_ANY_KEY_LINE_PATTERN),
+      ]
+    : [];
+  const read = new Set(whole.map((span) => `${span.at}:${span.removed}`));
+  const edits = [...whole];
+  const outputs = [whole];
+  // The values of key names inside a quoted value, read on over a line break to the quote that
+  // closes them: the reader reads behind them too (#8757), and the markers stay on their lines.
+  if (!sameSpans(across, whole)) outputs.push(across);
+  for (const spans of reads) {
+    const added = spans.filter((span) => !read.has(`${span.at}:${span.removed}`));
+    if (added.length === 0) continue;
+    for (const span of added) read.add(`${span.at}:${span.removed}`);
+    edits.push(...added);
+    outputs.push(spans);
+  }
+  for (const edit of edits) onRemoved(text.slice(edit.at, edit.at + edit.removed));
+  return { edits, outputs };
 }
 
 // Main's key read, as main wrote it (and its `Bearer` read below): one word, one quoted run, or one run behind an auth scheme
@@ -398,6 +741,8 @@ interface QuotedFrame {
   run: number;
   /** The quote opened a shell argument (`-H "..."`), so the shell word may go on past its close. */
   shell?: boolean;
+  /** The frame is the JSON string that an escaped key (`\"cookie\": ...`) sits in. */
+  json?: boolean;
 }
 
 /** Where a header value must end at the latest. `null` is a raw frame: a raw line or the text. */
@@ -816,7 +1161,7 @@ function matchName(text: string, at: number): number | null {
 // that string's close ends the value; another run is no depth, so its frame is raw.
 function keyFrame(quote: string, run: number): Frame {
   // mutation-equivalent: a fractional run never closes a frame, so it reads as raw
-  return run > 0 && (run & (run + 1)) === 0 ? { quote, run: (run - 1) / 2 } : null;
+  return run > 0 && (run & (run + 1)) === 0 ? { quote, run: (run - 1) / 2, json: true } : null;
 }
 
 function matchHeader(text: string, at: number, state: HintState): CookieHeader | null {
@@ -945,8 +1290,16 @@ function endBeforeBlanks(text: string, start: number, end: number): number {
   return trimmed;
 }
 
+/**
+ * A key's value that the key pass reads, and where the key pattern's match ends (`bare`): the
+ * value's end without the segments glued to it (`keyValueEnd`).
+ */
+interface KeyValue extends Span {
+  bare: number;
+}
+
 /** The last key value that starts at or before a position (`Span.at`), if any. */
-type KeyAt = (at: number) => Span | undefined;
+type KeyAt = (at: number) => KeyValue | undefined;
 
 /**
  * Where a cookie header's value that ends at `end` ends once read through key values (`keyAt`). A
@@ -958,19 +1311,73 @@ type KeyAt = (at: number) => Span | undefined;
  * leaves the text behind it a word of its own (`curl -H "Cookie: a"password="\nbar"'<value>' -o
  * out.txt` loses ` -o out.txt`): which quotes a shell pairs depends on every quote before, which
  * escaping and quoted prefixes make guesswork, and a guess that keeps a word keeps a credential,
- * so the reader fails toward redacting.
+ * so the reader fails toward redacting. For the same reason the value also reads on from the end
+ * of the key's value without its glued segments, and ends at the later of the two ends: the
+ * segments can end the key's value before a quote that a shell pairs as an opening one
+ * (`curl -H "Cookie: 'd''token: " "g"," <value>`, #8756). Behind a key's value that crosses a raw
+ * line break in an escaped string's frame, `lines` says how the value goes on, and hears that one
+ * did.
  */
-function readThroughKeys(text: string, keyAt: KeyAt, end: number, frame: Frame): number {
+function readThroughKeys(
+  text: string,
+  keyAt: KeyAt,
+  end: number,
+  frame: Frame,
+  lines: LinesBehindKeys
+): number {
   let at = end;
+  let lineFrame = frame;
   for (;;) {
     const key = keyAt(at);
     if (key === undefined || at >= key.at + key.removed) return at;
-    at = shellValueEnd(text, readToFrameEnd(text, key.at + key.removed, frame), frame);
+    const keyEnd = key.at + key.removed;
+    if (holdsNoRawLine(lineFrame) && crossesRawLine(text, at, keyEnd)) {
+      lines.crossed = true;
+      if (lines.raw) lineFrame = null;
+    }
+    const readOn = (from: number) =>
+      shellValueEnd(text, readToFrameEnd(text, from, lineFrame), lineFrame);
+    at = Math.max(readOn(keyEnd), readOn(key.bare));
   }
+}
+
+/**
+ * How `readThroughKeys` reads on behind a key's value that crosses a raw line break, in an escaped
+ * string's frame (a quote behind a backslash run) or a JSON string's (see `holdsNoRawLine`), and
+ * whether one did. A shell argument goes on
+ * over a raw line break, and an escaped string does not: no layer of escaping writes one raw. In
+ * its frame the value read on to a quote in the next line's text, and that quote can sit inside a
+ * cookie whose header name the value took: the rest of that cookie stayed readable
+ * (`\"Cookie: x'password="` over `curl -H "Cookie: sid=x",<value>`, #8707). With `raw`, the value
+ * goes on in raw text, to the end of that line.
+ */
+interface LinesBehindKeys {
+  raw: boolean;
+  crossed: boolean;
+}
+
+/**
+ * True when `frame` is an escaped string's or a JSON string's, which no raw line break goes on in.
+ */
+function holdsNoRawLine(frame: Frame): boolean {
+  return frame !== null && (frame.run > 0 || frame.json === true);
+}
+
+/** True when `[start, end)` of `text` holds a raw line break. */
+function crossesRawLine(text: string, start: number, end: number): boolean {
+  for (let pos = start; pos < end; pos++) if (LINE_BREAK.test(text.charAt(pos))) return true;
+  return false;
 }
 
 const KEY_NAME = new RegExp(SECRET_NAME, "i");
 const KEY_VALUE_AT = new RegExp(SECRET_KEY_VALUE_PATTERN.source, "iy");
+
+// The key values inside the quoted value of the key at `value`, read on as the reader reads them.
+const insideKeys = (text: string, value: { at: number; end: number }): KeyValue[] =>
+  keysInsideQuotedValue(text, SECRET_KEY_VALUE_PATTERN, value, true).map((span) => ({
+    ...span,
+    bare: span.at + span.removed,
+  }));
 
 /**
  * The key values that the key pattern reads in `text` from `from`, a header's value start, on, as
@@ -983,10 +1390,17 @@ const KEY_VALUE_AT = new RegExp(SECRET_KEY_VALUE_PATTERN.source, "iy");
  * The keys are read only as far as `keyAt` asks: a key whose value starts at or before a position
  * has its name before it, so the search for names reads only the text up to that position, and
  * goes on from the last key's end. The header's value reads on past each position it asks for, so
- * each character of the value is searched once, and each key is matched once, at its name.
+ * each character of the value is searched once, and each key is matched once, at its name. The key
+ * names inside the last key's quoted value have values of their own, which a delimiter of their own
+ * can close past the outer value, over a line break (see `keysInsideQuotedValue`, #8757): `keyAt`
+ * gives the last key, read on to the end of the furthest of them. Keys inside a value that lies under an earlier one's are not read again (see
+ * `readsKeysInside`).
  */
 function keysFrom(text: string, from: number): KeyAt {
-  let last: Span | undefined;
+  let last: KeyValue | undefined;
+  let inside: KeyValue[] = [];
+  let glueEnd = 0;
+  let innerEnd = 0;
   let pos = from;
   return (at) => {
     for (;;) {
@@ -998,11 +1412,22 @@ function keysFrom(text: string, from: number): KeyAt {
         pos += name.index + 1;
         continue;
       }
-      last = { at: match.index + match[1].length, removed: match[0].length - match[1].length };
+      const valueAt = match.index + match[1].length;
+      const end = keyValueEnd(text, match, glueEnd);
+      if (readsKeysInside({ at: valueAt, end }, glueEnd, innerEnd)) {
+        inside = insideKeys(text, { at: valueAt, end });
+        innerEnd = furthestEnd(inside, innerEnd);
+      }
+      // A key inside the segments glued to an earlier key's quoted value reaches their end too.
+      glueEnd = Math.max(glueEnd, end);
       pos = match.index + match[0].length;
+      last = { at: valueAt, removed: glueEnd - valueAt, bare: pos };
     }
-    // A key read before the last ends before the last one's name, so before `at`.
-    return last !== undefined && last.at <= at ? last : undefined;
+    // A key read before the last ends before the last one's name, so before `at`, or with the
+    // segments glued to its value, where the last one ends too. A key inside the last one's quoted
+    // value can reach further.
+    if (last === undefined || last.at > at) return undefined;
+    return { ...last, removed: furthestEnd(inside, last.at + last.removed) - last.at };
   };
 }
 
@@ -1153,24 +1578,29 @@ function readsBehindKeys(
 
 /**
  * Which passes took a value out: main's regex passes, the reader that runs before the key pass, or
- * main's key and `Bearer` reads (`MAIN_READS`, only for the guards). The write guard compares each
- * apart, so its verdict on the regex passes' values is main's own: a value the reader takes out of
- * the previous text never excuses one the regex takes out of the new.
+ * main's key and `Bearer` reads (`MAIN_READS`, only for the guards), each on the note itself, or any
+ * of them on a text that one of the note's JSON strings holds (`decoded`, see `decodedTexts`). The
+ * write guard compares each apart, so its verdict on the regex passes' values is main's own: a value
+ * the reader takes out of the previous text never excuses one the regex takes out of the new.
  */
-type RemovalSource = "regex" | "reader" | "main";
+type RemovalSource = "regex" | "reader" | "main" | "decoded";
+
+/** What the passes wrote, and every edit they made on the way, pass by pass, for `placesAfter`. */
+interface Passes {
+  text: string;
+  artifacts: number[];
+  edits: Edit[][];
+}
 
 /**
- * The standalone patterns, in order, and where each `]` that the signed-URL pattern added ended up in
- * the result. The edits of a pass are logged only once a `]` is tracked: a text without one costs
- * what it cost before.
+ * The standalone patterns, in order, where each `]` that the signed-URL pattern added ended up in
+ * the result, and the edits of each pattern.
  */
-function redactStandalone(
-  text: string,
-  fromRegex: (removed: string) => void
-): { text: string; artifacts: number[] } {
+function redactStandalone(text: string, fromRegex: (removed: string) => void): Passes {
   let redacted = text;
   let artifacts: number[] = [];
-  let edits: Edit[] | null = null;
+  const passes: Edit[][] = [];
+  let edits: Edit[] = [];
   let added: number[] | null = null;
   // mutation-equivalent: every pattern starts its own count at 0 below
   let shift = 0;
@@ -1179,21 +1609,23 @@ function redactStandalone(
     if (MARKER_HEAD.test(match) && whole.charAt(offset + match.length) === "]") {
       (added ??= []).push(offset + shift + REDACTED.length - 1);
     }
-    edits?.push({ at: offset, removed: match.length, added: REDACTED.length });
+    edits.push({ at: offset, removed: match.length, added: REDACTED.length });
     shift += REDACTED.length - match.length;
     return REDACTED;
   };
   for (const pattern of STANDALONE_SECRET_PATTERNS) {
-    edits = artifacts.length === 0 ? null : [];
+    edits = [];
     added = null;
     shift = 0;
     redacted = redacted.replace(pattern, replaceStandalone);
-    if (edits !== null) artifacts = followPositions(artifacts, edits);
+    // mutation-equivalent: with nothing tracked, following moves nothing
+    if (artifacts.length > 0) artifacts = followPositions(artifacts, edits);
     // Only the signed-URL pattern adds, and no pattern before it tracked anything, so the two lists
     // are never both in play and the result stays ascending. `removeAt` asserts it.
     if (added !== null) artifacts = [...artifacts, ...added];
+    passes.push(edits);
   }
-  return { text: redacted, artifacts };
+  return { text: redacted, artifacts, edits: passes };
 }
 
 /**
@@ -1212,20 +1644,27 @@ function runRedactionPasses(
   text: string,
   onRemoved: (removed: string, source: RemovalSource) => void,
   readsMain = false
-): { text: string; artifacts: number[] } {
+): Passes {
   const fromRegex = (removed: string): void => onRemoved(removed, "regex");
   // First, while the value is still whole: a standalone pattern that redacts the head of a cookie
   // would end the value there and leave its tail readable.
+  const cookieEdits: Edit[] = [];
   const afterCookies = text.replace(
     COOKIE_HEADER_PATTERN,
-    (match: string, prefix: string, opener: string | undefined) => {
+    (match: string, prefix: string, opener: string | undefined, offset: number) => {
       // mutation-equivalent: `opener` is undefined or a string, and "" or undefined both add nothing
       const kept = `${prefix}${opener ?? ""}`;
       fromRegex(match.slice(kept.length));
+      cookieEdits.push({
+        at: offset + kept.length,
+        removed: match.length - kept.length,
+        added: REDACTED.length,
+      });
       return `${kept}${REDACTED}`;
     }
   );
-  const { text: redacted, artifacts } = redactStandalone(afterCookies, fromRegex);
+  const standalone = redactStandalone(afterCookies, fromRegex);
+  const { text: redacted, artifacts } = standalone;
   // On the text the key pass and the reader read, as main's key read read main's.
   if (readsMain) {
     for (const pattern of MAIN_READS) {
@@ -1246,25 +1685,602 @@ function runRedactionPasses(
   // at the frame's close the header's value ends at (see `readThroughKeys`), and it also reads the
   // key pass's output, as main's reader did, for the headers whose frame the key's value changes
   // (see `readsBehindKeys`): in a JSON string, the value of `password=:'Cookie:\n<value>` stops at
-  // the escaped line break in this text, and reads through it behind `password=[redacted]'`.
-  const keyEdits = keyValueEdits(redacted, fromRegex);
-  const shared = readCookieHeaders(redacted, (value, header) =>
-    readThroughKeys(redacted, keysFrom(redacted, value.start), value.end, header.frame)
-  );
-  const reads = [...shared, ...readsBehindKeys(shared, writeMarkers(redacted, keyEdits, []))];
+  // the escaped line break in this text, and reads through it behind `password=[redacted]'`. Where
+  // the key pass reads a value two ways (see `keyValueEdits`), the reader reads behind each.
+  const keys = keyValueEdits(redacted, fromRegex);
+  const readThrough =
+    (lines: LinesBehindKeys): EndOfValue =>
+    (value, header) =>
+      readThroughKeys(redacted, keysFrom(redacted, value.start), value.end, header.frame, lines);
+  const inFrame: LinesBehindKeys = { raw: false, crossed: false };
+  const shared = readCookieHeaders(redacted, readThrough(inFrame));
+  // Where a key's value crossed a raw line in an escaped string's frame, the text is read again with
+  // the value going on in raw text behind it (#8707), and the marker goes over what either read
+  // takes: the read in the frame stays, so no value that it takes is left readable.
+  const sharedEnds = new Map(shared.map((read) => [read.at, read.end]));
+  const inRawLines = inFrame.crossed
+    ? readCookieHeaders(redacted, readThrough({ raw: true, crossed: false })).filter(
+        (read) => sharedEnds.get(read.at) !== read.end
+      )
+    : [];
+  const reads = [
+    ...shared,
+    ...inRawLines,
+    ...keys.outputs.flatMap((edits) => readsBehindKeys(shared, writeMarkers(redacted, edits, []))),
+  ];
   for (const read of reads) for (const removed of read.removed) onRemoved(removed, "reader");
   const marked = writeMarkers(
     redacted,
-    keyEdits,
+    keys.edits,
     reads.flatMap((read) => read.edits)
   );
-  return { text: marked.text, artifacts: followPositions(artifacts, marked.edits) };
+  return {
+    text: marked.text,
+    artifacts: followPositions(artifacts, marked.edits),
+    edits: [cookieEdits, ...standalone.edits, marked.edits],
+  };
 }
 
-/** Replaces common credential shapes with `[redacted]`. */
+/**
+ * Where each of the ascending `positions` of the text that `passes` read stands in what
+ * `redactSecretLike` returns of it (their text without the artifacts), or -1 where a marker took
+ * the character.
+ */
+function placesAfter(positions: readonly number[], passes: Passes): number[] {
+  let places = positions;
+  // mutation-equivalent: a pass with no edits moves no place
+  for (const edits of passes.edits) if (edits.length > 0) places = followPlaces(places, edits);
+  // An artifact is a `]` that a marker added, so no character of the text stands at one.
+  return places.map((place) =>
+    place === -1 ? -1 : place - (lastAtOrBefore(passes.artifacts, place) + 1)
+  );
+}
+
+/** How far a walk through the markers that a pass wrote has come: the next one, and the shift before it. */
+interface MarkerWalk {
+  next: number;
+  shift: number;
+}
+
+/**
+ * Where the character at `position` of the text that `edits` wrote came from: the edit whose marker
+ * holds it, or its place in the text before them. `walk` moves past the markers before it, so the
+ * positions it is asked about must ascend.
+ */
+function sourceOf(
+  walk: MarkerWalk,
+  edits: readonly Edit[],
+  position: number
+): { marker: Edit | null; place: number } {
+  while (
+    walk.next < edits.length &&
+    edits[walk.next].at + walk.shift + edits[walk.next].added <= position
+  ) {
+    walk.shift += edits[walk.next].added - edits[walk.next].removed;
+    walk.next++;
+  }
+  const edit = walk.next < edits.length ? edits[walk.next] : null;
+  const marker = edit !== null && edit.at + walk.shift <= position ? edit : null;
+  return { marker, place: position - walk.shift };
+}
+
+/**
+ * The ascending, apart `spans` of the text that `edits` wrote as spans of the text before them: an
+ * end inside a marker goes to that end of what the marker replaced. One pass over both lists.
+ */
+function spansBeforeEdits(spans: readonly Span[], edits: readonly Edit[]): Span[] {
+  const starts: MarkerWalk = { next: 0, shift: 0 };
+  const ends: MarkerWalk = { next: 0, shift: 0 };
+  return spans.map((span) => {
+    const first = sourceOf(starts, edits, span.at);
+    // The span's last character, so that a marker that ends where the span ends holds it.
+    const last = sourceOf(ends, edits, span.at + span.removed - 1);
+    const at = first.marker === null ? first.place : first.marker.at;
+    const to = last.marker === null ? last.place + 1 : last.marker.at + last.marker.removed;
+    return { at, removed: to - at };
+  });
+}
+
+/** `spans` in order, with those that overlap or touch as one. */
+function mergeSpans(spans: Span[]): Span[] {
+  const merged: Span[] = [];
+  for (const span of spans.sort((a, b) => a.at - b.at)) {
+    const last = merged.at(-1);
+    if (last !== undefined && span.at <= last.at + last.removed) {
+      last.removed = Math.max(last.removed, span.at + span.removed - last.at);
+    } else merged.push({ ...span });
+  }
+  return merged;
+}
+
+/** The spans of the text that `passes` read whose characters their output does not show. */
+function takenSpans(passes: Passes): Span[] {
+  const spans: Span[] = [];
+  passes.edits.forEach((edits, pass) => {
+    let before: Span[] = edits;
+    // mutation-equivalent: a pass with no edits moves no span, and no span moves none
+    for (let earlier = pass - 1; earlier >= 0 && before.length > 0; earlier--) {
+      if (passes.edits[earlier].length > 0)
+        before = spansBeforeEdits(before, passes.edits[earlier]);
+    }
+    spans.push(...before);
+  });
+  return mergeSpans(spans);
+}
+
+// A note is often JSON, or holds it: the memory harvest writes a tool result as JSON
+// (memoryToolText.ts serializeToolValue), and a tool's output can hold JSON of its own. The passes
+// read such a text as it stands, so a run of backslashes has to tell them how deep a quote or a line
+// break sits, and it does not: a Windows path (`C:\new`) reads like an escaped line break, and an
+// item of a list of strings reads on into the next. So every JSON string of the note is decoded, and
+// so is every JSON string that a decoded text holds, down to `JSON_LAYERS_MAX` layers, and the passes
+// read each decoded text as raw text. The note's own reading stays, and the output takes the union:
+// what any reading takes. A note escaped once or twice then hides what its raw text hides, and a text
+// that only looks escaped (a quoted Windows path in a shell command) loses nothing that the note's
+// own reading takes. Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-15, Option A on PR 8699.
+
+/** Notes escaped once or twice (the laws' domain), and one layer more. */
+const JSON_LAYERS_MAX = 3;
+/** What the character after a backslash in a JSON string stands for, but `u` and its four hex digits. */
+const JSON_ESCAPES: ReadonlyMap<string, string> = new Map([
+  ['"', '"'],
+  ["\\", "\\"],
+  ["/", "/"],
+  ["b", "\b"],
+  ["f", "\f"],
+  ["n", "\n"],
+  ["r", "\r"],
+  ["t", "\t"],
+]);
+const HEX_DIGITS = /^[0-9a-fA-F]*$/;
+const UNICODE_ESCAPE_DIGITS = 4;
+/** What a JSON string's characters stop at: its close, an escape, or a character it cannot hold. */
+// eslint-disable-next-line no-control-regex -- a JSON string holds no control character raw
+const STRING_STOP = /["\\\x00-\x1f]/g;
+
+/**
+ * A text that a JSON string of the note holds, and where its characters stand in the note: the
+ * character at `i` came from `origin(i)` up to `origin(i + 1)` (an escape is all of its sequence).
+ */
+interface DecodedText {
+  text: string;
+  origin: (position: number) => number;
+  /** The text that this one reads with line feeds for its other breaks (`withBreaksAsLineFeeds`). */
+  base?: string;
+}
+
+/** The first `"` at or after `from` that no backslash right before it escapes, or -1. */
+function nextOpeningQuote(text: string, from: number): number {
+  let open = text.indexOf('"', from);
+  while (open > 0 && text.charCodeAt(open - 1) === BACKSLASH) open = text.indexOf('"', open + 1);
+  return open;
+}
+
+/** What an escape in a JSON string stands for and how long it is, or how it is not one. */
+type JsonEscape = { meaning: string; length: number } | "cut" | "invalid";
+
+/** The escape at `at` of `text`: `cut` where the end of the text cuts it, `invalid` where JSON has none. */
+function readEscape(text: string, at: number): JsonEscape {
+  const escape = text.charAt(at + 1);
+  const length = escape === "u" ? 2 + UNICODE_ESCAPE_DIGITS : 2;
+  const digits = text.slice(at + 2, at + length);
+  // An escape that the end cuts is cut where what is left of it could still be one.
+  if (at + length > text.length) return HEX_DIGITS.test(digits) ? "cut" : "invalid";
+  const meaning =
+    escape !== "u"
+      ? JSON_ESCAPES.get(escape)
+      : HEX_DIGITS.test(digits)
+        ? String.fromCharCode(Number.parseInt(digits, 16))
+        : undefined;
+  return meaning === undefined ? "invalid" : { meaning, length };
+}
+
+/** A JSON string read from its content's start: its text, or null where it breaks the grammar. */
+interface JsonString {
+  decoded: DecodedText | null;
+  /** Where the next string can open: past its close, or where it broke the grammar. */
+  resume: number;
+}
+
+/**
+ * The JSON string whose content starts at `start`, read one character at a time: it ends at its
+ * close, or where the end of the text cuts it (an escape that the end cuts ends it before the
+ * escape).
+ */
+function decodeEscapes(
+  text: string,
+  start: number,
+  origin: (position: number) => number
+): JsonString {
+  const chars: string[] = [];
+  const starts: number[] = [];
+  let at = start;
+  while (at < text.length && text.charAt(at) !== '"') {
+    const char = text.charAt(at);
+    if (char < " ") return { decoded: null, resume: at };
+    let meaning = char;
+    let length = 1;
+    if (char === "\\") {
+      const escape = readEscape(text, at);
+      if (escape === "invalid") return { decoded: null, resume: at };
+      if (escape === "cut") break;
+      ({ meaning, length } = escape);
+    }
+    chars.push(meaning);
+    starts.push(origin(at));
+    at += length;
+  }
+  const end = origin(at);
+  return {
+    decoded: { text: chars.join(""), origin: (position) => starts[position] ?? end },
+    resume: at + 1,
+  };
+}
+
+/** The JSON string whose content starts at `start`. One without an escape is a slice of `text`. */
+function readJsonString(
+  text: string,
+  start: number,
+  origin: (position: number) => number
+): JsonString {
+  STRING_STOP.lastIndex = start;
+  const stop = STRING_STOP.exec(text);
+  if (stop?.[0] === "\\") return decodeEscapes(text, start, origin);
+  // mutation-equivalent: a stop of none and a stop at the end of the text both resume past it
+  const end = stop?.index ?? text.length;
+  if (stop !== null && stop[0] !== '"') return { decoded: null, resume: end };
+  return {
+    decoded: { text: text.slice(start, end), origin: (position) => origin(start + position) },
+    resume: end + 1,
+  };
+}
+
+// What follows a string in JSON: the end of the text, a blank, or a separator or close.
+const JSON_AFTER_STRING = /^$|[\s,:\]}]/;
+
+/**
+ * The texts that the JSON strings of `text` hold, with `origin` mapping a position of `text` to the
+ * note. A string opens at a `"` that no backslash escapes: behind one, the quote belongs to a string
+ * escaped once more, whose text around it is only a fragment here. A string is that `"`, then
+ * characters of which none is below U+0020, a backslash before one of `"\/bfnrt`, or `\u` and four
+ * hex digits, then a `"`, or the end of the text, which a cap may cut it at. Where a string breaks
+ * that grammar there is none, and the scan goes on from where it broke: a `"` before that point would
+ * have closed the string, so no string starts in between. Each character is read once. `strings`
+ * gets the span of each string that JSON could hold as it stands: what follows its close is the end,
+ * a blank, a separator or a close (a quote glued to a word, `"\nCookie: a"b`, closes no JSON
+ * string), or the end of the text cuts it.
+ */
+function decodeJsonStrings(
+  text: string,
+  origin: (position: number) => number,
+  quotes: Span[],
+  strings: Span[]
+): DecodedText[] {
+  const decoded: DecodedText[] = [];
+  // Past the last string `open` is -1: no index of the text, so the scan ends on any other value too.
+  for (let open = nextOpeningQuote(text, 0); open >= 0; ) {
+    const string = readJsonString(text, open + 1, origin);
+    if (string.decoded !== null) {
+      decoded.push(string.decoded);
+      quotes.push(charOrigin(origin, open));
+      // The string's close, where the end of the text did not cut it.
+      const close = string.resume - 1;
+      const closed = text.charAt(close) === '"';
+      if (closed) quotes.push(charOrigin(origin, close));
+      if (!closed || JSON_AFTER_STRING.test(text.charAt(string.resume))) {
+        strings.push({ at: open, removed: string.resume - open });
+      }
+    }
+    open = nextOpeningQuote(text, string.resume);
+  }
+  return decoded;
+}
+
+/** The span of the note that the character at `position` came from (an escape is all of it). */
+function charOrigin(origin: (position: number) => number, position: number): Span {
+  const at = origin(position);
+  return { at, removed: origin(position + 1) - at };
+}
+
+// JavaScript and the key pass end a line at U+2028 and U+2029, as at a line feed, but the cookie
+// reader reads on over them: a header's value that ended its line took the next one, and a secret
+// there that a line feed hides stayed readable (#8684). A note can also hold text of more than one
+// layer of escaping (a fragment of JSON in raw text, a raw line inside a string), whose line breaks
+// are escapes that no JSON string around them decodes: a URL's userinfo read on over `\n` to the
+// next line's `@` and took its key's name (#8702), and a quote before a break escaped one layer
+// deeper left a cookie's value open to a quote on the next line (#8703). So a text that holds such
+// a break, the note or a text its JSON strings hold, is read again with a line feed for each: a
+// U+2028, a U+2029, or a backslash run and the letter `n` or `r`. Its own reading stays in the
+// union. Changing the passes instead would show what their read over the break hides only by
+// taking the rest of the text: a key whose value follows an escaped break in raw text
+// (`password:\n<value>`), which main shows when a line feed ends a cookie header's line.
+// A run is matched only from its first backslash, so a long run that no letter ends is read once.
+const BREAKS_READ_AS_LINE_FEEDS = /[\u2028\u2029]|(?<!\\)\\+[nr]/g;
+
+/**
+ * The breaks of `text` that its reading with line feeds reads as one: each that
+ * `BREAKS_READ_AS_LINE_FEEDS` finds, but an escape inside one of its JSON strings (`strings`,
+ * ascending). The reading of that string's text has a line feed there already, and the note's own
+ * reading reads the escape as JSON's.
+ */
+function breaksToRead(text: string, strings: readonly Span[]): Span[] {
+  const breaks: Span[] = [];
+  let string = 0;
+  // The pattern's lastIndex is never moved, so each scan starts at the text's start.
+  for (const found of text.matchAll(BREAKS_READ_AS_LINE_FEEDS)) {
+    while (string < strings.length && strings[string].at + strings[string].removed <= found.index) {
+      string++;
+    }
+    // A span starts at its string's opening `"`, and no break starts with a quote, so `at` never
+    // equals the break's index: no note tells `<=` from `<` here, and the old gap check listed it.
+    const inString = string < strings.length && strings[string].at <= found.index;
+    if (found[0].length === 1 || !inString)
+      breaks.push({ at: found.index, removed: found[0].length });
+  }
+  return breaks;
+}
+
+/**
+ * `decoded` read with line feeds: once with one for each break that `breaksToRead` reads, if it
+ * holds one, and once more with one only for those that join its lines (`joiningBreaks`), where
+ * that is fewer.
+ */
+function withBreaksAsLineFeeds(decoded: DecodedText, strings: readonly Span[]): DecodedText[] {
+  const breaks = breaksToRead(decoded.text, strings);
+  if (breaks.length === 0) return [];
+  const joining = joiningBreaks(breaks);
+  const readings = [withLineFeedsAt(decoded, breaks)];
+  if (joining.length < breaks.length) readings.push(withLineFeedsAt(decoded, joining));
+  return readings;
+}
+
+// A text whose breaks are of more than one kind can be two layers of text spliced together: a raw
+// line between lines that a U+2028 joins (an escaped header's open value above
+// `password=:'Cookie:\n<value>`, #8737), or a curl line that holds `\n` between lines that `\\n`
+// joins. Read with a line feed at every break, the inner line ends at its own escape, and a cookie
+// header there ends its line with no value. So that text is read once more with a line feed only
+// for the breaks that join its lines: its U+2028s and U+2029s where it holds them, else every
+// escaped break but the shallowest. The reading at every break stays, because other lines of the
+// same text need their escapes read as line ends (#8702, #8703): JSON.stringify writes a U+2028 raw
+// beside the escapes it writes.
+function joiningBreaks(breaks: readonly Span[]): readonly Span[] {
+  // A U+2028 or U+2029 is one character; an escaped break is a backslash run and its letter.
+  let separators = false;
+  let shallowest = Number.POSITIVE_INFINITY;
+  let deepest = 0;
+  for (const { removed } of breaks) {
+    if (removed === 1) separators = true;
+    else {
+      shallowest = Math.min(shallowest, removed);
+      deepest = Math.max(deepest, removed);
+    }
+  }
+  if (separators && deepest > 0) return breaks.filter((found) => found.removed === 1);
+  return shallowest < deepest ? breaks.filter((found) => found.removed !== shallowest) : breaks;
+}
+
+/** `decoded` with a line feed for each of `breaks`. */
+function withLineFeedsAt(decoded: DecodedText, breaks: readonly Span[]): DecodedText {
+  const { text, origin } = decoded;
+  const parts: string[] = [];
+  const starts: number[] = [];
+  let from = 0;
+  for (const { at, removed } of breaks) {
+    // The line feed stands for all of its break, as a decoded escape does.
+    for (let position = from; position <= at; position++) starts.push(origin(position));
+    parts.push(text.slice(from, at), "\n");
+    from = at + removed;
+  }
+  for (let position = from; position < text.length; position++) starts.push(origin(position));
+  parts.push(text.slice(from));
+  const end = origin(text.length);
+  return { text: parts.join(""), origin: (position) => starts[position] ?? end, base: text };
+}
+
+/**
+ * The texts that the JSON strings of `text` hold, and those their own strings hold, by layer, and
+ * the spans of the note that the quotes opening and closing those strings came from. Each of those
+ * texts, and `text` itself, is read with line feeds for its other line breaks too.
+ */
+function decodedTexts(text: string): { texts: DecodedText[]; quotes: Span[] } {
+  const texts: DecodedText[] = [];
+  const quotes: Span[] = [];
+  const lineFeeds: DecodedText[] = [];
+  let layer: DecodedText[] = [{ text, origin: (position) => position }];
+  for (let depth = 0; layer.length > 0; depth++) {
+    const inner: DecodedText[] = [];
+    for (const outer of layer) {
+      const strings: Span[] = [];
+      if (depth < JSON_LAYERS_MAX) {
+        inner.push(...decodeJsonStrings(outer.text, outer.origin, quotes, strings));
+      }
+      lineFeeds.push(...withBreaksAsLineFeeds(outer, strings));
+    }
+    texts.push(...inner);
+    layer = inner;
+  }
+  return { texts: [...texts, ...lineFeeds], quotes };
+}
+
+/**
+ * What the passes take out of each decoded text read so far, by its text. A note's strings repeat
+ * (the keys of a list of JSON objects), and so do those of the next round's text, so each distinct
+ * text is read once.
+ */
+type TakenByText = Map<string, readonly Span[]>;
+
+/** The spans of `text` whose characters the passes take. */
+function takenFromDecodedText(text: string): Span[] {
+  // A marker that the passes take and write back as it was (`?sig=[redacted]`) takes nothing.
+  return takenSpans(runRedactionPasses(text, () => undefined)).filter((span) => {
+    const end = span.at + span.removed;
+    return !MARKER_HEAD.test(text.slice(span.at, end)) || text.charAt(end) !== "]";
+  });
+}
+
+/** The spans of the note whose characters the passes take out of some decoded text. */
+function takenFromDecodedTexts(decoded: readonly DecodedText[], known: TakenByText): Span[] {
+  const taken: Span[] = [];
+  for (const { text, origin } of decoded) {
+    let spans = known.get(text);
+    // mutation-equivalent: reading a text again takes the spans it took
+    if (spans === undefined) {
+      spans = takenFromDecodedText(text);
+      known.set(text, spans);
+    }
+    for (const span of spans) {
+      const at = origin(span.at);
+      taken.push({ at, removed: origin(span.at + span.removed) - at });
+    }
+  }
+  return mergeSpans(taken);
+}
+
+/** The spans between the ascending, apart `spans`, and all of the text after the last. */
+function gapsBetween(spans: readonly Span[]): Span[] {
+  const gaps: Span[] = [];
+  let at = 0;
+  for (const span of spans) {
+    if (span.at > at) gaps.push({ at, removed: span.at - at });
+    at = span.at + span.removed;
+  }
+  gaps.push({ at, removed: Number.POSITIVE_INFINITY });
+  return gaps;
+}
+
+/**
+ * Where the ascending, apart spans of `a` and those of `b` overlap. The last span of `b` runs on
+ * past every text (gapsBetween), so `b` outlasts `a`.
+ */
+function overlaps(a: readonly Span[], b: readonly Span[]): Span[] {
+  const both: Span[] = [];
+  let inA = 0;
+  let inB = 0;
+  while (inA < a.length) {
+    const at = Math.max(a[inA].at, b[inB].at);
+    const endA = a[inA].at + a[inA].removed;
+    const endB = b[inB].at + b[inB].removed;
+    const end = Math.min(endA, endB);
+    if (end > at) both.push({ at, removed: end - at });
+    if (endA <= endB) inA++;
+    else inB++;
+  }
+  return both;
+}
+
+/** What of the ascending, apart `spans` lies outside the ascending, apart `taken`. */
+function spansOutside(spans: readonly Span[], taken: readonly Span[]): Span[] {
+  return overlaps(spans, gapsBetween(taken));
+}
+
+/**
+ * The passes over `text`, with a marker over each character that the reading of a text that its JSON
+ * strings hold takes (see `decodedTexts`), and whether such a reading took one that the passes left.
+ */
+function redactOnce(text: string, known: TakenByText): { text: string; decodedTook: boolean } {
+  const passes = runRedactionPasses(text, () => undefined);
+  const redacted = removeAt(passes.text, passes.artifacts);
+  const decoded = decodedTexts(text);
+  const taken = takenFromDecodedTexts(decoded.texts, known);
+  // mutation-equivalent: with nothing taken out of a decoded text, nothing below is left of it
+  if (taken.length === 0) return { text: redacted, decodedTook: false };
+  // What a decoded text's reading takes and the text's own reading left, as spans of its output. A
+  // string's quotes stay: a reading of the text around a string can read on through its close (a
+  // cookie value in a single-quoted argument runs to the end of its line), and a note that is JSON
+  // stays JSON where the note's own reading keeps it so.
+  const left = spansOutside(taken, mergeSpans([...takenSpans(passes), ...decoded.quotes]));
+  // mutation-equivalent: with no span left, the markers below are none and the next round writes the
+  // same text
+  if (left.length === 0) return { text: redacted, decodedTook: false };
+  const places = placesAfter(
+    left.map((span) => span.at),
+    passes
+  );
+  const spans = left.map((span, index) =>
+    overMarkers(redacted, { at: places[index], removed: span.removed })
+  );
+  return { text: writeMarkers(redacted, spans, []).text, decodedTook: true };
+}
+
+/**
+ * `span` of `text`, widened over each marker that it touches or cuts: one marker goes over both. A
+ * reading that takes a marker's head (`[redacted`, the value patterns stop before its `]`) so writes
+ * the marker again, not a marker before its `]`.
+ */
+function overMarkers(text: string, span: Span): Span {
+  const end = span.at + span.removed;
+  let from = span.at;
+  let to = end;
+  for (
+    let marker = text.indexOf(REDACTED, Math.max(0, span.at - REDACTED.length));
+    marker !== -1 && marker <= end;
+    marker = text.indexOf(REDACTED, marker + 1)
+  ) {
+    from = Math.min(from, marker);
+    to = Math.max(to, marker + REDACTED.length);
+  }
+  return { at: from, removed: to - from };
+}
+
+/**
+ * How many layers of JSON `text` is: 0 for no JSON, 1 for JSON, 2 for a JSON string whose text is
+ * JSON again. Each layer escapes every quote and backslash of the one inside it, so a text of `n`
+ * characters has fewer than log2(n + 2) layers, and no cap is needed to bound the reads.
+ */
+function jsonLayers(text: string): number {
+  let value: unknown = text;
+  let layers = 0;
+  while (typeof value === "string") {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      break;
+    }
+    layers++;
+  }
+  return layers;
+}
+
+/**
+ * How many rounds after the first may take more by a decoded reading before redaction fails
+ * closed: as many as the retired oracle's texts needed. Of 360,000 texts of its laws, 25 took more
+ * in the second round and none in the third, and no JSON-escaped chunk of this repository takes
+ * more after the first. Each round is a pass over the whole text.
+ */
+const REDACTION_ROUNDS_MAX = 1;
+
+/**
+ * Replaces common credential shapes with `[redacted]`, in the text and in every text that its JSON
+ * strings hold (see `decodedTexts`): the marker goes over each character that a reading takes.
+ *
+ * A marker that a decoded text's reading writes can join what a frame kept apart (a line, a quoted
+ * argument), and the passes then read the output on past it. So once such a reading took something,
+ * the output is read again, round by round, until a round changes nothing or its decoded readings
+ * take nothing: by then the redaction took what they set off (#8126). A text that no decoded
+ * reading adds to comes out of one round, as on main.
+ *
+ * A reading can take one more shell word each time it reads its output (a curl cookie whose value
+ * reads on to the next quote of its argument, then `':x` after `':x`), and each step costs a pass
+ * over the whole text. The note's own reading does that on main too, and main does not read its
+ * output again, so neither does this once the decoded readings take nothing more. A decoded
+ * reading that goes on taking more is cut short: past `REDACTION_ROUNDS_MAX` such rounds the text
+ * fails closed, and all of it is redacted.
+ */
 export function redactSecretLike(text: string): string {
-  const { text: redacted, artifacts } = runRedactionPasses(text, () => undefined);
-  return removeAt(redacted, artifacts);
+  const known: TakenByText = new Map();
+  let round = redactOnce(text, known);
+  if (!round.decodedTook) return round.text;
+  const layers = jsonLayers(round.text);
+  for (let rounds = 1; ; rounds++) {
+    const again = redactOnce(round.text, known);
+    if (again.text === round.text) return round.text;
+    // A memory file can hold JSON: a round that would make the text no longer parse is not taken.
+    if (jsonLayers(again.text) < layers) return round.text;
+    // The decoded readings took nothing more: what is left is the note's own reading of its output.
+    if (!again.decodedTook) return again.text;
+    if (rounds > REDACTION_ROUNDS_MAX) return REDACTED;
+    round = again;
+  }
 }
 
 // A value can go on after a marker. A pass that redacts part of a value leaves the marker inside it
@@ -1379,6 +2395,66 @@ function holdsNewTail(held: string[], now: string[]): boolean {
 // 8228: each rule that accepted a cookie header's marker left a way to glue a value onto it (a word
 // or a second quoted segment behind its closing quote, which the shell joins onto the header).
 
+/** A marker, or its head, that a pattern reads as a value and writes back as it was. */
+const MARKER_READ_AS_VALUE = /^\[redacted\]?$/i;
+
+/** What the guards' passes take out of each decoded text read so far, by its text (see `TakenByText`). */
+type ValuesByText = Map<string, readonly string[]>;
+
+/**
+ * The passes over `text` with main's reads, for the guards, after `onRemoved` heard what they took
+ * out of it and, as `decoded`, what they take out of every text that its JSON strings hold.
+ */
+function readForGuards(
+  text: string,
+  onRemoved: (removed: string, source: RemovalSource) => void,
+  known: ValuesByText
+): Passes {
+  const passes = runRedactionPasses(text, onRemoved, true);
+  for (const { text: decoded, base } of decodedTexts(text).texts) {
+    const values = valuesOfDecodedText(decoded, known);
+    // A reading with line feeds counts only what its text's own reading does not take: a line that
+    // an edit adds can hold a break that makes the reading, and the values it shares with that
+    // text's reading would count twice.
+    const added =
+      base === undefined ? values : withoutValues(values, valuesOfDecodedText(base, known));
+    for (const removed of added) onRemoved(removed, "decoded");
+  }
+  return passes;
+}
+
+/** `values` without one of each of `taken` (as multisets). */
+function withoutValues(values: readonly string[], taken: readonly string[]): string[] {
+  const left = new Map<string, number>();
+  for (const value of taken) left.set(value, (left.get(value) ?? 0) + 1);
+  return values.filter((value) => {
+    const count = left.get(value) ?? 0;
+    if (count > 0) left.set(value, count - 1);
+    return count === 0;
+  });
+}
+
+/**
+ * What the passes with main's reads take out of a decoded text, read once per distinct text. A
+ * marker that they take is no value: the reading of the note itself already counts the markers that
+ * main's guard counts (`Cookie: [redacted]`).
+ */
+function valuesOfDecodedText(text: string, known: ValuesByText): readonly string[] {
+  const held = known.get(text);
+  // mutation-equivalent: reading a text again takes the values it took
+  if (held !== undefined) return held;
+  const values: string[] = [];
+  runRedactionPasses(
+    text,
+    (removed) => {
+      if (!MARKER_READ_AS_VALUE.test(removed)) values.push(removed);
+    },
+    true
+  );
+  known.set(text, values);
+  return values;
+}
+
 /**
  * True when `updated` holds a credential shape `previous` did not: the values redaction takes out
  * of `updated` are not all among (as a multiset) those it takes out of `previous`. Comparing values,
@@ -1394,17 +2470,20 @@ export function addsSecretLike(previous: string, updated: string): boolean {
     regex: new Map(),
     reader: new Map(),
     main: new Map(),
+    decoded: new Map(),
   };
-  const previousPasses = runRedactionPasses(
+  // An edit keeps most of a note's strings, so the two notes share their reads.
+  const known: ValuesByText = new Map();
+  const previousPasses = readForGuards(
     previous,
     (removed, source) => {
       // mutation-equivalent: a held count only grows here, so it is undefined or at least 1
       held[source].set(removed, (held[source].get(removed) ?? 0) + 1);
     },
-    true
+    known
   );
   let added = false;
-  const updatedPasses = runRedactionPasses(
+  const updatedPasses = readForGuards(
     updated,
     (removed, source) => {
       // mutation-equivalent: a count of 0 and a missing one both read as 0
@@ -1412,7 +2491,7 @@ export function addsSecretLike(previous: string, updated: string): boolean {
       if (left === 0) added = true;
       else held[source].set(removed, left - 1);
     },
-    true
+    known
   );
   if (added) return true;
   const tails = markerTails(removeAt(updatedPasses.text, updatedPasses.artifacts));
@@ -1484,5 +2563,9 @@ export function containsSecretLike(text: string): boolean {
   );
   // Every change the passes make takes a value out, so a text they take nothing out of comes back
   // as it is, with no added `]`: it is its own output.
-  return removes || markerTails(text).length > 0;
+  if (removes || markerTails(text).length > 0) return true;
+  const known: ValuesByText = new Map();
+  return decodedTexts(text).texts.some(
+    (decoded) => valuesOfDecodedText(decoded.text, known).length > 0
+  );
 }

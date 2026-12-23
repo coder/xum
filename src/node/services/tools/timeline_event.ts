@@ -2,6 +2,7 @@ import { tool } from "ai";
 import assert from "@/common/utils/assert";
 import { TOOL_DEFINITIONS } from "@/common/utils/tools/toolDefinitions";
 import type { ToolFactory } from "@/common/utils/tools/tools";
+import { toolCallTimelineAnchor } from "@/node/services/xumToolBridge/bridgedCall";
 
 export const createTimelineEventTool: ToolFactory = (config) =>
   tool({
@@ -18,6 +19,7 @@ export const createTimelineEventTool: ToolFactory = (config) =>
         description: normalizedDescription,
         ...(category != null ? { category } : {}),
         toolCallId: options.toolCallId,
+        anchor: toolCallTimelineAnchor(options),
       });
 
       return { success: true as const, recorded };

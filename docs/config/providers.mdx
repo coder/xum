@@ -167,8 +167,8 @@ The built-in `openai` provider supports two wire formats:
 | `responses`       | Uses the OpenAI Responses API. This is the default and supports current OpenAI and Codex features.                                           |
 | `chatCompletions` | Uses `/v1/chat/completions`. Use this for OpenAI-API-shaped gateways that do not expose `/v1/responses`, such as Azure Government endpoints. |
 
-OpenAI documents that GPT-6 Astra and the GPT-6.2 models only support tool calling through the
-Responses API, so keep `responses` when using them.
+OpenAI documents that GPT-6 Astra, the GPT-6.2 models, and GPT-6.3 Astra only support tool calling
+through the Responses API, so keep `responses` when using them.
 
 Set the format in **Settings → Providers → OpenAI → Wire format**, or in
 `~/.xum/providers.jsonc`:
@@ -200,8 +200,8 @@ Palette. Cyber and Pro are mutually exclusive.
 
 Cyber appears only for models with a documented Daybreak value. GPT-6.1 Sol and GPT-6 Astra send
 `daybreak_blue`. OpenAI requires Daybreak Red approval for reduced refusals on these models, but
-they still take `daybreak_blue`. OpenAI's guide lists no value for GPT-6.2 Sol or Astra, so Cyber
-does not appear for them or for the `gpt`, `sol`, and `astra` aliases; to use Cyber, pick
+they still take `daybreak_blue`. OpenAI's guide lists no value for GPT-6.2 Sol, GPT-6.2 Astra, or
+GPT-6.3 Astra, so Cyber does not appear for them or for the `gpt`, `sol`, and `astra` aliases; to use Cyber, pick
 `openai:gpt-6.1-sol` or `openai:gpt-6-astra`. Cyber works only with the built-in OpenAI
 provider's API key on the `responses` wire format. A custom base URL on the built-in provider also receives the field.
 Gateways, custom providers, Codex OAuth, and Chat Completions use standard safeguards.
@@ -386,11 +386,13 @@ Gateway provider that should serve its models. The model picker keeps showing na
 as `anthropic:<model>`; when route priority picks Coder for one, Xum sends it to the mapped
 provider instead (`coder:claude-aws-us-east-2/<model>` on the wire).
 
-- Only providers of the same type are offered: an Anthropic mapping must point at an
-  anthropic-type provider, and so on.
+- Choose a provider of the same type, or select a Bedrock provider for OpenAI if it serves
+  OpenAI models through Bedrock Mantle. Xum sends `openai:gpt-6-luna` as `openai.gpt-6-luna`
+  to that provider's Responses endpoint. Coder lists all Bedrock providers under the same type,
+  so check with your administrator if you're unsure which ones support Mantle.
 - **Default** keeps the built-in behavior: Anthropic and OpenAI models use the gateway provider
   named `anthropic` or `openai`; Google models route through Coder only when mapped.
-- A mapping to a provider that is no longer known (or has a different type) shows as "(not
+- A mapping to a provider that is no longer known (or has an incompatible type) shows as "(not
   found)", and that native provider does not route through Coder until you pick another one.
 - Mapping does not change whether Coder is used: route priority and per-model **Route**
   overrides still decide that. Explicit `coder:<provider>/<model>` selections always address the
@@ -457,7 +459,9 @@ The Gemini Cyber models, `gemini-3.8-flash-cyber`, `gemini-4-argon-cyber-permiss
 
 ### Anthropic Fast mode
 
-Claude Fable 5.2, Mythos 5.2, Opus 5.5, and Opus 5 support Anthropic's [Fast mode](https://platform.claude.com/docs/en/build-with-claude/fast-mode): up to 2.5× faster output at 2× token pricing. Toggle it from the thinking selector's **Fast mode** row, the command palette (**Toggle Fast Mode**), `/fast`, or its keyboard shortcut. Like the thinking level, the choice is saved per chat and stays with the chat when you switch models. Chats without a choice run at standard speed, as do background calls such as title generation. Earlier versions read `"speed": "fast"` under `anthropic` in `providers.jsonc` as a default for every chat; Xum now ignores it, because it reached every endpoint, including ones that reject Fast mode. A sub-agent inherits its calling chat's choice; the `task` tool's `speed` argument and the **Sub-agents** cards in **Settings → Agents** set one for sub-agents (see [Run-context AI defaults](/agents#run-context-ai-defaults)).
+The Claude API does not yet support Fast mode on Opus 5.6. To use Fast mode with Opus, select `anthropic:claude-opus-5-5` instead of `opus`.
+
+Claude Fable 5.2, Mythos 5.2, Opus 5.5, and Opus 5 support Anthropic's [Fast mode](https://platform.claude.com/docs/en/build-with-claude/fast-mode): up to 2.5× faster output at 2× token pricing. Toggle it from the thinking selector's **Fast mode** row, the command palette (**Toggle Fast Mode**), `/fast`, or its keyboard shortcut. Like the thinking level, the choice is saved per chat and stays with the chat when you switch models. Chats without a choice start at their agent's **Fast mode** setting in **Settings → Agents**, else standard speed; background calls such as title generation always run at standard speed. Earlier versions read `"speed": "fast"` under `anthropic` in `providers.jsonc` as a default for every chat; Xum now ignores it, because it reached every endpoint, including ones that reject Fast mode. A sub-agent inherits its calling chat's choice; the `task` tool's `speed` argument and the **Sub-agents** cards in **Settings → Agents** set one for sub-agents (see [Run-context AI defaults](/agents#run-context-ai-defaults)).
 
 Xum sends Fast mode on every route that speaks Anthropic's Messages API: the built-in Anthropic provider with any base URL, custom `anthropic-messages` providers, and Coder AI Gateway instances of type `anthropic` or `bedrock` (whose upstream decides, so a Bedrock upstream rejects it). Which endpoints accept it keeps changing (the Claude API and Claude on Google Cloud do; Amazon Bedrock does not; Microsoft Foundry uses separate `-fast` model IDs instead), so Xum leaves the answer to the endpoint: one without Fast mode rejects the request, and the error says to turn Fast mode off. It is hidden on routes whose requests carry no Anthropic `speed` field (OpenRouter, Vercel AI Gateway, the built-in Bedrock provider, GitHub Copilot) and when Anthropic beta features are disabled for ZDR. A [refusal fallback](/config/models#model-fallbacks) attempt runs at standard speed, because the fallback model can lack Fast mode access. Costs are priced from the speed Anthropic reports for each response, so an endpoint that ignores Fast mode is billed at standard rates.
 

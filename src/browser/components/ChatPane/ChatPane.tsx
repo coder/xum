@@ -1284,8 +1284,8 @@ export const ChatPaneContent: React.FC<ChatPaneContentProps> = (props) => {
 
       // Truncate history in backend
       const result = await api?.workspace.truncateHistory({ workspaceId, percentage });
-      // A partial failure (history already deleted but durable cleanup —
-      // e.g. sandbox kernel invalidation — failed) carries the only warning
+      // A partial failure (history already deleted but durable cleanup
+      // failed) carries the only warning
       // that cleared state may reappear after a restart. Throw so callers
       // (slash command, dialogs) surface it instead of reporting success.
       if (result && !result.success) {

@@ -87,7 +87,7 @@ function buildSkillIndexSection(
   // project-scope descriptors out: description and whenToUse are
   // repository-controlled text that would otherwise ride the initial request
   // (kept under trust, they arm the turn's consent gate instead — see
-  // withToolDescriptionProvenance).
+  // withStreamProvenance).
   const skills = (availableSkills ?? []).filter(
     (s) => isIndexedSkill(s) && !(excludeProjectSkillContent && s.scope === "project")
   );

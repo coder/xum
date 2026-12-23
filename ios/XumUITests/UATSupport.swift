@@ -37,11 +37,12 @@ struct UATReport: Codable {
     var stableRegions: [String: UATFrame] = [:]
 }
 
+@MainActor
 class UATCase: XCTestCase {
     var app: XCUIApplication!
     var report: UATReport!
 
-    override func setUpWithError() throws {
+    override func setUp() async throws {
         continueAfterFailure = true
         guard UATEnv.serverURL != nil else { throw XCTSkip("TEST_RUNNER_XUM_UAT_SERVER_URL is not set") }
         report = UATReport(test: name, device: UIDevice.current.name + " " + UIDevice.current.model,
@@ -56,7 +57,7 @@ class UATCase: XCTestCase {
         }
     }
 
-    override func tearDownWithError() throws {
+    override func tearDown() async throws {
         guard let report else { return }
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -126,6 +127,20 @@ class UATCase: XCTestCase {
     }
 
     func snap() -> XCUIElementSnapshot? { try? app.snapshot() }
+
+    func texts(containing s: String) -> [String] {
+        guard let root = snap() else { return [] }
+        return root.all { ($0.elementType == .staticText || $0.elementType == .textView || $0.elementType == .other) && $0.label.contains(s) }.map(\.label)
+    }
+
+    func waitText(_ s: String, timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if !texts(containing: s).isEmpty { return true }
+            usleep(400_000)
+        }
+        return false
+    }
 
     @discardableResult
     func sample(_ step: String, _ pick: [String: (XCUIElementSnapshot) -> Bool], labelsIn band: CGRect? = nil) -> UATReport.Sample {
@@ -324,6 +339,7 @@ extension XCUIElementSnapshot {
 }
 
 /// Matchers for the top chrome the redesign must keep pinned.
+@MainActor
 enum Chrome {
     static func navBar(_ title: String? = nil) -> (XCUIElementSnapshot) -> Bool {
         { $0.elementType == .navigationBar && (title == nil || $0.identifier == title) }

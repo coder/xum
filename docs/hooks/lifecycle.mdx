@@ -1,12 +1,13 @@
 ---
-title: Archive and Delete Hooks
-description: Run project cleanup before archiving or deleting a workspace
+title: Archive, Cleanup, and Delete Hooks
+description: Stop project services and reclaim generated files from archived worktrees
 ---
 
 Add executable scripts to the workspace checkout:
 
 - `.xum/archive` runs before Xum archives the workspace.
 - `.xum/delete` runs before Xum deletes the workspace.
+- `.xum/cleanup` runs only on request or by project policy, **after** archiving a worktree that Xum keeps on disk.
 
 Use these hooks to stop project services or remove temporary resources.
 Deletion does not also run the archive hook.
@@ -29,7 +30,7 @@ chmod +x .xum/archive
 
 Use `.xum/delete` instead for deletion cleanup.
 
-## Execution
+## Archive and delete execution
 
 The hook runs in the workspace checkout through its runtime, before runtime shutdown or checkout deletion.
 Xum waits for each hook, with a 60-second timeout.
@@ -65,3 +66,31 @@ Unarchive permits the hook to run on the next archive.
 A later lifecycle check can still reject the operation after the hook runs.
 For example, deletion can fail because a checkout has uncommitted changes.
 Make cleanup scripts idempotent so that retries remain safe.
+
+## Clean a kept worktree
+
+If a project can regenerate its build outputs, add an executable `.xum/cleanup` to remove them.
+Pair it with [`.xum/init`](/hooks/init) or a build command that can restore them.
+For example, Xum's own repository removes ignored `node_modules` directories only if they contain no tracked files. The next test, build, or formatting command installs dependencies from the frozen lockfile in that checkout.
+
+**Read the hook before running it.** It runs project code with your permissions and project secrets. Xum does not sandbox the script or restrict what it can delete. Keep personal files outside generated directories. Check paths for links and tracked files, and stop on Git errors rather than relying on `git clean`.
+
+On the project page, expand **Archived Workspaces**, choose **Clean generated outputs**, and confirm **Run cleanup**. The checkout stays archived. A missing executable hook does nothing.
+
+To automate this for a trusted project, open **Settings > Runtimes > Kept-checkout cleanup**, select the project, and choose:
+
+- **Manual only** (default): Xum never runs the cleanup hook automatically.
+- **When archiving**: run it after keeping the checkout. A hook failure does not undo the archive.
+- **After idle hours**: enter 1 to 720 whole hours since the last user interaction. Leave the field blank to disable the timer. Xum checks periodically, not at an exact deadline. A busy workspace can be retried on a later check.
+
+Only archived, single-project, managed local Git worktrees qualify. Xum checks the checkout identity and refuses a linked hook or hook directory. It skips shared-checkout tasks, missing checkouts, snapshot archives, and remote runtimes. Stop active work, background commands, and terminal sessions before cleaning. The project trust and automation controls above also apply.
+
+Xum records the need to initialize **before** starting cleanup, even if the script later fails or times out. When you unarchive, Xum waits for initialization before making the workspace active. If initialization fails, fix the problem and retry unarchiving. Xum keeps the workspace archived in the meantime.
+
+## Measure storage
+
+Choose **Measure storage** in **Archived Workspaces** to scan kept checkouts. **Refresh storage** repeats the scan. Neither action runs a project hook.
+
+- **Apparent** counts logical file sizes. **Allocated** counts file blocks once per inode, so hard links within the checkout do not multiply the allocation.
+- On APFS with the macOS developer tools available, Xum can distinguish **private** allocation from **shared** allocation. Clones can share blocks even when they have different inodes. A hard link outside the checkout also keeps data alive.
+- The **reclaimable estimate** counts private allocation for the **whole checkout**, not what the cleanup hook will delete. Do not add shared bytes across checkouts or expect the estimate to match a change in free space. When Xum cannot measure sharing it leaves these figures unavailable.

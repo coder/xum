@@ -51,9 +51,12 @@ export const AgentAiDefaultsEntrySchema = z.object({
   // Sparse like the other fields: only explicit "pro" is persisted; absent
   // inherits the workspace's current reasoning mode.
   reasoningMode: OpenAIReasoningModeSchema.optional(),
-  // Speed for this agent's delegated runs only: interactive chats keep speed a per-chat choice,
-  // so the resolver ignores this field outside the sub-agent profile. Absent inherits.
+  // Speed for this agent's delegated runs only; the resolver ignores it for chats. Absent inherits.
   serviceTier: ServiceTierSchema.optional(),
+  // Speed the composer gives a chat with this agent until the chat has its own (its next send
+  // saves it). Only the composer reads it: delegated runs and backend-sent turns keep their own
+  // speed. Absent inherits.
+  chatServiceTier: ServiceTierSchema.optional(),
   // Auto routing is interactive-only; only `true` persists, while concrete values remain fallbacks.
   autoModelRouting: z.boolean().optional(),
   autoThinkingLevel: z.boolean().optional(),
@@ -199,7 +202,7 @@ export const AppConfigOnDiskSchema = z
     llmDebugLogs: z.boolean().optional(),
     /** Desktop only: hold a display-sleep blocker while any local agent is working. */
     keepScreenAwake: z.boolean().optional(),
-    /** Defer MCP tool definitions behind tool_catalog_search. Absent = on. */
+    /** Defer MCP and rarely used built-in tool definitions behind tool_catalog_search. Absent = on. */
     toolSearchEnabled: z.boolean().optional(),
     /** Route AI calls from bash tool commands through Xum's cost-tracking proxy. Absent = off. */
     bashAiProxyEnabled: z.boolean().optional(),

@@ -11,7 +11,7 @@ import {
   contextProjectSkillContentWithheld,
   observeProjectSkillContentInToolOutputs,
   toolExcludesProjectSkillContent,
-  withToolDescriptionProvenance,
+  withStreamProvenance,
 } from "./projectSkillContentGate";
 
 describe("toolExcludesProjectSkillContent", () => {
@@ -75,22 +75,50 @@ describe("contextProjectSkillContentWithheld", () => {
   });
 });
 
-describe("withToolDescriptionProvenance", () => {
-  it("arms the gate on the context-less start call and per-step calls only when descriptors are retained", async () => {
+describe("withStreamProvenance", () => {
+  it("arms the gate on the context-less start call and per-step calls while descriptors are retained", async () => {
     const seen: Array<PreDispatchConsentGateContext | undefined> = [];
     const gate: PreDispatchConsentGate = (context) => {
       seen.push(context);
       return Promise.resolve(null);
     };
-    expect(withToolDescriptionProvenance(undefined, true)).toBeUndefined();
-    expect(withToolDescriptionProvenance(gate, false)).toBe(gate);
-    const armed = withToolDescriptionProvenance(gate, true);
+    const provenance = {
+      toolDescriptionsCarryProjectSkillContent: true,
+      toolOutputsCarryProjectSkillContent: () => false,
+    };
+    expect(withStreamProvenance(undefined, provenance)).toBeUndefined();
+    const armed = withStreamProvenance(gate, provenance);
     if (armed === undefined) throw new Error("expected an armed gate");
     await armed();
     await armed({ midStream: true, stepMessages: [] });
     expect(seen).toEqual([
       { toolDescriptionsCarryProjectSkillContent: true },
       { midStream: true, stepMessages: [], toolDescriptionsCarryProjectSkillContent: true },
+    ]);
+  });
+
+  it("arms the gate from the step after a tool of the stream returned project content", async () => {
+    // Bash-only mode: the step's messages show only what bash printed, so the live provenance is
+    // the one signal that a revocation must stop the next step.
+    const seen: Array<PreDispatchConsentGateContext | undefined> = [];
+    let toolReturnedProjectContent = false;
+    const armed = withStreamProvenance(
+      (context) => {
+        seen.push(context);
+        return Promise.resolve(null);
+      },
+      {
+        toolDescriptionsCarryProjectSkillContent: false,
+        toolOutputsCarryProjectSkillContent: () => toolReturnedProjectContent,
+      }
+    );
+    if (armed === undefined) throw new Error("expected an armed gate");
+    await armed({ midStream: true });
+    toolReturnedProjectContent = true;
+    await armed({ midStream: true });
+    expect(seen).toEqual([
+      { midStream: true },
+      { midStream: true, toolOutputsCarryProjectSkillContent: true },
     ]);
   });
 });

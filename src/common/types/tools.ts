@@ -19,6 +19,8 @@ import type {
   AskUserQuestionToolResultSchema,
   BashBackgroundListResultSchema,
   BashBackgroundTerminateResultSchema,
+  BashInternalArgsSchema,
+  BashOnlyBashArgsSchema,
   BashOutputToolResultSchema,
   BashToolResultSchema,
   FileEditInsertToolResultSchema,
@@ -50,8 +52,9 @@ import type {
   WorkflowResumeToolResultSchema,
 } from "@/common/utils/tools/toolDefinitions";
 
-// Bash Tool Types, derived from schema (avoid drift)
-export type BashToolArgs = z.infer<typeof TOOL_DEFINITIONS.bash.schema>;
+// The internal view of a bash call, whichever shape the model sent (see bashInput).
+export type BashToolArgs = z.infer<typeof BashInternalArgsSchema>;
+export type BashOnlyBashArgs = z.infer<typeof BashOnlyBashArgsSchema>;
 
 // BashToolResult derived from Zod schema (single source of truth)
 export type BashToolResult = z.infer<typeof BashToolResultSchema>;
@@ -89,23 +92,6 @@ export type AgentSkillWriteToolResult =
 // agent_skill_delete result
 export type AgentSkillDeleteToolResult =
   | { success: true; deleted: "file" | "skill" }
-  | { success: false; error: string };
-
-// refinement_rollback result (RLM mode only)
-export type RefinementRollbackToolResult =
-  | {
-      success: true;
-      /** Refinement row id that was rolled back. */
-      rollbackOf: string;
-      /** Envelope id of the journaled rollback row; null if journaling failed. */
-      rollbackRowId: string | null;
-      /** Files restored to their recorded prior contents. */
-      restored: string[];
-      /** Files deleted (the target row had created them). */
-      deleted: string[];
-      /** Rename that was undone. */
-      renamed?: { from: string; to: string };
-    }
   | { success: false; error: string };
 
 // skills_catalog_search result
@@ -165,10 +151,30 @@ export interface NotifyUiOnlyPayload {
   workspaceId?: string;
 }
 
+/**
+ * Bash-only: the bash call's own `xum tool new_context` call asked for a new context window,
+ * which starts when the bash call ends. It rides under ui_only and is not in the bash result
+ * schema.
+ */
+export interface NewContextUiOnlyPayload {
+  requested: true;
+}
+
+/**
+ * Bash-only: when the bash call gave the model its result, the stream's context held project skill
+ * content that a bridged call returned (`xum tool agent_skill_read`). Such a call has no row, so
+ * its bash call's row carries the provenance; it rides under ui_only, which no request sends.
+ */
+export interface ProjectSkillContentUiOnlyPayload {
+  carried: true;
+}
+
 export interface ToolOutputUiOnly {
   ask_user_question?: AskUserQuestionUiOnlyPayload;
   file_edit?: FileEditUiOnlyPayload;
   notify?: NotifyUiOnlyPayload;
+  new_context?: NewContextUiOnlyPayload;
+  project_skill_content?: ProjectSkillContentUiOnlyPayload;
 }
 
 export interface ToolOutputUiOnlyFields {
@@ -269,7 +275,7 @@ export const FILE_EDIT_TOOL_NAMES = [
 
 /**
  * Read-flavored tools whose successful results mark a workspace file as
- * "already seen" for RLM post-compaction read tracking (paths only, never
+ * "already seen" for post-compaction read tracking (paths only, never
  * contents).
  */
 export const FILE_READ_TOOL_NAMES = ["file_read"] as const;

@@ -5,7 +5,7 @@ import {
   TaskSendMessageToolResultSchema,
   TOOL_DEFINITIONS,
 } from "@/common/utils/tools/toolDefinitions";
-import type { AgentTreeTargetRelation } from "@/node/services/taskService";
+import type { AgentTreeTargetRelation, TaskService } from "@/node/services/taskService";
 import { contextProjectSkillContentWithheld } from "@/node/services/tools/projectSkillContentGate";
 
 import { parseToolResult, requireTaskService, requireWorkspaceId } from "./toolUtils";
@@ -35,6 +35,34 @@ function targetRelationLabel(
 export const TASK_MESSAGE_PROJECT_SKILL_CONTENT_WITHHELD_ERROR =
   "This turn's context holds project skill content that Project Trust does not allow to leave the workspace; it cannot be forwarded to another agent.";
 
+type SendResult = Awaited<ReturnType<TaskService["sendAgentTreeMessage"]>>;
+type SendFailure = Extract<SendResult, { success: false }>["error"];
+/** The tool result of a send the service refused. */
+function sendFailureResult(error: SendFailure, taskId: string) {
+  return error.code === "not_found"
+    ? { status: "not_found" as const, taskId }
+    : error.code === "invalid_scope"
+      ? { status: "invalid_scope" as const, taskId }
+      : error.code === "not_active"
+        ? {
+            status: "not_active" as const,
+            taskId,
+            taskStatus: error.taskStatus,
+            error: error.message ?? `Task is ${error.taskStatus} and cannot accept messages.`,
+          }
+        : error.code === "refused"
+          ? { status: "refused" as const, taskId, reason: error.reason }
+          : error.code === "rate_limited"
+            ? {
+                status: "rate_limited" as const,
+                taskId,
+                ...(error.retryAfterMs != null
+                  ? { retryAfterMs: Math.ceil(error.retryAfterMs) }
+                  : {}),
+              }
+            : { status: "error" as const, taskId, error: error.message };
+}
+
 export const createTaskSendMessageTool: ToolFactory = (config: ToolConfiguration) => {
   return tool({
     description: TOOL_DEFINITIONS.task_send_message.description,
@@ -55,8 +83,8 @@ export const createTaskSendMessageTool: ToolFactory = (config: ToolConfiguration
         config.memoryWriteCarriesProjectSkillContent === true ||
         config.projectSkillContentInContext?.() === true;
 
-      // The default dispatch mode depends on the target's relation (ancestors default to
-      // turn-end), which only the service can compute — pass the raw arg through.
+      // The recipient's hold-until-turn-end setting can override the requested mode, which only
+      // the service reads; pass the raw arg through.
       const result = contextCarriesProjectSkillContent
         ? await taskService.sendAgentTreeMessage(
             workspaceId,
@@ -95,32 +123,11 @@ export const createTaskSendMessageTool: ToolFactory = (config: ToolConfiguration
         );
       }
 
-      const error = result.error;
-      const toolResult =
-        error.code === "not_found"
-          ? { status: "not_found" as const, taskId: args.task_id }
-          : error.code === "invalid_scope"
-            ? { status: "invalid_scope" as const, taskId: args.task_id }
-            : error.code === "not_active"
-              ? {
-                  status: "not_active" as const,
-                  taskId: args.task_id,
-                  taskStatus: error.taskStatus,
-                  error: error.message ?? `Task is ${error.taskStatus} and cannot accept messages.`,
-                }
-              : error.code === "refused"
-                ? { status: "refused" as const, taskId: args.task_id, reason: error.reason }
-                : error.code === "rate_limited"
-                  ? {
-                      status: "rate_limited" as const,
-                      taskId: args.task_id,
-                      ...(error.retryAfterMs != null
-                        ? { retryAfterMs: Math.ceil(error.retryAfterMs) }
-                        : {}),
-                    }
-                  : { status: "error" as const, taskId: args.task_id, error: error.message };
-
-      return parseToolResult(TaskSendMessageToolResultSchema, toolResult, "task_send_message");
+      return parseToolResult(
+        TaskSendMessageToolResultSchema,
+        sendFailureResult(result.error, args.task_id),
+        "task_send_message"
+      );
     },
   });
 };

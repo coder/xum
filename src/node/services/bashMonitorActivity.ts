@@ -1,7 +1,8 @@
 /**
- * Activity emits for bash monitor counts: the last armed-monitor count broadcast per workspace
- * (so process churn that keeps the count skips the re-emit), and the workspaces where an armed
- * monitor was ever observed (so getActivityList keeps a zero-count tombstone for them).
+ * Activity emits for bash wake counts (armed monitors and bash-only exit wakes): the last counts
+ * broadcast per workspace (so process churn that keeps them skips the re-emit), and the
+ * workspaces where either was ever observed (so getActivityList keeps a zero-count tombstone for
+ * them).
  *
  * Moved out of WorkspaceService without logic changes. WorkspaceService's "change" listener
  * calls onProcessChange(), and getActivityList reads and records observations here.
@@ -9,8 +10,22 @@
 import type { WorkspaceActivitySnapshot } from "@/common/types/workspace";
 import { log } from "@/node/services/log";
 
+/** The live counts merged into every activity snapshot, where a zero count is absent. */
+export type BashWakeCounts = Record<"activeBashMonitorCount" | "activeBashExitWakeCount", number>;
+
+export function hasBashWakes(counts: BashWakeCounts): boolean {
+  return counts.activeBashMonitorCount > 0 || counts.activeBashExitWakeCount > 0;
+}
+
+function sameBashWakeCounts(a: BashWakeCounts | undefined, b: BashWakeCounts): boolean {
+  return (
+    a?.activeBashMonitorCount === b.activeBashMonitorCount &&
+    a.activeBashExitWakeCount === b.activeBashExitWakeCount
+  );
+}
+
 export interface BashMonitorActivityDeps {
-  getActiveBashMonitorCount(workspaceId: string): number;
+  getBashWakeCounts(workspaceId: string): BashWakeCounts;
   /** ExtensionMetadataService.getSnapshot. */
   getSnapshot(
     workspaceId: string,
@@ -21,13 +36,13 @@ export interface BashMonitorActivityDeps {
 }
 
 export class BashMonitorActivity {
-  // Last armed-monitor count successfully broadcast per workspace, so background process
-  // churn that doesn't change the count (e.g. a monitorless bash exiting) skips the
+  // Last counts successfully broadcast per workspace, so background process
+  // churn that doesn't change them (e.g. a monitorless bash exiting) skips the
   // activity re-emit. A missing entry means "unknown" (never successfully emitted), which
   // must never dedupe: renderers may have bootstrapped a non-zero count from
   // getActivityList(), so suppressing an unknown->0 transition would strand the sidebar.
-  private readonly lastEmittedBashMonitorCounts = new Map<string, number>();
-  // Workspaces where an armed monitor has ever been observed (by the change listener or
+  private readonly lastEmittedBashWakeCounts = new Map<string, BashWakeCounts>();
+  // Workspaces where an armed monitor or exit wake has ever been observed (by the change listener or
   // a getActivityList read). Deliberately never pruned and kept separate from the dedupe
   // map above: the dedupe entry is dropped while emits are in flight or failed, but the
   // tombstone decision in getActivityList must survive those windows, otherwise a
@@ -35,11 +50,11 @@ export class BashMonitorActivity {
   private readonly bashMonitorSeenWorkspaces = new Set<string>();
   /** The background process manager's "change" listener body. */
   onProcessChange(workspaceId: string): void {
-    const count = this.deps.getActiveBashMonitorCount(workspaceId);
-    if (count > 0) {
+    const counts = this.deps.getBashWakeCounts(workspaceId);
+    if (hasBashWakes(counts)) {
       this.bashMonitorSeenWorkspaces.add(workspaceId);
     }
-    if (this.lastEmittedBashMonitorCounts.get(workspaceId) === count) {
+    if (sameBashWakeCounts(this.lastEmittedBashWakeCounts.get(workspaceId), counts)) {
       return;
     }
     // Clear the entry synchronously BEFORE the async emit: while an emit is in flight
@@ -48,7 +63,7 @@ export class BashMonitorActivity {
     // means a concurrent change event — e.g. a stop racing a slow armed emit in a fast
     // 0 -> 1 -> 0 sequence — can never dedupe against a stale pre-emit value and drop
     // the clear. Cost: an occasional duplicate emit, which renderers apply idempotently.
-    this.lastEmittedBashMonitorCounts.delete(workspaceId);
+    this.lastEmittedBashWakeCounts.delete(workspaceId);
     void this.deps
       // Strict: emitting a suspect (partial-main) snapshot after a failed
       // sidecar reconcile would clear goal/status in the renderer; the
@@ -56,12 +71,9 @@ export class BashMonitorActivity {
       .getSnapshot(workspaceId, { throwOnError: true })
       .then((snapshot) => {
         this.deps.emitWorkspaceActivity(workspaceId, snapshot);
-        // Record only after a successful emit. Re-read the count because the emit merges
+        // Record only after a successful emit. Re-read the counts because the emit merges
         // the live value, which may have moved past the one that triggered this listener.
-        this.lastEmittedBashMonitorCounts.set(
-          workspaceId,
-          this.deps.getActiveBashMonitorCount(workspaceId)
-        );
+        this.lastEmittedBashWakeCounts.set(workspaceId, this.deps.getBashWakeCounts(workspaceId));
       })
       .catch((error: unknown) => {
         // Leave the entry absent ("unknown") so the next change event always re-emits.
@@ -74,12 +86,12 @@ export class BashMonitorActivity {
 
   constructor(private readonly deps: BashMonitorActivityDeps) {}
 
-  /** Record an armed monitor that a renderer saw outside the change listener (getActivityList). */
+  /** Record an armed monitor or exit wake that a renderer saw outside the change listener (getActivityList). */
   markSeen(workspaceId: string): void {
     this.bashMonitorSeenWorkspaces.add(workspaceId);
   }
 
-  /** An armed monitor was observed in the workspace at some point (see bashMonitorSeenWorkspaces). */
+  /** An armed monitor or exit wake was observed in the workspace at some point (see bashMonitorSeenWorkspaces). */
   hasSeen(workspaceId: string): boolean {
     return this.bashMonitorSeenWorkspaces.has(workspaceId);
   }

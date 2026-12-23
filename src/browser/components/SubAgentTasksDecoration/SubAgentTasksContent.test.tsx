@@ -62,7 +62,7 @@ describe("SubAgentTasksContent", () => {
       workflowGroups: [],
       // An armed monitor keeps the reported child active and shows it as Monitoring.
       descendantActivity: new Map([
-        [reported.id, { hasActiveBashMonitor: true, isLiveActive: false }],
+        [reported.id, { hasActiveBashMonitor: true, hasArmedExitWake: false, isLiveActive: false }],
       ]),
       onToggle,
       onNavigate,

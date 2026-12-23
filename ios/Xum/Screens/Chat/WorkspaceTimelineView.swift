@@ -651,7 +651,7 @@ private struct TimelinePreviewCard: View {
             } else if !excerpt.isEmpty, case .ready(let preview) = previewState {
                 Divider().overlay(XumColor.border)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(TimelinePresentation.capitalizeFirst(preview.role))
+                    Text(preview.role.capitalizingFirst)
                         .textStyle(.meta, size: 10)
                         .foregroundStyle(XumColor.contentSecondary)
                     Text(excerpt)

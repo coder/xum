@@ -2,20 +2,17 @@ import SwiftUI
 import UIKit
 
 /// Step detail (docs/02 §9, H7): one tool call with its siblings in the card, tabs by tool, Copy
-/// and Ask About This. A `.large` sheet on compact width, the chat's side column on regular width.
+/// and Ask About This.
 struct ToolDetailSheet: View {
     let tool: ToolCall
     /// Receives the quoted reference; the composer appends it (`StepText.appending`).
     var onAsk: (String) -> Void = { _ in }
-    /// Set when shown as the side panel, where there is no presentation to dismiss.
-    var onClose: (() -> Void)?
     /// The steps of the card `tool` is in, for "Step n of m" and previous / next.
     var steps: [ToolCall] = []
     /// Previous / next move the selection here; without it the detail moves on its own.
     var onNavigate: ((ToolCall) -> Void)?
 
-    @Environment(\.dismiss) private var dismissPresentation
-    private func dismiss() { if let onClose { onClose() } else { dismissPresentation() } }
+    @Environment(\.dismiss) private var dismiss
     @State private var localId: String?
     @State private var pickedTab: StepTab?
     @State private var copied = false
@@ -27,7 +24,10 @@ struct ToolDetailSheet: View {
     }
     private var index: Int { list.firstIndex { $0.id == current.id } ?? 0 }
     private var tabs: [StepTab] { StepTab.tabs(for: current.name) }
-    private var tab: StepTab { pickedTab.flatMap { tabs.contains($0) ? $0 : nil } ?? tabs[0] }
+    private var tab: StepTab {
+        let preferred = pickedTab ?? .output
+        return tabs.contains(preferred) ? preferred : tabs[0]
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -44,6 +44,7 @@ struct ToolDetailSheet: View {
             .padding(.horizontal, 16)
             .padding(.top, 14)
             content
+                .id(tab)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .padding(.horizontal, 16)
                 .padding(.top, 12)
@@ -52,7 +53,9 @@ struct ToolDetailSheet: View {
                 .padding(.vertical, 10)
         }
         .background(XumColor.surfacePrimary)
+        .presentationSizing(.page)
         .presentationDetents([.large])
+        .presentationContentInteraction(.scrolls)
         .presentationDragIndicator(.visible)
         .task(id: copied) {
             guard copied else { return }
@@ -94,6 +97,7 @@ struct ToolDetailSheet: View {
         .buttonStyle(.plain)
         .foregroundStyle(XumColor.contentPrimary)
         .glassCircle()
+        .hoverEffect(.highlight)
         .accessibilityLabel(label)
     }
 
@@ -105,11 +109,14 @@ struct ToolDetailSheet: View {
                     .foregroundStyle(XumColor.contentSecondary)
                 if let headline = ToolHeadline.of(current) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(headline.title).textStyle(.rowTitle, size: 16).foregroundStyle(XumColor.contentPrimary)
-                        if let detail = headline.detail { target(detail).textStyle(.code, size: 13) }
+                        Text(headline.title).textStyle(.rowTitle, size: 16).foregroundStyle(XumColor.contentPrimary).lineLimit(1)
+                        if let detail = headline.detail { target(detail).textStyle(.code, size: 13).lineLimit(1) }
                     }
+                } else if current.name == "bash",
+                          case .intentCommand(let intent, _) = BashCollapsedSummary.of(current, mode: .intentCommand) {
+                    Text(intent).textStyle(.rowTitle, size: 16).foregroundStyle(XumColor.contentPrimary).lineLimit(2)
                 } else {
-                    target(summaryTarget).textStyle(.code, size: 16)
+                    target(ToolMeta.summary(current)).textStyle(.code, size: 16).lineLimit(2)
                 }
             }
             HStack(spacing: 4) {
@@ -132,14 +139,7 @@ struct ToolDetailSheet: View {
     private func target(_ text: String) -> some View {
         Text(text)
             .foregroundStyle(XumColor.contentPrimary)
-            .fixedSize(horizontal: false, vertical: true)
             .textSelection(.enabled)
-    }
-
-    /// The full command or path: the row truncates it, the detail wraps it.
-    private var summaryTarget: String {
-        if current.name == "bash" { return current.input["script"]?.string ?? current.input["command"]?.string ?? "" }
-        return ToolMeta.summary(current)
     }
 
     private var hasLead: Bool { StepText.exitCode(current) != nil || current.state != .done }
@@ -183,8 +183,10 @@ struct ToolDetailSheet: View {
         switch tab {
         case .output:
             if outputText.isEmpty { emptyText(current.state == .running ? "No output yet." : "No output.") } else {
-                StepCodeView(lines: StepFileLine.parse(outputText, numbered: false).map { .init(text: $0.text) })
+                wrappedText(outputText)
             }
+        case .command:
+            wrappedText(StepText.command(current))
         case .diff:
             if diff.isEmpty { emptyText("No file changes in this call.") } else {
                 StepCodeView(lines: diff.map(StepCodeView.Line.init), path: path)
@@ -195,11 +197,15 @@ struct ToolDetailSheet: View {
             }
         case .result:
             if resultText.isEmpty { emptyText(current.state == .running ? "No result yet." : "No result.") } else {
-                StepCodeView(lines: StepFileLine.parse(resultText, numbered: false).map { .init(text: $0.text) })
+                wrappedText(resultText)
             }
         case .call:
-            StepCodeView(lines: StepFileLine.parse(current.input.prettyString, numbered: false).map { .init(text: $0.text) })
+            wrappedText(current.input.prettyString)
         }
+    }
+
+    private func wrappedText(_ text: String) -> some View {
+        StepCodeView(lines: StepFileLine.parse(text, numbered: false).map { .init(text: $0.text) }, wrapsLines: true)
     }
 
     private var path: String? { current.input["path"]?.string ?? current.input["file_path"]?.string }
@@ -216,6 +222,7 @@ struct ToolDetailSheet: View {
     private var copyText: String {
         switch tab {
         case .output: outputText
+        case .command: StepText.command(current)
         case .diff: StepDiff.text(diff)
         case .file: fileLines.map(\.text).joined(separator: "\n")
         case .result: resultText
@@ -243,8 +250,7 @@ struct ToolDetailSheet: View {
     }
 }
 
-/// Mono lines that scroll both ways inside a bordered box, so nothing is cut off. Numbers show
-/// only when a line has a real one; diff rows carry their sign and tint.
+/// Preserve column alignment in files and diffs, but wrap logs and commands to the sheet width.
 struct StepCodeView: View {
     struct Line: Equatable {
         var text: String
@@ -264,23 +270,25 @@ struct StepCodeView: View {
 
     let lines: [Line]
     var path: String?
+    var wrapsLines = false
 
     @State private var viewport: CGFloat = 0
 
     private var numberWidth: CGFloat? {
+        guard !wrapsLines else { return nil }
         let maxNumber = lines.compactMap(\.number).max()
         return maxNumber.map { CGFloat(String($0).count) * 8 + 8 }
     }
 
-    private var isDiff: Bool { lines.contains { $0.kind != nil } }
+    private var isDiff: Bool { !wrapsLines && lines.contains { $0.kind != nil } }
 
     var body: some View {
-        ScrollView([.vertical, .horizontal]) {
+        ScrollView(wrapsLines ? .vertical : [.vertical, .horizontal]) {
             LazyVStack(alignment: .leading, spacing: 0) {
                 ForEach(Array(lines.enumerated()), id: \.offset) { _, line in row(line) }
             }
             .padding(.vertical, 8)
-            .frame(minWidth: viewport, alignment: .leading)
+            .frame(minWidth: wrapsLines ? nil : viewport, alignment: .leading)
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { viewport = $0 }
         .background(XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: XumMetrics.cardRadius, style: .continuous))
@@ -310,7 +318,7 @@ struct StepCodeView: View {
                     Text(line.text.isEmpty ? " " : line.text)
                 }
             }
-            .fixedSize()
+            .fixedSize(horizontal: !wrapsLines, vertical: true)
             .padding(.trailing, 12)
         }
         .padding(.leading, isDiff || numberWidth != nil ? 4 : 12)

@@ -1,5 +1,6 @@
 import type { DisplayedMessage } from "@/common/types/message";
 import { THINKING_LEVELS, type ThinkingLevel } from "@/common/types/thinking";
+import { bashInput, bashIntent } from "@/common/utils/tools/bashInput";
 
 export interface LinkedTaskReport {
   taskId: string;
@@ -165,22 +166,11 @@ function getBashSpawnTaskId(result: unknown): string | null {
 }
 
 function getBashSpawnInfoFromArgs(args: unknown): BashTaskSpawnInfo | null {
-  if (typeof args !== "object" || args === null) return null;
+  const view = bashInput(args);
+  const modelIntent = view === null ? undefined : bashIntent(view)?.trim();
+  if (view === null || !modelIntent) return null;
 
-  const { script, model_intent } = args as {
-    script?: unknown;
-    model_intent?: unknown;
-  };
-  const modelIntent =
-    typeof model_intent === "string" && model_intent.trim().length > 0
-      ? model_intent.trim()
-      : undefined;
-  if (modelIntent === undefined) return null;
-
-  return {
-    script: typeof script === "string" ? script : "",
-    modelIntent,
-  };
+  return { script: view.script, modelIntent };
 }
 
 /** One completed report (page) from a task_await result entry; null for anything else. */

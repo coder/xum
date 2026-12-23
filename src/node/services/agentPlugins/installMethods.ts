@@ -70,6 +70,7 @@ import {
   readGeneratedFrom,
   type GeneratedFrom,
 } from "./manifest";
+import { realpathKeepingBackslash } from "@/node/utils/fs";
 
 /**
  * The priority skill folders of the pinned skills CLI, in its order (skills@1.7.4, src/skills.ts:
@@ -250,7 +251,7 @@ export async function readSkillsCliName(
  * skill. Empty when no SKILL.md exists.
  */
 export async function findSkillsPackageRoots(dir: string): Promise<SkillsPackageRoot[]> {
-  const rootReal = await fsPromises.realpath(dir);
+  const rootReal = await realpathKeepingBackslash(dir);
   const ctx: WalkContext = { rootReal, visited: new Map(), roots: [] };
   if (await holdsSkillFile(rootReal, rootReal)) {
     // The CLI returns the root skill alone only when its SKILL.md parses (parseSkillMd).
@@ -323,7 +324,7 @@ export interface DetectedInstallMethods {
  * or unreadable file stays the own manifest: discovery then reports its error.
  */
 async function rootManifestIsSchemaLess(stagedDir: string): Promise<boolean> {
-  return isSchemaLessRootManifest(await fsPromises.realpath(stagedDir));
+  return isSchemaLessRootManifest(await realpathKeepingBackslash(stagedDir));
 }
 
 /** The install methods that fit a staged tree (see the module comment for the rules). */
@@ -485,7 +486,7 @@ export async function skillsCliSkillNames(
   stagedDir: string,
   roots: SkillsPackageRoot[]
 ): Promise<{ names: string[]; warnings: string[] }> {
-  const rootReal = await fsPromises.realpath(stagedDir);
+  const rootReal = await realpathKeepingBackslash(stagedDir);
   const names: string[] = [];
   // One folder can be listed twice (`skills/SKILL.md` is a root child and the `skills`
   // container), so each canonical folder counts once before the shared-name check below.
@@ -493,7 +494,7 @@ export async function skillsCliSkillNames(
   const add = async (dir: string): Promise<boolean> => {
     const name = await readSkillsCliName(rootReal, dir);
     if (name === undefined) return false;
-    const real = await fsPromises.realpath(dir);
+    const real = await realpathKeepingBackslash(dir);
     if (!seen.has(real)) names.push(name);
     seen.add(real);
     return true;
@@ -817,7 +818,7 @@ export async function readInstalledGeneratedFrom(
   pluginRoot: string
 ): Promise<GeneratedFrom | undefined> {
   try {
-    const rootReal = await fsPromises.realpath(pluginRoot);
+    const rootReal = await realpathKeepingBackslash(pluginRoot);
     const { content } = await readPluginFileWithinRootCapped({
       filePath: path.join(rootReal, PLUGIN_MANIFEST_RELATIVE_PATH),
       pluginRoot: rootReal,

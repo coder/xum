@@ -14,8 +14,11 @@ import type {
 } from "@/node/services/backgroundProcessManager";
 import { truncateUtf8Prefix } from "@/node/utils/utf8";
 import { log } from "@/node/services/log";
+import { isWatcherName } from "@/node/services/watchers/watcherName";
 import { isErrnoWithCode } from "@/node/utils/fs";
 import { MutexMap } from "@/node/utils/concurrency/mutexMap";
+import { delegatedWorkField, readDelegatedWorkFlag } from "@/node/config/delegatedWork";
+import type { ProcessIdentity } from "@/node/utils/concurrency/processLiveness";
 
 export const BASH_MONITOR_REGISTRY_DIR = "bash-monitor-registry";
 // Bound the persisted script so a huge agent-authored script can't bloat the registry
@@ -39,6 +42,83 @@ export interface BashMonitorLostSummary {
   failedAt: string;
 }
 
+/**
+ * A durable watcher: the run's monitor row also holds what Xum needs to start the next run with
+ * no turn. A respawn writes the new run's row with this spec and retires the old row.
+ */
+export interface DurableWatcherSpec {
+  /** Unique per workspace: the watcher's key (its display name). */
+  name: string;
+  /** The full script; `script` on the row is truncated for wake prompts. */
+  script: string;
+  context: "reset" | "normal" | "compact";
+  /** Absent: never expires. */
+  expiresAt?: string;
+  cooldownMs: number;
+  maxEvents?: number;
+  /** Across runs. The pending byte offset, in contrast, belongs to this process only. */
+  matches?: number;
+  pendingOffset?: number;
+  stopping?: true;
+  /** Consecutive runs that exited on their own. */
+  failures: number;
+  /** Set at the last failure: the row stays until the end wake is accepted, so a restart keeps it. */
+  ended?: { exitCode?: number; previousRunUnproven?: true; maxEvents?: true };
+  /** The run's spawn record, to kill its crash orphan after a restart. */
+  outputDir?: string;
+  /**
+   * The run's process as spawned: only this row, which sandboxed commands cannot write, names the
+   * process a crash-orphan kill may signal (the spawn record under outputDir is theirs to rewrite).
+   */
+  spawned?: { pid: number; identity?: ProcessIdentity; startTime: number };
+  /** Set while no run is due before this time. */
+  nextRunAt?: string;
+}
+
+const DurableWatcherSpecSchema = z.object({
+  name: z.string().refine(isWatcherName),
+  script: z.string().min(1),
+  context: z.enum(["reset", "normal", "compact"]),
+  expiresAt: z.string().optional(),
+  cooldownMs: z.number().int().nonnegative(),
+  maxEvents: z.number().int().positive().optional(),
+  matches: z.number().int().nonnegative().optional(),
+  pendingOffset: z.number().int().nonnegative().optional(),
+  stopping: z.literal(true).optional(),
+  failures: z.number().int().nonnegative(),
+  ended: z
+    .object({
+      exitCode: z.number().int().optional(),
+      previousRunUnproven: z.literal(true).optional(),
+      maxEvents: z.literal(true).optional(),
+    })
+    .optional(),
+  outputDir: z.string().optional(),
+  spawned: z
+    .object({
+      pid: z.number().int().positive(),
+      identity: z
+        .object({
+          birth: z.string().nullable(),
+          bootId: z.string().nullable(),
+          pidNs: z.string().nullable(),
+          machineId: z.string().nullable(),
+          platform: z.string().nullable(),
+          hostname: z.string().nullable(),
+        })
+        .optional(),
+      startTime: z.number(),
+    })
+    .optional()
+    .catch(undefined),
+  // A malformed date is dropped, so the run is due now instead of never.
+  nextRunAt: z
+    .string()
+    .refine((value) => Number.isFinite(Date.parse(value)))
+    .optional()
+    .catch(undefined),
+});
+
 export interface BashMonitorRegistryRecord {
   processId: string;
   taskId: string;
@@ -50,6 +130,12 @@ export interface BashMonitorRegistryRecord {
   createdAt: string;
   terminal?: BashMonitorTerminalSummary;
   lost?: BashMonitorLostSummary;
+  durable?: DurableWatcherSpec;
+  /**
+   * Whether the stream that spawned the process ran delegated work, which its wake runs as.
+   * Absent in a row an older build wrote: that wake runs as the workspace's row says.
+   */
+  delegatedWork?: boolean;
 }
 
 const BashMonitorRegistryRecordSchema = z
@@ -60,7 +146,7 @@ const BashMonitorRegistryRecordSchema = z
     displayName: z.string().optional(),
     filter: z.string().min(1),
     filterExclude: z.boolean(),
-    script: z.string(),
+    script: z.string().optional(),
     createdAt: z.string().min(1),
     terminal: z
       .object({
@@ -88,8 +174,11 @@ const BashMonitorRegistryRecordSchema = z
         failedAt: z.string().min(1),
       })
       .optional(),
+    durable: DurableWatcherSpecSchema.optional(),
+    // Read one way (readDelegatedWorkFlag): a malformed value refuses, it never drops the row.
+    delegatedWork: z.unknown().optional().transform(readDelegatedWorkFlag),
   })
-  .strict();
+  .strip();
 
 export function boundBashMonitorRegistryScript(script: string): string {
   if (Buffer.byteLength(script, "utf8") <= MAX_REGISTRY_SCRIPT_BYTES) return script;
@@ -148,6 +237,8 @@ export class BashMonitorRegistryStore {
         filterExclude: payload.filterExclude,
         script: boundBashMonitorRegistryScript(payload.script),
         createdAt: payload.createdAt,
+        ...(payload.durable != null ? { durable: payload.durable } : {}),
+        ...delegatedWorkField(payload.delegatedWork),
       };
       const dir = this.dir(record.ownerWorkspaceId);
       await fsPromises.mkdir(dir, { recursive: true });
@@ -219,11 +310,34 @@ export class BashMonitorRegistryStore {
     });
   }
 
+  /** Rewrites a durable watcher's spec on its run's row; a missing or newer row is left alone. */
+  async updateDurable(
+    ownerWorkspaceId: string,
+    processId: string,
+    createdAt: string,
+    update: (current: DurableWatcherSpec) => Partial<DurableWatcherSpec> | undefined
+  ): Promise<void> {
+    return this.locks.withLock(ownerWorkspaceId + ":" + processId, async () => {
+      const record = await this.get(ownerWorkspaceId, processId);
+      if (record?.createdAt !== createdAt || record.durable == null) return;
+      const change = update(record.durable);
+      if (change == null) return;
+      await this.writeRecord({
+        ...record,
+        ownerWorkspaceId,
+        durable: { ...record.durable, ...change },
+      });
+    });
+  }
+
   private async writeRecord(record: BashMonitorRegistryRecord): Promise<void> {
     const file = this.file(record.ownerWorkspaceId, record.processId);
     await fsPromises.mkdir(path.dirname(file), { recursive: true });
     const temp = file + "." + process.pid + "." + randomUUID() + ".tmp";
-    await fsPromises.writeFile(temp, JSON.stringify(record, null, 2), "utf-8");
+    // Older builds require a top-level script. Omit it so they skip watchers instead of
+    // quoting the script and filter in a user-role lost-monitor wake after a downgrade.
+    const stored = record.durable == null ? record : { ...record, script: undefined };
+    await fsPromises.writeFile(temp, JSON.stringify(stored, null, 2), "utf-8");
     try {
       await fsPromises.rename(temp, file);
     } finally {
@@ -291,6 +405,21 @@ export class BashMonitorRegistryStore {
       await fsPromises.rm(file, { force: true });
       return current;
     });
+  }
+
+  async get(
+    ownerWorkspaceId: string,
+    processId: string
+  ): Promise<BashMonitorRegistryRecord | null> {
+    try {
+      const record = this.parse(
+        await fsPromises.readFile(this.file(ownerWorkspaceId, processId), "utf-8")
+      );
+      return record?.processId === processId ? { ...record, ownerWorkspaceId } : null;
+    } catch (error) {
+      if (isErrnoWithCode(error, "ENOENT")) return null;
+      throw error;
+    }
   }
 
   async listAll(ownerWorkspaceId: string): Promise<BashMonitorRegistryRecord[]> {
@@ -363,6 +492,12 @@ export class BashMonitorRegistryStore {
       log.debug("Skipping malformed bash monitor registry record", { error: parsed.error });
       return null;
     }
-    return parsed.data;
+    const { delegatedWork, ...data } = parsed.data;
+    const record = { ...data, ...delegatedWorkField(delegatedWork) };
+    const { durable, script } = record;
+    if (durable != null) {
+      return { ...record, script: boundBashMonitorRegistryScript(durable.script) };
+    }
+    return script == null ? null : { ...record, script };
   }
 }

@@ -177,23 +177,13 @@ async function writePendingPostCompactionState(args: {
   );
 }
 
-function getReadFilePaths(attachments: PostCompactionAttachment[]): string[] {
-  const readFilesAttachment = attachments.find(
-    (
-      attachment
-    ): attachment is Extract<PostCompactionAttachment, { type: "read_files_reference" }> =>
-      attachment.type === "read_files_reference"
-  );
-  return readFilesAttachment?.paths ?? [];
-}
-
 describe("AgentSession post-compaction attachments", () => {
   let historyCleanup: (() => Promise<void>) | undefined;
   afterEach(async () => {
     await historyCleanup?.();
   });
 
-  test("a context boundary discards read carryover so later turns inject no pre-boundary paths", async () => {
+  test("a context boundary discards edit carryover so later turns inject no pre-boundary paths", async () => {
     const { historyService, config, cleanup } = await createTestHistoryService();
     historyCleanup = cleanup;
     const sessionDir = path.join(config.sessionsDir, WORKSPACE_ID);
@@ -206,25 +196,22 @@ describe("AgentSession post-compaction attachments", () => {
         )
       ).success
     ).toBe(true);
-    // A compaction persisted cumulative pre-boundary read paths...
+    // A compaction persisted pre-boundary edits...
     await writePendingPostCompactionState({
       sessionDir: sessionDir,
-      diffs: [],
+      diffs: [
+        { path: "/tmp/pre-boundary-edit.ts", diff: "@@ -1 +1 @@\n-a\n+b\n", truncated: false },
+      ],
       loadedSkills: [],
-      readFiles: ["/tmp/pre-boundary-read.ts"],
     });
 
     const session = await createSessionForHistory(historyService, config);
-    const privateSession = session as unknown as {
-      getPostCompactionAttachmentsIfNeeded: (
-        includeReadFiles: boolean
-      ) => Promise<PostCompactionAttachment[] | null>;
-    };
+    const privateSession = session as unknown as PrivateSessionAccess;
     try {
       // ...which a turn injects (guards the fixture against silent rot).
-      const injected = await privateSession.getPostCompactionAttachmentsIfNeeded(true);
+      const injected = await privateSession.getPostCompactionAttachmentsIfNeeded();
       expect(injected).not.toBeNull();
-      expect(getReadFilePaths(injected ?? [])).toEqual(["/tmp/pre-boundary-read.ts"]);
+      expect(getEditedFilePaths(injected ?? [])).toEqual(["/tmp/pre-boundary-edit.ts"]);
 
       // A new context segment starts (context reset / full history clear):
       // the reset was meant to discard that context, so...
@@ -234,7 +221,7 @@ describe("AgentSession post-compaction attachments", () => {
       // ...no later turn may re-inject pre-boundary paths — neither
       // immediately from pending state nor via the periodic re-merge.
       for (let turn = 0; turn <= TURNS_BETWEEN_ATTACHMENTS; turn++) {
-        expect(await privateSession.getPostCompactionAttachmentsIfNeeded(true)).toBeNull();
+        expect(await privateSession.getPostCompactionAttachmentsIfNeeded()).toBeNull();
       }
       // Explicit destruction removes compatible legacy bytes so a downgrade cannot reload them.
       const stateExists = await fs.access(path.join(sessionDir, "post-compaction.json")).then(

@@ -174,12 +174,16 @@ describe("getToolAvailabilityOptions", () => {
     expect(options.enableAgentReport).toBe(false);
   });
 
-  test("withholds the Review pane (and enables agent_report) for sub-agents", () => {
+  test("withholds the Review pane for scratch chats", () => {
     const options = getToolAvailabilityOptions({
-      workspaceId: "ws-child",
-      parentWorkspaceId: "ws-parent",
+      workspaceId: "ws-scratch",
+      scratchWorkspace: true,
     });
     expect(options.enableReviewPane).toBe(false);
+  });
+
+  test("enables agent_report for a task with an output schema", () => {
+    const options = getToolAvailabilityOptions({ workspaceId: "ws-step", hasOutputSchema: true });
     expect(options.enableAgentReport).toBe(true);
   });
 });

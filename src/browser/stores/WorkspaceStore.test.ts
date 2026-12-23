@@ -37,7 +37,6 @@ import {
   type MuxMessage,
 } from "@/common/types/message";
 import { buildHistoryEditPrecondition } from "@/common/utils/history/editTruncation";
-import { StreamingMessageAggregator } from "@/browser/utils/messages/StreamingMessageAggregator";
 import type { FrontendWorkspaceMetadata } from "@/common/types/workspace";
 import type { WorkflowRunRecord } from "@/common/types/workflow";
 import type { StreamStartEvent, ToolCallStartEvent } from "@/common/types/stream";
@@ -64,7 +63,6 @@ import { computeProvidersConfigFingerprint } from "@/common/utils/providers/conf
 import {
   areActivityGoalsEqual,
   findLastContextUsage,
-  findRenderedRefineProposalHash,
   mergeTimelineEvents,
   resolveSidebarAgentStatus,
   sumSessionCostUsage,
@@ -5098,6 +5096,43 @@ describe("WorkspaceStore", () => {
       );
     });
 
+    it("takes back a refused response's output when the rewind arrives while the history loads", async () => {
+      const workspaceId = "rewind-during-replay";
+      const stream = { workspaceId, messageId: "stream-message" };
+      const send = openChat(workspaceId);
+      createAndAddWorkspace(store, workspaceId);
+
+      await send({
+        type: "stream-start",
+        ...stream,
+        historySequence: 1,
+        model: TEST_MODEL,
+        startTime: 1,
+      });
+      await send({
+        type: "stream-delta",
+        ...stream,
+        delta: "refused text",
+        tokens: 1,
+        timestamp: 2,
+      });
+      await send({ type: "stream-rewind", ...stream, fromTimestamp: 2, timestamp: 3 });
+      await send({
+        type: "stream-delta",
+        ...stream,
+        delta: "fallback answer",
+        tokens: 1,
+        timestamp: 4,
+      });
+      await send(caughtUpEvent());
+
+      const shown = store
+        .getAggregator(workspaceId)!
+        .getDisplayedMessages()
+        .flatMap((message) => (message.type === "assistant" ? [message.content] : []));
+      expect(shown).toEqual(["fallback answer"]);
+    });
+
     it("keeps split tool and text rows distinct on fine-grained updates", async () => {
       const workspaceId = "split-streaming-rows";
       const messageId = "stream-message";
@@ -6689,6 +6724,39 @@ describe("WorkspaceStore", () => {
       expect(state.recencyTimestamp).toBe(activitySnapshot.recency);
     });
 
+    it("shows a waiting question of a chat that is not open, and drops it when answered", () => {
+      const workspaceId = "background-question";
+      createAndAddWorkspace(store, workspaceId, { createdAt: new Date(0).toISOString() }, false);
+      const storeAccess = store as unknown as {
+        applyWorkspaceActivitySnapshot: (
+          workspaceId: string,
+          snapshot: WorkspaceActivitySnapshot | null
+        ) => void;
+      };
+      const snapshot: WorkspaceActivitySnapshot = {
+        recency: 1,
+        streaming: true,
+        lastModel: null,
+        lastThinkingLevel: null,
+      };
+      const isAwaiting = () => store.getWorkspaceSidebarState(workspaceId).awaitingUserQuestion;
+      const listener = mock(() => undefined);
+      const unsubscribe = store.subscribeKey(workspaceId, listener);
+
+      storeAccess.applyWorkspaceActivitySnapshot(workspaceId, snapshot);
+      expect(isAwaiting()).toBe(false);
+      listener.mockClear();
+      storeAccess.applyWorkspaceActivitySnapshot(workspaceId, {
+        ...snapshot,
+        awaitingUserQuestion: true,
+      });
+      expect(isAwaiting()).toBe(true);
+      expect(listener).toHaveBeenCalled();
+      storeAccess.applyWorkspaceActivitySnapshot(workspaceId, snapshot);
+      expect(isAwaiting()).toBe(false);
+      unsubscribe();
+    });
+
     it("publishes workflow run ID changes when the aggregate count stays constant", () => {
       const workspaceId = "workflow-id-change";
       createAndAddWorkspace(store, workspaceId, { createdAt: new Date(0).toISOString() }, false);
@@ -6724,6 +6792,46 @@ describe("WorkspaceStore", () => {
         expect(store.getWorkspaceSidebarState(workspaceId).activeWorkflowRunIds).toEqual([
           "wfr_beta",
         ]);
+      } finally {
+        unsubscribe();
+      }
+    });
+
+    it("publishes a bash-only exit wake count to the sidebar until activity clears it", () => {
+      const workspaceId = "exit-wake-count";
+      createAndAddWorkspace(store, workspaceId, { createdAt: new Date(0).toISOString() }, false);
+      const storeAccess = store as unknown as {
+        applyWorkspaceActivitySnapshot: (
+          workspaceId: string,
+          snapshot: WorkspaceActivitySnapshot | null
+        ) => void;
+      };
+      const idle: WorkspaceActivitySnapshot = {
+        recency: 1,
+        streaming: false,
+        lastModel: "claude-sonnet-4",
+        lastThinkingLevel: null,
+      };
+      storeAccess.applyWorkspaceActivitySnapshot(workspaceId, idle);
+
+      let updateCount = 0;
+      const unsubscribe = store.subscribeKey(workspaceId, () => {
+        updateCount += 1;
+      });
+      try {
+        storeAccess.applyWorkspaceActivitySnapshot(workspaceId, {
+          ...idle,
+          activeBashExitWakeCount: 1,
+        });
+        expect(updateCount).toBe(1);
+        expect(store.getWorkspaceSidebarState(workspaceId)).toMatchObject({
+          activeBashExitWakeCount: 1,
+          activeBashMonitorCount: 0,
+        });
+
+        storeAccess.applyWorkspaceActivitySnapshot(workspaceId, idle);
+        expect(updateCount).toBe(2);
+        expect(store.getWorkspaceSidebarState(workspaceId).activeBashExitWakeCount).toBe(0);
       } finally {
         unsubscribe();
       }
@@ -8889,15 +8997,14 @@ describe("WorkspaceStore", () => {
           parts: [
             runningToolPart("call-bash-kept", "bash"),
             {
-              ...runningToolPart("call-code", "code_execution"),
-              // Kernel-nested calls key their live state by their own ids.
+              ...runningToolPart("call-bash-bridging", "bash"),
+              // A bash row's bridged calls key their live state by their own ids.
               nestedCalls: [
                 {
                   toolCallId: "call-nested-workflow",
                   toolName: "workflow_run",
                   state: "input-available",
                 },
-                { toolCallId: "call-nested-bash", toolName: "bash", state: "input-available" },
               ],
             },
           ],
@@ -8914,7 +9021,6 @@ describe("WorkspaceStore", () => {
           metadata: { historySequence: 2, timestamp: 2 },
         },
         bashOutputEvent(workspaceId, "call-bash-kept", "kept output"),
-        bashOutputEvent(workspaceId, "call-nested-bash", "nested output"),
         bashOutputEvent(workspaceId, "call-bash-deleted", "deleted output"),
         workflowRunAttachedEvent(workspaceId, "call-nested-workflow", run.id, 3, run),
         workflowRunAttachedEvent(workspaceId, "call-workflow-deleted", run.id, 4, run)
@@ -8927,11 +9033,99 @@ describe("WorkspaceStore", () => {
       expect(store.getBashToolLiveOutput(workspaceId, "call-bash-deleted")).toBeNull();
       expect(store.getWorkflowToolLiveRun(workspaceId, "call-workflow-deleted")).toBeNull();
       expect(store.getBashToolLiveOutput(workspaceId, "call-bash-kept")).not.toBeNull();
-      expect(store.getBashToolLiveOutput(workspaceId, "call-nested-bash")).not.toBeNull();
       expect(store.getWorkflowToolLiveRun(workspaceId, "call-nested-workflow")).toEqual({
         runId: run.id,
         run,
       });
+    });
+  });
+
+  describe("parallel-slot-wait events", () => {
+    const slotWaitEvent = (
+      workspaceId: string,
+      toolCallId: string,
+      place: number | null,
+      timestamp: number
+    ): WorkspaceChatMessage => ({
+      type: "parallel-slot-wait",
+      workspaceId,
+      toolCallId,
+      wait: place === null ? null : { place, running: 8, maxParallel: 8 },
+      timestamp,
+    });
+
+    it("shows a waiting task call's latest place until it stops waiting or ends", async () => {
+      const workspaceId = "slot-wait-workspace-1";
+
+      mockChatScript([
+        caughtUpEvent(),
+        Promise.resolve(),
+        slotWaitEvent(workspaceId, "call-moving", 2, 1),
+        slotWaitEvent(workspaceId, "call-moving", 1, 2),
+        slotWaitEvent(workspaceId, "call-started", 3, 3),
+        slotWaitEvent(workspaceId, "call-started", null, 4),
+        slotWaitEvent(workspaceId, "call-ended", 4, 5),
+        toolCallEndEvent(workspaceId, "call-ended", "task", { status: "running", taskId: "t" }),
+      ]);
+
+      createAndAddWorkspace(store, workspaceId);
+      await tick(10);
+
+      expect(store.getTaskToolParallelSlotWait(workspaceId, "call-moving")).toEqual({
+        place: 1,
+        running: 8,
+        maxParallel: 8,
+      });
+      expect(store.getTaskToolParallelSlotWait(workspaceId, "call-started")).toBeNull();
+      expect(store.getTaskToolParallelSlotWait(workspaceId, "call-ended")).toBeNull();
+    });
+
+    // Every replay re-sends the calls still waiting before caught-up, so a reconnect shows their
+    // current place; a call that stopped waiting while disconnected sends nothing.
+    const waitAfterReconnect = async (workspaceId: string, replayed: WorkspaceChatMessage[]) => {
+      const firstSubscription = createReleaseGate();
+      const subscriptions = mockChatReconnectScript((attempt, signal) =>
+        attempt === 1
+          ? [
+              createHistoryMessageEvent("history-1", 1),
+              fullCaughtUpEvent(),
+              Promise.resolve(),
+              streamStartEvent(workspaceId, "msg-slot", {
+                historySequence: 2,
+                startTime: 1_000,
+                model: "claude-3-5-sonnet-20241022",
+              }),
+              slotWaitEvent(workspaceId, "call-wait", 3, 1_001),
+              firstSubscription.wait,
+            ]
+          : [
+              createHistoryMessageEvent("history-1", 1),
+              ...replayed,
+              fullCaughtUpEvent(1, "history-1", { messageId: "msg-slot", lastTimestamp: 1_001 }),
+              Promise.resolve(),
+              () => waitForAbortSignal(signal),
+            ]
+      );
+      createAndAddWorkspace(store, workspaceId);
+      expect(
+        await waitUntil(() => store.getTaskToolParallelSlotWait(workspaceId, "call-wait") !== null)
+      ).toBe(true);
+      firstSubscription.release();
+      expect(await waitUntil(() => subscriptions() === 2)).toBe(true);
+      await tick(10);
+      return store.getTaskToolParallelSlotWait(workspaceId, "call-wait");
+    };
+
+    it("shows the place a replay re-sends", async () => {
+      const workspaceId = "slot-wait-workspace-2";
+      const wait = await waitAfterReconnect(workspaceId, [
+        slotWaitEvent(workspaceId, "call-wait", 1, 1_002),
+      ]);
+      expect(wait?.place).toBe(1);
+    });
+
+    it("drops a wait that a replay no longer re-sends", async () => {
+      expect(await waitAfterReconnect("slot-wait-workspace-3", [])).toBeNull();
     });
   });
 
@@ -8992,6 +9186,21 @@ describe("WorkspaceStore", () => {
       await tick(10);
 
       expect(store.getTaskToolLiveTaskIds(workspaceId, "call-task-2")).toBeNull();
+    });
+
+    it("keeps no live taskId for a spawn through `xum tool`, which no tool-call-end clears", async () => {
+      const workspaceId = "task-created-workspace-bridged";
+
+      mockChatScript([
+        caughtUpEvent(),
+        Promise.resolve(),
+        taskCreatedEvent(workspaceId, "xumtool-spawn", "child-workspace-3", 1),
+      ]);
+
+      createAndAddWorkspace(store, workspaceId);
+      await tick(10);
+
+      expect(store.getTaskToolLiveTaskIds(workspaceId, "xumtool-spawn")).toBeNull();
     });
 
     it("clears stale active stream context when since replay reports a different stream", async () => {
@@ -9709,6 +9918,223 @@ describe("WorkspaceStore", () => {
       expect(store.getWorkspaceLastUserPromptInfo(workspaceId)).toBeNull();
     });
   });
+
+  describe("bridged calls (bash-only)", () => {
+    const workspaceId = "bridge-call-replay";
+    type ChatAttempt = ControllableAsyncIterable<WorkspaceChatMessage>;
+    let attempts: ChatAttempt[];
+    const todos = (content: string) => [{ content, status: "in_progress" as const }];
+
+    beforeEach(() => {
+      attempts = [];
+      mockOnChat.mockImplementation(async function* (_input, options) {
+        const events = createControllableAsyncIterable<WorkspaceChatMessage>();
+        attempts.push(events);
+        options?.signal?.addEventListener("abort", () => events.close(), { once: true });
+        yield* events.iterable;
+      });
+    });
+
+    const attempt = async (ordinal: number): Promise<ChatAttempt> => {
+      if (ordinal === 1) createAndAddWorkspace(store, workspaceId);
+      else attempts[ordinal - 2].close();
+      expect(await waitUntil(() => attempts.length >= ordinal)).toBe(true);
+      return attempts[ordinal - 1];
+    };
+    const push = (events: ChatAttempt, ...messages: WorkspaceChatMessage[]) => {
+      for (const message of messages) events.push(message);
+    };
+
+    const bashRow = (id: string, historySequence: number): WorkspaceChatMessage => ({
+      type: "message",
+      id,
+      role: "assistant",
+      parts: [
+        {
+          type: "dynamic-tool",
+          toolCallId: `${id}-bash`,
+          toolName: "bash",
+          state: "output-available",
+          input: { command: "xum tool todo_write", description: "Plan" },
+          output: { success: true, output: "ok", exitCode: 0, wall_duration_ms: 5 },
+        },
+      ],
+      metadata: { historySequence, timestamp: historySequence },
+    });
+
+    const todoCall = (
+      messageId: string,
+      content: string,
+      options: { replay?: boolean; ended?: boolean } = {}
+    ): WorkspaceChatMessage => ({
+      type: "bridge-call",
+      workspaceId,
+      ...(options.replay === false ? {} : { replay: true }),
+      call: {
+        callId: `xumtool-${messageId}`,
+        messageId,
+        parentToolCallId: `${messageId}-bash`,
+        toolName: "todo_write",
+        input: { todos: todos(content) },
+        ts: 1,
+        processId: null,
+        work: null,
+        result:
+          options.ended === false
+            ? null
+            : { output: { success: true, count: 1 }, ui_only: null, ok: true, ts: 2 },
+      },
+    });
+
+    const bridgedNames = (messageId: string) => {
+      const row = store
+        .getWorkspaceState(workspaceId)
+        .messages.find(
+          (message) => message.type === "tool" && message.toolCallId === `${messageId}-bash`
+        );
+      return row?.type === "tool"
+        ? (row.nestedCalls ?? []).map((call) => [call.toolName, call.state])
+        : null;
+    };
+    const caughtUp = () => store.getWorkspaceState(workspaceId).isTranscriptCaughtUp;
+
+    it("applies a replay's side-log records before its rows: the card lists them and the todo panel shows them", async () => {
+      const events = await attempt(1);
+      push(events, bashRow("a1", 1), todoCall("a1", "Write the plan"), fullCaughtUpEvent(1, "a1"));
+      expect(await waitUntil(caughtUp)).toBe(true);
+
+      expect(bridgedNames("a1")).toEqual([["todo_write", "output-available"]]);
+      expect(store.getAggregator(workspaceId)!.getCurrentTodos()).toEqual(todos("Write the plan"));
+    });
+
+    it("a since reconnect keeps the records of older rows and lists a record sent twice once", async () => {
+      const first = await attempt(1);
+      push(
+        first,
+        bashRow("a1", 1),
+        bashRow("a2", 2),
+        todoCall("a1", "first"),
+        todoCall("a2", "second"),
+        fullCaughtUpEvent(2, "a2")
+      );
+      expect(await waitUntil(caughtUp)).toBe(true);
+
+      const since = await attempt(2);
+      // The live start of a2's call, buffered behind the replay, arrives after its replayed end.
+      push(
+        since,
+        bashRow("a2", 2),
+        todoCall("a2", "second"),
+        todoCall("a2", "second", { replay: false, ended: false }),
+        sinceCaughtUpEvent(2, "a2")
+      );
+      expect(await waitUntil(caughtUp)).toBe(true);
+
+      expect(bridgedNames("a1")).toEqual([["todo_write", "output-available"]]);
+      expect(bridgedNames("a2")).toEqual([["todo_write", "output-available"]]);
+      expect(store.getAggregator(workspaceId)!.getCurrentTodos()).toEqual(todos("second"));
+    });
+
+    // A streaming message is no history row, so its records apply after the replay's stream
+    // events: a reload mid-turn keeps what the turn's bridged calls wrote, as flat mode does.
+    it("a reload during a bash-only turn keeps what its bridged calls wrote, through stream-end", async () => {
+      const bashInput = { command: "xum tool todo_write", description: "Plan" };
+      const bashResult = { success: true, output: "ok", exitCode: 0, wall_duration_ms: 5 };
+      const events = await attempt(1);
+      push(
+        events,
+        streamStartEvent(workspaceId, "s1", { replay: true }),
+        {
+          type: "tool-call-start",
+          workspaceId,
+          messageId: "s1",
+          toolCallId: "s1-bash",
+          toolName: "bash",
+          args: bashInput,
+          tokens: 1,
+          timestamp: 2,
+          replay: true,
+        },
+        todoCall("s1", "bridged plan"),
+        fullCaughtUpEvent(0, "none", { messageId: "s1", lastTimestamp: 3 })
+      );
+      expect(await waitUntil(caughtUp)).toBe(true);
+      expect(bridgedNames("s1")).toEqual([["todo_write", "output-available"]]);
+      expect(store.getAggregator(workspaceId)!.getCurrentTodos()).toEqual(todos("bridged plan"));
+
+      push(
+        events,
+        {
+          type: "tool-call-end",
+          workspaceId,
+          messageId: "s1",
+          toolCallId: "s1-bash",
+          toolName: "bash",
+          result: bashResult,
+          timestamp: 4,
+        },
+        streamEndEvent(workspaceId, "s1", {
+          parts: [
+            {
+              type: "dynamic-tool",
+              toolCallId: "s1-bash",
+              toolName: "bash",
+              state: "output-available",
+              input: bashInput,
+              output: bashResult,
+            },
+          ],
+        })
+      );
+      expect(
+        await waitUntil(() => store.getWorkspaceState(workspaceId).canInterrupt === false)
+      ).toBe(true);
+      expect(store.getAggregator(workspaceId)!.getCurrentTodos()).toEqual(todos("bridged plan"));
+    });
+
+    // An older page brings the records of its rows: its bash cards list their calls too, and
+    // like any older page it changes no derived state.
+    it("an older page's bash cards list their calls; the todo panel keeps the newer list", async () => {
+      const events = await attempt(1);
+      push(
+        events,
+        bashRow("a2", 2),
+        todoCall("a2", "newer"),
+        caughtUpEvent({
+          replay: "full",
+          hasOlderHistory: true,
+          cursor: { history: { messageId: "a2", historySequence: 2 } },
+        })
+      );
+      expect(await waitUntil(caughtUp)).toBe(true);
+      const older = todoCall("a1", "older") as Extract<
+        WorkspaceChatMessage,
+        { type: "bridge-call" }
+      >;
+      mockHistoryLoadMore.mockResolvedValueOnce({
+        messages: [bashRow("a1", 1)],
+        bridgeCalls: [older.call],
+        nextCursor: null,
+        hasOlder: false,
+      } as never);
+
+      expect(await store.loadOlderHistory(workspaceId)).toBe("loaded");
+
+      expect(bridgedNames("a1")).toEqual([["todo_write", "output-available"]]);
+      expect(store.getAggregator(workspaceId)!.getCurrentTodos()).toEqual(todos("newer"));
+    });
+
+    it("a live record after caught-up updates the card and the todo panel", async () => {
+      const events = await attempt(1);
+      push(events, bashRow("a1", 1), fullCaughtUpEvent(1, "a1"));
+      expect(await waitUntil(caughtUp)).toBe(true);
+      expect(bridgedNames("a1")).toEqual([]);
+
+      push(events, todoCall("a1", "live", { replay: false }));
+      expect(await waitUntil(() => bridgedNames("a1")?.length === 1)).toBe(true);
+      expect(store.getAggregator(workspaceId)!.getCurrentTodos()).toEqual(todos("live"));
+    });
+  });
 });
 
 describe("areActivityGoalsEqual", () => {
@@ -9750,43 +10176,6 @@ describe("areActivityGoalsEqual", () => {
     expect(
       areActivityGoalsEqual(goal, { ...goal, startedAtMs: 2, completionSummary: "done" })
     ).toBe(true);
-  });
-});
-
-describe("findRenderedRefineProposalHash", () => {
-  const HASH = "a".repeat(64);
-  const CREATED_AT = "2024-01-01T00:00:00.000Z";
-  const proposalRow = () =>
-    createMuxMessage("refine-1", "assistant", "Staged 2 edits", {
-      timestamp: 1,
-      historySequence: 1,
-      muxMetadata: { type: "refine-summary", stagedSetHash: HASH },
-    });
-  const assistantFiller = (count: number, startSeq: number) =>
-    Array.from({ length: count }, (_, i) =>
-      createMuxMessage(`filler-${i}`, "assistant", `row ${i}`, {
-        timestamp: startSeq + i,
-        historySequence: startSeq + i,
-      })
-    );
-
-  it("returns the newest rendered proposal hash", () => {
-    const aggregator = new StreamingMessageAggregator(CREATED_AT);
-    aggregator.loadHistoricalMessages([proposalRow(), ...assistantFiller(3, 2)], false);
-    expect(findRenderedRefineProposalHash(aggregator)).toBe(HASH);
-  });
-
-  it("ignores a proposal row hidden by the display cap until Load all reveals it (r68)", () => {
-    // A staged proposal (e.g. from a foreign backend) buried behind enough
-    // later chat falls out of the rendered window: approving it would apply
-    // edits this user never saw, so the scan must not surface its hash from
-    // internal history.
-    const aggregator = new StreamingMessageAggregator(CREATED_AT);
-    aggregator.loadHistoricalMessages([proposalRow(), ...assistantFiller(200, 2)], false);
-    expect(findRenderedRefineProposalHash(aggregator)).toBeNull();
-    // "Load all" disables the cap: the proposal is now actually rendered.
-    aggregator.setShowAllMessages(true);
-    expect(findRenderedRefineProposalHash(aggregator)).toBe(HASH);
   });
 });
 

@@ -21,6 +21,7 @@ import { Err, Ok, type Result } from "@/common/types/result";
 import type { SendMessageError } from "@/common/types/errors";
 import { WORKSPACE_STOP_IN_PROGRESS_SEND_BLOCKED_MESSAGE } from "@/constants/agentMessaging";
 import { createMuxMessage } from "@/common/types/message";
+import { getAuthenticAgentPeerPayload } from "@/common/utils/agentMessageEnvelope";
 import type { Config } from "@/node/config";
 import type { InitStateManager } from "@/node/services/initStateManager";
 import { UnsanitizedTaskCheckoutError } from "@/node/services/unsanitizedTaskCheckout";
@@ -738,6 +739,17 @@ describe("task launch races", () => {
       return { s, sent };
     }
 
+    /** The agent message a reawakening prompt names: its payload row in the child's history. */
+    async function namedAgentMessage(
+      s: Awaited<ReturnType<typeof setUp>>,
+      prompt: string | undefined
+    ): Promise<string | undefined> {
+      const history = await s.historyService.getHistoryFromLatestBoundary(CHILD);
+      assert(history.success);
+      const payload = history.data.find((row) => prompt?.includes(row.id) === true);
+      return payload == null ? undefined : getAuthenticAgentPeerPayload(payload)?.envelope.message;
+    }
+
     async function reawaken(
       s: Awaited<ReturnType<typeof setUp>>,
       sent: string[],
@@ -776,7 +788,7 @@ describe("task launch races", () => {
         .calls[0]?.[3] as SendMessageInternalOptions | undefined;
       expect(launchInternal?.skipOnSendCompaction).toBe(true);
       expect(sent.length).toBe(2);
-      expect(sent[1]).toContain("Keep going");
+      expect(await namedAgentMessage(s, sent[1])).toBe("Keep going");
       expect(findWorkspaceInConfig(s.config, CHILD)?.taskPrompt).toBeUndefined();
     });
 
@@ -965,7 +977,7 @@ describe("task launch races", () => {
 
         expect(second).toMatchObject({ success: true });
         expect(sent.length).toBe(3);
-        expect(sent[2]).toContain("Again");
+        expect(await namedAgentMessage(s, sent[2])).toBe("Again");
         if (otherBackend !== "none") {
           // The brief stays and is sent again: never lost.
           expect(sent[2]).toContain(BRIEF);

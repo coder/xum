@@ -8,8 +8,6 @@ export const EXPERIMENTS_WRITE_TIMEOUT_MS = 10_000;
  */
 
 export const EXPERIMENT_IDS = {
-  PROGRAMMATIC_TOOL_CALLING: "programmatic-tool-calling",
-  RLM: "rlm-mode",
   CONFIGURABLE_BIND_URL: "configurable-bind-url",
   MULTI_PROJECT_WORKSPACES: "multi-project-workspaces",
   AGENT_BROWSER: "agent-browser",
@@ -27,6 +25,9 @@ export const EXPERIMENT_IDS = {
   AUTO_MODEL_ROUTING: "auto-model-routing",
   SESSION_TAPES: "sessionTapes",
   PERF_FLIGHT_RECORDER: "perfFlightRecorder",
+  RELAXED_SESSION_DURABILITY: "relaxedSessionDurability",
+  BASH_ONLY: "bash-only",
+  WORK_BUDGET: "work-budget",
 } as const;
 
 export type ExperimentId = (typeof EXPERIMENT_IDS)[keyof typeof EXPERIMENT_IDS];
@@ -42,6 +43,8 @@ export const PROMOTED_EXPERIMENT_IDS: ReadonlySet<string> = new Set([
   "dynamic-workflows",
   "memory-hot-set", // Retired; accepted only for CLI compatibility.
   "memory-intuition", // Retired; accepted only for CLI compatibility.
+  "programmatic-tool-calling", // Retired; accepted only for CLI compatibility.
+  "rlm-mode", // Retired; accepted only for CLI compatibility.
   "timeline",
   "tool-search",
   "workspace-heartbeats",
@@ -74,7 +77,7 @@ export const EXPERIMENTS: Record<ExperimentId, ExperimentDefinition> = {
     id: EXPERIMENT_IDS.TOKEN_BUDGET,
     name: "Token-budget context windows",
     description:
-      "Start fresh context windows instead of automatic summaries, with session_history for retrieval and a /memories/session/ checkpoint. Requires Agent Memory and session_history; continuous compaction and RLM take precedence.",
+      "Start fresh context windows instead of automatic summaries, with session_history for retrieval and a /memories/session/ checkpoint. Requires Agent Memory and session_history; continuous compaction takes precedence.",
     enabledByDefault: false,
     // Configured together with Continuous Compaction in Settings → General.
     showInSettings: false,
@@ -85,25 +88,6 @@ export const EXPERIMENTS: Record<ExperimentId, ExperimentDefinition> = {
     description: "Compact older context between turns while preserving recent messages verbatim",
     enabledByDefault: false,
     showInSettings: false,
-  },
-  [EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING]: {
-    id: EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING,
-    name: "Programmatic Tool Calling",
-    description:
-      "Replace the standard toolset with a sandboxed code_execution tool; bridged tools are called as xum.<tool>(...) from JS",
-    enabledByDefault: false,
-    showInSettings: true,
-  },
-  // Sub-experiment of Programmatic Tool Calling (flat flag, gated on the PTC
-  // parent at call sites; Settings nests it under the PTC toggle). Without a
-  // PTC flag the option is inert: code_execution is never assembled.
-  [EXPERIMENT_IDS.RLM]: {
-    id: EXPERIMENT_IDS.RLM,
-    name: "RLM Mode",
-    description:
-      "Kernel-first exclusive toolset: code_execution becomes the primary tool, backed by a persistent sandbox kernel (vars survive across calls/turns, bulk file loads, result handles, fire-and-forget sub-agents). Requires Programmatic Tool Calling.",
-    enabledByDefault: false,
-    showInSettings: true,
   },
   [EXPERIMENT_IDS.CONFIGURABLE_BIND_URL]: {
     id: EXPERIMENT_IDS.CONFIGURABLE_BIND_URL,
@@ -232,6 +216,32 @@ export const EXPERIMENTS: Record<ExperimentId, ExperimentDefinition> = {
     enabledByDefault: false,
     showInSettings: true,
   },
+  [EXPERIMENT_IDS.RELAXED_SESSION_DURABILITY]: {
+    id: EXPERIMENT_IDS.RELAXED_SESSION_DURABILITY,
+    name: "Relaxed session durability",
+    description:
+      "Stop forcing chat history and other session files to disk (fsync) after each write, and leave flushing to the operating system. On a file system with slow fsync (ZFS, network or busy disks) this keeps the backend from pausing on every message you send. If the machine running the Xum backend crashes or loses power, the last few seconds of chat may be lost; quitting Xum normally loses nothing. Applies at once",
+    enabledByDefault: false,
+    showInSettings: true,
+  },
+  // Windows has no `xum tool` bridge: its bash needs PATH translation the shim does not do.
+  [EXPERIMENT_IDS.BASH_ONLY]: {
+    id: EXPERIMENT_IDS.BASH_ONLY,
+    name: "Bash-only mode",
+    description:
+      "The model's tools are bash and attach_file, without the provider's web search; every other Xum tool and MCP server is a `xum tool` command it runs from bash. Applies to local and worktree workspaces with the agent sandbox off; other chats keep the full toolset. A Xum server not started as the desktop app or the `xum` command, such as the Docker image, keeps the full toolset in every chat. Plan agents cannot be picked in a bash-only chat.",
+    enabledByDefault: false,
+    platformRestriction: ["darwin", "linux"],
+    showInSettings: true,
+  },
+  [EXPERIMENT_IDS.WORK_BUDGET]: {
+    id: EXPERIMENT_IDS.WORK_BUDGET,
+    name: "Work budget",
+    description:
+      "When you state a spending or time limit, such as 'spend about $5 and an hour on this', the agent records it with the set_budget tool and sees what is left on its tool results, so it can pace its work. Sub-agent spend counts too, but not workspaces that a bash-only agent starts with `xum run`. The budget only informs the agent: nothing stops when it is used up. An open chat gets it from its next context window.",
+    enabledByDefault: false,
+    showInSettings: true,
+  },
 };
 
 function getPlatformDisplayName(platform: NodeJS.Platform): string {
@@ -253,6 +263,57 @@ function getPlatformDisplayName(platform: NodeJS.Platform): string {
  */
 export function isTokenBudgetActive(isEnabled: (id: ExperimentId) => boolean): boolean {
   return isEnabled(EXPERIMENT_IDS.TOKEN_BUDGET) && isEnabled(EXPERIMENT_IDS.MEMORY);
+}
+
+export function enabledExperimentSet(
+  isEnabled: (id: ExperimentId) => boolean
+): ReadonlySet<ExperimentId> {
+  return new Set(Object.values(EXPERIMENT_IDS).filter((id) => isEnabled(id)));
+}
+
+/**
+ * How a Settings toggle reaches a chat that is already open. An open chat keeps the experiment
+ * set its context window started with, so the system prompt and tools stay the same and Anthropic
+ * keeps the window's replayed thinking blocks. A "revocable" experiment grants the agent access
+ * (notes, code execution, a browser or desktop, other agents, other models, more files), so
+ * turning it off must take effect on the next turn, which accepts a changed prefix. Turning one on
+ * waits for the next window. A "live" experiment is a mode the user switches to change the tools
+ * on purpose, and the agent picker reads its live flag, so both directions apply on the next turn.
+ */
+export const EXPERIMENT_WINDOW_POLICY: Record<ExperimentId, "frozen" | "revocable" | "live"> = {
+  [EXPERIMENT_IDS.CONFIGURABLE_BIND_URL]: "frozen",
+  [EXPERIMENT_IDS.MULTI_PROJECT_WORKSPACES]: "revocable",
+  [EXPERIMENT_IDS.AGENT_BROWSER]: "revocable",
+  [EXPERIMENT_IDS.PORTABLE_DESKTOP]: "revocable",
+  [EXPERIMENT_IDS.MEMORY]: "revocable",
+  [EXPERIMENT_IDS.MEMORY_CONSOLIDATION]: "revocable",
+  [EXPERIMENT_IDS.CLAUDE_SKILLS_COMPAT]: "revocable",
+  [EXPERIMENT_IDS.SKILL_DYNAMIC_CONTEXT]: "revocable",
+  [EXPERIMENT_IDS.ARTIFACTS]: "revocable",
+  [EXPERIMENT_IDS.ARTIFACTS_AGENT_INTERFACE]: "revocable",
+  [EXPERIMENT_IDS.ARTIFACTS_STATUS_PAGE_AGENT]: "revocable",
+  [EXPERIMENT_IDS.MCP_APPS]: "revocable",
+  [EXPERIMENT_IDS.CONTINUOUS_COMPACTION]: "frozen",
+  [EXPERIMENT_IDS.TOKEN_BUDGET]: "frozen",
+  [EXPERIMENT_IDS.AUTO_MODEL_ROUTING]: "revocable",
+  [EXPERIMENT_IDS.SESSION_TAPES]: "frozen",
+  [EXPERIMENT_IDS.PERF_FLIGHT_RECORDER]: "frozen",
+  [EXPERIMENT_IDS.RELAXED_SESSION_DURABILITY]: "live",
+  [EXPERIMENT_IDS.BASH_ONLY]: "live",
+  [EXPERIMENT_IDS.WORK_BUDGET]: "frozen",
+};
+
+/** A chat's experiments: its window's set, with EXPERIMENT_WINDOW_POLICY applied to the live flags. */
+export function effectiveWindowExperiments(
+  windowSet: ReadonlySet<ExperimentId>,
+  isLiveEnabled: (id: ExperimentId) => boolean
+): ReadonlySet<ExperimentId> {
+  const enabled: Record<"frozen" | "revocable" | "live", (id: ExperimentId) => boolean> = {
+    frozen: (id) => windowSet.has(id),
+    revocable: (id) => windowSet.has(id) && isLiveEnabled(id),
+    live: (id) => isLiveEnabled(id),
+  };
+  return enabledExperimentSet((id) => enabled[EXPERIMENT_WINDOW_POLICY[id]](id));
 }
 
 export function isExperimentSupportedOnPlatform(

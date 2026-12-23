@@ -23,7 +23,8 @@ import { Config, type ProjectConfig } from "@/node/config";
 import { resolvesToFilesystemRoot, PROJECT_AT_FILESYSTEM_ROOT_ERROR } from "@/node/utils/pathUtils";
 import { isProjectTrusted } from "@/node/utils/projectTrust";
 import { getParseOptions } from "./argv";
-import { exitAfterStdoutFlush } from "./processExit";
+import { exitAfterStdoutFlush, trackStdioWrites } from "./processExit";
+import { realpathKeepingBackslash } from "@/node/utils/fs";
 
 const execFileAsync = promisify(execFile);
 
@@ -144,7 +145,7 @@ async function isRegisteredWorktreeOf(mainRepoDir: string, projectDir: string): 
 // fall back to plain resolution when a listed path no longer exists on disk.
 async function realpathOrResolve(target: string): Promise<string> {
   try {
-    return await fs.realpath(target);
+    return await realpathKeepingBackslash(target);
   } catch {
     return path.resolve(target);
   }
@@ -330,6 +331,7 @@ export async function main(): Promise<number> {
 }
 
 if (require.main === module) {
+  trackStdioWrites();
   main()
     .then(exitAfterStdoutFlush)
     .catch((error: unknown) => {

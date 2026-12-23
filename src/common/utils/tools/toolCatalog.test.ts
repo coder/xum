@@ -27,6 +27,7 @@ import {
   type ToolCatalogOverviewMemo,
   type ToolSearchStreamState,
 } from "@/common/utils/tools/toolCatalog";
+import { getAvailableTools } from "@/common/utils/tools/toolDefinitions";
 
 /** Minimal Tool stand-in: the catalog only reads description + inputSchema. */
 function fakeTool(description?: string, jsonSchema?: unknown): Tool {
@@ -648,21 +649,9 @@ describe("prepareToolSearch (post-policy gate)", () => {
     expect(Object.keys(result.tools)).not.toContain("tool_catalog_search");
   });
 
-  test("PTC enabled: deactivates, tool_catalog_search removed, MCP tools untouched", () => {
-    // Non-exclusive PTC embeds/exposes MCP tools through code_execution's
-    // bridge, bypassing activeTools scoping — deferral must deactivate.
-    const tools = baseTools();
-    tools.code_execution = fakeTool("Run JS against bridged tools");
-    const result = prepareToolSearch({ tools, mcpToolNames: MCP_NAMES, ptcEnabled: true });
-    expect(result.state).toBeUndefined();
-    expect(Object.keys(result.tools)).not.toContain("tool_catalog_search");
-    expect(Object.keys(result.tools)).toContain("code_execution");
-    expect(Object.keys(result.tools)).toContain("slack_send_message");
-  });
-
-  test("MCP tool named code_execution without PTC: defers normally", () => {
-    // An MCP server/tool pair can normalize to code_execution; without the
-    // PTC flag it is just another MCP tool and must not disable deferral.
+  test("MCP tool named code_execution defers normally", () => {
+    // An MCP server/tool pair can normalize to code_execution; it is just
+    // another MCP tool and must not disable deferral.
     const tools = baseTools();
     tools.code_execution = mcpTool("MCP tool that happens to be named code_execution");
     const result = prepareToolSearch({
@@ -769,16 +758,91 @@ describe("prepareToolSearch native mode (Anthropic prompt caching)", () => {
     expect(prepare(NATIVE_TOOL_SEARCH_MIN_DEFERRED_CHARS).state?.native).toBe(true);
     expect(prepare(NATIVE_TOOL_SEARCH_MIN_DEFERRED_CHARS - 1).state).toBeUndefined();
   });
+});
 
-  test("PTC keeps deferral off even with prompt caching", () => {
-    const result = prepareToolSearch({
-      tools: nativeTools(),
+describe("built-in deferral (native mode only)", () => {
+  // Every built-in a flat Opus turn can get, with the search tool and no MCP tools.
+  function builtInTools(): Record<string, Tool> {
+    const names = getAvailableTools("anthropic:claude-opus-5-5", {
+      enableAgentReport: true,
+      enableDynamicWorkflows: true,
+      enableToolSearch: true,
+    });
+    return Object.fromEntries(names.map((name) => [name, fakeTool(`The ${name} tool`)]));
+  }
+  // Each is used in most sessions, so a search for it would cost more than deferral saves.
+  const CORE_TOOLS = [
+    "bash",
+    "file_read",
+    "file_edit_replace_string",
+    "file_edit_insert",
+    "todo_write",
+    "todo_read",
+    "attach_file",
+    "agent_skill_read",
+    "task",
+    "task_await",
+    "task_send_message",
+    "notify",
+    "propose_plan",
+  ];
+
+  test("defers rarely used built-ins, keeps the core tools loaded and names each deferred one", () => {
+    const tools = builtInTools();
+    const result = prepareToolSearch({ tools, mcpToolNames: [], promptCacheActive: true });
+    expect(result.state?.native).toBe(true);
+    const deferred = deferLoadingNames(result.tools);
+    expect(deferred).toContain("models_list");
+    expect(deferred).toContain("ask_user_question");
+    expect(CORE_TOOLS.filter((name) => deferred.includes(name))).toEqual([]);
+    expect(CORE_TOOLS.every((name) => name in result.tools)).toBe(true);
+    // The overview is how the model learns a deferred tool exists: none may be elided.
+    const description = String(result.tools[TOOL_SEARCH_TOOL_NAME].description);
+    expect(description).not.toContain("and more");
+    expect(deferred.filter((name) => !description.includes(name))).toEqual([]);
+  });
+
+  test("scoped tool search never defers built-ins", () => {
+    const tools = builtInTools();
+    const result = prepareToolSearch({ tools, mcpToolNames: [] });
+    expect(result.state).toBeUndefined();
+    expect(Object.keys(result.tools)).toEqual(
+      Object.keys(tools).filter((name) => name !== TOOL_SEARCH_TOOL_NAME)
+    );
+    expect(deferLoadingNames(result.tools)).toEqual([]);
+  });
+
+  test("small MCP catalogs stay loaded while built-ins defer; large ones defer too", () => {
+    const models_list = fakeTool("List models");
+    const tools: Record<string, Tool> = { ...baseTools(), models_list };
+    const small = prepareToolSearch({ tools, mcpToolNames: MCP_NAMES, promptCacheActive: true });
+    expect(deferLoadingNames(small.tools)).toEqual(["models_list"]);
+    expect(small.tools.slack_send_message).toBe(tools.slack_send_message);
+
+    const large = prepareToolSearch({
+      tools: { ...nativeTools(), models_list },
       mcpToolNames: MCP_NAMES,
       promptCacheActive: true,
-      ptcEnabled: true,
     });
-    expect(result.state).toBeUndefined();
-    expect(deferLoadingNames(result.tools)).toEqual([]);
+    expect(deferLoadingNames(large.tools)).toEqual([...MCP_NAMES, "models_list"]);
+  });
+
+  test("a search for a deferred built-in references it", () => {
+    const { state } = prepareToolSearch({
+      tools: builtInTools(),
+      mcpToolNames: [],
+      promptCacheActive: true,
+    });
+    const resolved = resolveToolSearchQuery(state!.catalog, "models_list", null);
+    expect(buildToolSearchModelOutput(resolved, state!.deferredToolNames)).toEqual({
+      type: "content",
+      value: [
+        {
+          type: "custom",
+          providerOptions: { anthropic: { type: "tool-reference", toolName: "models_list" } },
+        },
+      ],
+    });
   });
 });
 

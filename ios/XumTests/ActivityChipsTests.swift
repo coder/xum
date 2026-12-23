@@ -38,6 +38,20 @@ struct TodoLineTests {
 }
 
 struct SubAgentTrayTests {
+    @Test func aCreatedWorkspaceAndItsSubAgentsJoinTheCreatorsTray() {
+        let all = [
+            ws("C", parent: nil, ["creatorWorkspaceId": "P"]),
+            ws("CS", parent: "C", ["creatorWorkspaceId": "C", "taskStatus": "running"]),
+            ws("U", parent: nil),
+        ]
+        let tray = SubAgentTray(workspaces: all, parentId: "P", activity: ["C": activity(["streaming": true])])
+        #expect(tray.subAgents.map(\.workspace.id) == ["C", "CS"])
+        // It has no task status: its live turn reads as running, an idle one as inactive.
+        #expect(tray.status(all[0]) == .running)
+        let idle = SubAgentTray(workspaces: all, parentId: "P", activity: [:])
+        #expect(idle.status(all[0]) == .inactive)
+    }
+
     @Test func descendantsSplitIntoSubAgentsAndWorkflowRuns() {
         let all = [
             ws("A", parent: "P", ["taskStatus": "running"]),
@@ -148,6 +162,65 @@ struct BackgroundBashTests {
     }
 }
 
+private func watcher(_ name: String, _ extra: [String: JSONValue] = [:]) -> Watcher {
+    var o: [String: JSONValue] = ["name": .string(name), "running": false, "failures": 0]
+    for (k, v) in extra { o[k] = v }
+    return Watcher(json: .object(o))!
+}
+
+struct WatcherTests {
+    /// A WatcherListItem as the server sends it: optional keys absent, ISO times with or without
+    /// fractional seconds.
+    @Test func aServerRowDecodes() throws {
+        let row: JSONValue = [
+            "name": "ci", "taskId": "watch:ci", "processId": "ci", "createdAt": "2026-12-08T09:00:00.000Z",
+            "running": true, "failures": 2, "nextRunAt": "2026-12-09T10:10:00.000Z", "expiresAt": "2026-12-09T09:56:00Z",
+        ]
+        let w = try #require(Watcher(json: row))
+        #expect(w.name == "ci" && w.running && w.failures == 2)
+        #expect(w.nextRunAt == (try Date("2026-12-09T10:10:00Z", strategy: .iso8601)))
+        #expect(w.expiresAt == (try Date("2026-12-09T09:56:00Z", strategy: .iso8601)))
+        let kept = try #require(Watcher(json: ["name": "k", "running": false, "failures": 0]))
+        #expect(kept.nextRunAt == nil && kept.expiresAt == nil)
+        #expect(Watcher(json: ["running": true]) == nil)
+    }
+
+    @Test func aRunOutranksPastFailures() {
+        #expect(watcher("a", ["failures": 1, "running": true]).badge == .running)
+        #expect(watcher("a", ["failures": 1]).badge == .backoff)
+        #expect(watcher("a").badge == .waiting)
+    }
+
+    @Test func pendingCleanupOutranksALiveRunAndItsOldSchedule() {
+        let live = watcher("ci", ["running": true, "stopping": true])
+        let exited = watcher("ci", ["stopping": true, "failures": 1, "nextRunAt": "2026-12-09T10:10:00Z"])
+        #expect(live.badge == .stopping)
+        #expect(exited.badge == .stopping)
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        #expect(exited.detail(now: now) == live.detail(now: now))
+    }
+
+    @Test func theDetailShowsTheNextRunOnlyBetweenRuns() {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        let iso = { (s: Double) in JSONValue.string(XumTimestamp.string(now.addingTimeInterval(s))) }
+        let waiting = watcher("s", ["nextRunAt": iso(240), "failures": 2, "expiresAt": iso(6 * 3600)])
+        #expect(waiting.detail(now: now) == "next run in 4m · failed 2 times · expires in 6h")
+        let running = watcher("s", ["nextRunAt": iso(240), "failures": 2, "running": true])
+        #expect(running.detail(now: now) == "failed 2 times · no expiry")
+        // An expiry already past reads as zero rather than negative.
+        #expect(watcher("k", ["expiresAt": iso(-10)]).detail(now: now) == "expires in 0ms")
+    }
+
+    @Test func anOverdueRunIsDueNowAndALongExpiryReadsInDays() {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        let iso = { (s: Double) in JSONValue.string(XumTimestamp.string(now.addingTimeInterval(s))) }
+        let overdue = watcher("s", ["nextRunAt": iso(-1), "failures": 1, "expiresAt": iso(168 * 3600)])
+        #expect(overdue.detail(now: now) == "next run due now · failed 1 time · expires in 7d")
+        #expect(watcher("k", ["expiresAt": iso(47 * 3600)]).detail(now: now) == "expires in 47h")
+        #expect(watcher("k", ["expiresAt": iso(168 * 3600 - 60)]).detail(now: now) == "expires in 6d")
+    }
+}
+
 struct ChatInstructionsAndOverflowTests {
     @Test func onlyEnabledNonBlankInstructionsShow() {
         #expect(ChatInstructions(content: "Be terse", enabled: true).isActive)
@@ -192,6 +265,37 @@ struct ActivityLineStoreTests {
         #expect(s.terminating == ["p1"])
         s.apply(["processes": [["id": "p1", "pid": 1, "script": "x", "startTime": 0, "status": "killed"]], "foregroundToolCallIds": []])
         #expect(s.terminating.isEmpty)
+    }
+
+    @Test func stoppingAWatcherDimsItUntilTheListDropsIt() async {
+        let calls = Calls()
+        let s = store(calls)
+        s.applyWatchers(["watchers": [["name": "ci"], ["name": "logs"]]])
+        await s.stopWatcher("ci")
+        await s.stopWatcher("ci")
+        await s.stopWatcher("gone")
+        #expect(calls.made.map(\.0) == ["workspace/watchers/stop"])
+        #expect(calls.made.first?.1 == ["workspaceId": "ws", "name": "ci"])
+        // A list sent before the stop landed keeps the row dimmed.
+        s.applyWatchers(["watchers": [["name": "ci"], ["name": "logs"]]])
+        #expect(s.stoppingWatchers == ["ci"])
+        s.applyWatchers(["watchers": [["name": "logs"]]])
+        #expect(s.watchers.map(\.name) == ["logs"] && s.stoppingWatchers.isEmpty)
+    }
+
+    @Test func aRefusedStopShowsTheServersReasonAndFreesTheRow() async {
+        let calls = Calls()
+        calls.fail = ["workspace/watchers/stop"]
+        let s = store(calls)
+        s.applyWatchers(["watchers": [["name": "ci", "running": true, "stopping": true]]])
+        await s.stopWatcher("ci")
+        #expect(s.stoppingWatchers.isEmpty)
+        #expect(s.watcherErrors["ci"]?.contains("nope") == true)
+        #expect(s.lastError == nil)
+        calls.fail = []
+        await s.stopWatcher("ci")
+        #expect(calls.made.count == 2)
+        #expect(s.watcherErrors.isEmpty)
     }
 
     @Test func aRefusedTerminateLetsTheRowTryAgain() async {
@@ -284,11 +388,51 @@ struct ActivityLineLayoutTests {
     /// The stack's spacing is then the whole gap between the chips and the composer, the same
     /// gap the composer keeps above the keyboard (#8249).
     @Test func theLineIsAsTallAsItsChips() {
-        let state = ActivityLineState(todos: [TodoItem(content: "Run the drift report", status: "in_progress")],
-                                      tray: SubAgentTray(workspaces: [], parentId: "P", activity: [:]),
-                                      bashes: [proc("p1")], instructions: nil)
-        let line = ActivityLine(state: state, open: .constant(nil)).environment(\.dynamicTypeSize, .large)
-        let size = UIHostingController(rootView: line).sizeThatFits(in: CGSize(width: 390, height: CGFloat.infinity))
-        #expect(size.height == ComposerMetrics.chipHeight)
+        let pr = PRBadgeEntry(url: "https://github.com/coder/xum/pull/123456", owner: "coder", repo: "xum",
+                              number: 123456, status: nil, loading: false, error: nil)
+        var state = ActivityLineState(todos: [], tray: SubAgentTray(workspaces: [], parentId: "P", activity: [:]),
+                                      bashes: [], watchers: [], instructions: nil)
+        let width: CGFloat = 351
+        func size(_ entry: PRBadgeEntry?, type: DynamicTypeSize = .large) -> CGSize {
+            let line = ActivityLine(state: state, open: .constant(nil), pr: entry)
+                .environment(\.dynamicTypeSize, type)
+                .environment(\.horizontalSizeClass, .compact)
+            return UIHostingController(rootView: line).sizeThatFits(in: CGSize(width: width, height: .infinity))
+        }
+        #expect(size(nil).height == 0)
+        #expect(size(pr).height == ComposerMetrics.chipHeight)
+        state.todos = [TodoItem(content: String(repeating: "A long step ", count: 20), status: "in_progress")]
+        state.tray = SubAgentTray(workspaces: [ws("A", parent: "P", ["taskStatus": "running"])], parentId: "P", activity: [:])
+        state.bashes = [proc("p1")]
+        state.watchers = [watcher("ci")]
+        state.instructions = ChatInstructions(content: "Keep it brief", enabled: true)
+        #expect(size(nil).height == ComposerMetrics.chipHeight)
+        #expect(size(pr).height == ComposerMetrics.chipHeight)
+        #expect(size(pr).width <= width)
+        #expect(size(pr, type: .accessibility5).width <= width)
+    }
+
+    /// IPAD-06: on regular width the TODO chip hugs its text instead of stretching into the pane;
+    /// compact keeps the phone's stretch-and-truncate fit.
+    @Test func theTodoChipHugsItsTextOnRegularWidth() {
+        let done = (0..<3).map { TodoItem(content: "Step \($0)", status: "completed") }
+        func chipWidth(sizeClass: UserInterfaceSizeClass, todos: [TodoItem]) -> CGFloat {
+            let chip = TodoChipLabel(todos: todos, isPresented: false)
+                .environment(\.dynamicTypeSize, .large)
+                .environment(\.horizontalSizeClass, sizeClass)
+            return UIHostingController(rootView: chip)
+                .sizeThatFits(in: CGSize(width: XumMetrics.readableWidth, height: .infinity)).width
+        }
+        #expect(chipWidth(sizeClass: .regular, todos: done) < 160)
+        let long = TodoItem(content: String(repeating: "Review changes ", count: 30), status: "in_progress")
+        #expect(chipWidth(sizeClass: .regular, todos: [long]) == 320)
+        #expect(chipWidth(sizeClass: .compact, todos: done) == XumMetrics.readableWidth)
+    }
+
+    @Test func theWatchersChipFollowsTheBashesAndShowsOnlyWithWatchers() {
+        let tray = SubAgentTray(workspaces: [], parentId: "P", activity: [:])
+        let on = ChatInstructions(content: "x", enabled: true)
+        #expect(ActivityLineState(todos: [], tray: tray, bashes: [proc("p1")], watchers: [watcher("ci")], instructions: on).chips == [.bashes, .watchers, .instructions])
+        #expect(ActivityLineState(todos: [], tray: tray, bashes: [], watchers: [], instructions: on).chips == [.instructions])
     }
 }

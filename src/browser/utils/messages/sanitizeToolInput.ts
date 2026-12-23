@@ -17,40 +17,23 @@ import type { MuxMessage, MuxToolPart } from "@/common/types/message";
  */
 export function sanitizeToolInputs(messages: MuxMessage[]): MuxMessage[] {
   return messages.map((msg) => {
-    // Only process assistant messages with tool parts
-    if (msg.role !== "assistant") {
+    // Only assistant rows carry tool calls; a row with no such input comes back as it is.
+    if (msg.role !== "assistant" || !msg.parts.some(hasNonObjectToolInput)) {
       return msg;
     }
-
-    const needsSanitization = msg.parts.some(
-      (part) =>
-        part.type === "dynamic-tool" &&
-        (typeof part.input !== "object" || part.input === null || Array.isArray(part.input))
-    );
-
-    if (!needsSanitization) {
-      return msg;
-    }
-
-    // Create new message with sanitized parts
     return {
       ...msg,
-      parts: msg.parts.map((part): typeof part => {
-        if (part.type !== "dynamic-tool") {
-          return part;
-        }
-
-        // Sanitize the input if it's not a valid object
-        if (typeof part.input !== "object" || part.input === null || Array.isArray(part.input)) {
-          const sanitized: MuxToolPart = {
-            ...part,
-            input: {}, // Replace with empty object
-          };
-          return sanitized;
-        }
-
-        return part;
-      }),
+      parts: msg.parts.map((part): typeof part =>
+        hasNonObjectToolInput(part) ? { ...part, input: {} } : part
+      ),
     };
   });
+}
+
+/** A tool part whose input is not a plain object, which providers reject. */
+function hasNonObjectToolInput(part: MuxMessage["parts"][number]): part is MuxToolPart {
+  return (
+    part.type === "dynamic-tool" &&
+    (typeof part.input !== "object" || part.input === null || Array.isArray(part.input))
+  );
 }

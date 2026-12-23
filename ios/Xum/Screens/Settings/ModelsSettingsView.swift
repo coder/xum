@@ -22,7 +22,7 @@ struct ModelsSettingsView: View {
         ServerSettingsPage(title: "Models", load: { await providers.load(model.serverSettings) }) { s in
             let config = providers.providers
             let custom = ModelSettings.customRows(config).filter { ModelSettings.matches(filter, $0, config) }
-            let builtIn = ModelSettings.builtInRows().filter { ModelSettings.matches(filter, $0, config) }
+            let builtIn = ModelSettings.builtInRows(model.builtInModels).filter { ModelSettings.matches(filter, $0, config) }
             let page = ModelSettings.page(custom, customPage)
             Section {
                 HStack(spacing: 8) {
@@ -33,6 +33,7 @@ struct ModelsSettingsView: View {
                         .onChange(of: filter) { customPage = 0 }
                 }
                 .surfaceListRow()
+                .settingsAnchor(.modelsFilter)
             }
             if let error = providers.actionError {
                 Section { SettingsFooter(error).foregroundStyle(XumColor.destructive) }
@@ -40,6 +41,7 @@ struct ModelsSettingsView: View {
             Section {
                 NavigationLink { AddModelView(providers: providers) } label: { Label("Add a model", systemImage: "plus") }
                     .surfaceListRow()
+                    .settingsAnchor(.addCustomModel)
                 if !ModelSettings.customRows(config).isEmpty, custom.isEmpty {
                     SettingsFooter("No custom models match the filter.")
                 }
@@ -62,13 +64,14 @@ struct ModelsSettingsView: View {
                     SettingsFooter("No built-in models match the filter.")
                 }
                 ForEach(builtIn) { row in modelLink(row, s) }
-            } header: { SettingsHeader("Built-in Models") }
+            } header: { SettingsHeader("Built-in Models").settingsAnchor(.builtInModels) }
             Section {
                 NavigationLink { ModelFallbacksView(providers: providers) } label: {
                     let count = ModelFallbackSettings.map(s.config).count
                     SettingTitle(title: "Model Fallbacks", detail: count == 0 ? "None" : "\(count) \(count == 1 ? "chain" : "chains")")
                 }
                 .surfaceListRow(minHeight: 60)
+                .settingsAnchor(.modelFallbacks)
             }
             Section {
                 SettingsFooter("Agent-specific model defaults and thinking levels (Compact and others) are configured in Settings > Agents.")
@@ -95,6 +98,7 @@ struct ModelsSettingsView: View {
                         SettingTitle(title: "Auto routing", detail: "Evaluation model and difficulty tiers")
                     }
                     .surfaceListRow(minHeight: 60)
+                    .settingsAnchor(.autoRoutingTiers)
                 } header: { SettingsHeader("Auto routing") }
             }
         }
@@ -162,13 +166,14 @@ struct ModelDetailView: View {
     private var s: ServerSettingsStore { model.serverSettings }
 
     private var row: ModelSettings.Row? {
-        let rows = isCustom ? ModelSettings.customRows(providers.providers) : ModelSettings.builtInRows()
+        let rows = isCustom ? ModelSettings.customRows(providers.providers) : ModelSettings.builtInRows(model.builtInModels)
         return rows.first { $0.fullId == fullId }
     }
 
     var body: some View {
         List {
-            if let error = s.saveError ?? providers.actionError {
+            // Custom-model editor writes report through providers.actionError, not saveError.
+            if let error = providers.actionError {
                 Section { SettingsFooter(error).foregroundStyle(XumColor.destructive) }
             }
             if let row {
@@ -179,6 +184,7 @@ struct ModelDetailView: View {
             }
         }
         .settingsSubpage(row?.modelId ?? "Model")
+        .saveErrorAlert(s)
     }
 
     @ViewBuilder private func general(_ row: ModelSettings.Row) -> some View {
@@ -188,8 +194,8 @@ struct ModelDetailView: View {
         let hidden = ModelSettings.hiddenModels(config)
         Button {
             Task {
-                await s.send(ModelCalls.setDefault(fullId)) { c in c = c.mergePatched(with: ["defaultModel": .string(fullId)]) }
-                if s.saveError == nil { model.defaultModel = fullId }
+                let saved = await s.send(ModelCalls.setDefault(fullId)) { c in c = c.mergePatched(with: ["defaultModel": .string(fullId)]) }
+                if saved { model.defaultModel = fullId }
             }
         } label: {
             Label(isDefault ? "Current default model" : "Set as default model", systemImage: isDefault ? "star.fill" : "star")
@@ -487,7 +493,6 @@ struct ModelFallbacksView: View {
         let candidates = ModelFallbackSettings.candidates(model.modelChoices, providers.providers)
         let draftKey = draftSource.map { ModelFallbackSettings.key($0, providers.providers) }
         List {
-            if let error = s.saveError { Section { SettingsFooter(error).foregroundStyle(XumColor.destructive) } }
             Section {
                 SettingsFooter("When a model refuses to respond, retry the turn, or continue from partial output, on the next model in its fallback chain. Applies only to refusals, never to quota, auth, or network errors. Up to \(ModelFallbackSettings.chainLimit) fallback models per chain.")
             }
@@ -504,6 +509,7 @@ struct ModelFallbacksView: View {
             }
         }
         .settingsSubpage("Model Fallbacks")
+        .saveErrorAlert(s)
     }
 
     private func chainSection(_ source: String, _ map: [String: JSONValue], _ candidates: [String]) -> some View {
@@ -584,9 +590,6 @@ struct AutoRoutingView: View {
         let cfg = config
         let typed = (evaluationDraft ?? cfg.evaluationModel).trimmed
         List {
-            if let error = s.saveError {
-                Section { SettingsFooter("Could not save routing settings: \(error)").foregroundStyle(XumColor.destructive) }
-            }
             Section {
                 SettingsFooter("Choose Auto for the model, the thinking level, or both in the composer. Each prompt (with up to \(AutoRouting.recentMessageLimit) of your previous prompts in the workspace) is sent to the evaluation model, which picks a difficulty tier. The turn then runs on that tier's model and/or thinking level, whichever you set to Auto.")
             }
@@ -622,6 +625,7 @@ struct AutoRoutingView: View {
             testSection(cfg)
         }
         .settingsSubpage("Auto routing")
+        .saveErrorAlert(s)
     }
 
     @ViewBuilder private func tierSection(_ index: Int, _ tier: AutoRouting.Tier, _ tiers: [AutoRouting.Tier]) -> some View {

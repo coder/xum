@@ -97,7 +97,7 @@ export const ToolMessage: React.FC<ToolMessageProps> = ({
           groupPosition={groupPosition}
           // Task-specific
           taskReportLinking={taskReportLinking}
-          // CodeExecution-specific
+          // Bash-specific: the calls its `xum tool` bridge made
           nestedCalls={message.nestedCalls}
           // MCP tools (GenericToolCall): frozen per-call server identity
           mcpServer={message.mcpServer}

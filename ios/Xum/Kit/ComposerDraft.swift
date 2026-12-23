@@ -25,7 +25,6 @@ final class ComposerDraft {
         var attachmentIds: [String] = []
     }
 
-    typealias Call = (String, JSONValue?) async throws -> JSONValue
     typealias Subscribe = (String) -> AsyncThrowingStream<JSONValue, Error>
 
     let workspaceId: String
@@ -65,7 +64,7 @@ final class ComposerDraft {
     static let retryLimit = 5
     static let writeDelay: Duration = .milliseconds(400)
 
-    private let call: Call
+    private let call: RPCCall
     private let subscribeStream: Subscribe?
     private var scope: JSONValue { ["kind": "workspace", "workspaceId": .string(workspaceId)] }
     private var revision: Double = 0
@@ -124,14 +123,14 @@ final class ComposerDraft {
     private var retriesStopped = false
     var retryDelay: (Int) -> Duration = { .milliseconds(min(1000 * (1 << $0), 16_000)) }
 
-    init(workspaceId: String, call: @escaping Call, subscribe: Subscribe? = nil) {
+    init(workspaceId: String, call: @escaping RPCCall, subscribe: Subscribe? = nil) {
         self.workspaceId = workspaceId
         self.call = call
         self.subscribeStream = subscribe
     }
 
     convenience init(workspaceId: String, client: APIClient) {
-        self.init(workspaceId: workspaceId, call: { try await client.call($0, $1) },
+        self.init(workspaceId: workspaceId, call: client.call,
                   subscribe: { client.subscribe($0) })
     }
 
@@ -163,19 +162,8 @@ final class ComposerDraft {
     func start() {
         guard subscription == nil, let subscribeStream else { return }
         subscription = Task { [weak self] in
-            var backoff: UInt64 = 1
-            while !Task.isCancelled {
-                do {
-                    guard let stream = self.map({ _ in subscribeStream("drafts/subscribe") }) else { return }
-                    for try await ev in stream {
-                        backoff = 1
-                        self?.applyEvent(ev)
-                    }
-                } catch {
-                    if Task.isCancelled { return }
-                }
-                try? await Task.sleep(nanoseconds: backoff * 1_000_000_000)
-                backoff = min(backoff * 2, 15)
+            await resilientSubscribe("drafts/subscribe", open: { self == nil ? nil : subscribeStream($0) }) { event in
+                self?.applyEvent(event)
             }
         }
     }
@@ -359,6 +347,36 @@ final class ComposerDraft {
         addAttachmentsInFront(fileParts.map { DraftAttachment(filePart: $0) } + parsed.attachments)
     }
 
+    /// The unsent first message of a creation (AppModel.startFirstSend) joins the composer without
+    /// duplicating what the workspace draft already holds: a hand-off can land twice (the chat
+    /// reopened, or the failure arrived after a restore), and a desktop hand-off may have written
+    /// the same text into the workspace's draft.
+    func restoreUnsentFirst(_ restored: String, attachments added: [DraftAttachment]) {
+        let parsed = StagedAttachmentNotice.parse(restored)
+        if !parsed.text.isEmpty, !Self.holdsBlocks(text, parsed.text) { setText(Self.join(parsed.text, text)) }
+        // A hand-off can land twice (the chat reopened, or the failure arrived after a restore),
+        // and a desktop hand-off may have written the same files into the draft already: the
+        // sent ones come back by id, the notice's staged files (which parse without theirs) by
+        // workspace path.
+        var knownIds = Set(attachments.map(\.id))
+        var knownPaths = Set(attachments.compactMap { a -> String? in
+            guard case .staged(let path, _) = a.kind else { return nil }
+            return path
+        })
+        var restore: [DraftAttachment] = []
+        for a in parsed.attachments + added {
+            if case .staged(let path, _) = a.kind {
+                guard !knownPaths.contains(path) else { continue }
+                knownPaths.insert(path)
+            } else {
+                guard !knownIds.contains(a.id) else { continue }
+                knownIds.insert(a.id)
+            }
+            restore.append(a)
+        }
+        addAttachmentsInFront(restore)
+    }
+
     /// Replaces the composer's attachments; the ones pending sends retain stay. A replacement
     /// does not depend on payloads still loading, so it drops the queued updates (as the web's).
     func setAttachments(_ visible: [DraftAttachment]) {
@@ -379,6 +397,12 @@ final class ComposerDraft {
         attachments = attachments.filter { hidden.contains($0.id) } + visible.filter { !hidden.contains($0.id) }
         attachEdit += 1
         scheduleWrite()
+    }
+
+    /// Swaps one attachment in place by id (a pending file's staged replacement, which keeps the
+    /// pending id): the chip stays where it is and the draft persists the staged path.
+    func replaceAttachment(_ replacement: DraftAttachment) {
+        updateAttachments { $0.map { $0.id == replacement.id ? replacement : $0 } }
     }
 
     func addAttachments(_ added: [DraftAttachment]) {

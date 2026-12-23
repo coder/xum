@@ -143,6 +143,42 @@ describe("per-chat OpenAI speed", () => {
     expect(getWorkspaceAiSelection("a").serviceTier).toBe("default");
   });
 
+  test("a chat without its own speed starts at its agent's chat speed; its pick wins", () => {
+    getAppConfigStore().updateOptimistically({
+      agentAiDefaults: { exec: { chatServiceTier: "priority", serviceTier: "ultrafast" } },
+    });
+    try {
+      setWorkspaceAiMetadata("a", { aiSettingsByAgent: { exec: saved } });
+      expect(getWorkspaceAiSelection("a").serviceTier).toBe("priority");
+      // The first send carries it, which saves it to the chat like a reasoning default.
+      expect(getSendOptionsFromStorage("a").serviceTier).toBe("priority");
+      expect(getWorkspaceAiSelection("a", "plan").serviceTier).toBeUndefined();
+
+      // A declared base's chat speed carries over; the implicit Exec base gives none.
+      expect(
+        getWorkspaceAiSelection("a", "review", new Map([["review", "exec"]])).serviceTier
+      ).toBe("priority");
+      expect(getWorkspaceAiSelection("a", "custom").serviceTier).toBeUndefined();
+
+      // A new chat starts at the chat speed of the agent its scope starts it with.
+      const creation = getProjectScopeId("/agent-speed");
+      expect(getWorkspaceAiSelection(creation).serviceTier).toBe("priority");
+      getAppConfigStore().updateOptimistically({
+        userPreferences: { ai: { projectDefaults: { "/agent-speed": { agentId: "plan" } } } },
+      });
+      expect(getWorkspaceAiSelection(creation).serviceTier).toBeUndefined();
+
+      setWorkspaceAiMetadata("b", {
+        aiSettingsByAgent: { exec: { ...saved, serviceTier: "default" } },
+      });
+      expect(getWorkspaceAiSelection("b").serviceTier).toBe("default");
+      setWorkspaceServiceTier(null, "a", "default");
+      expect(getWorkspaceAiSelection("a").serviceTier).toBe("default");
+    } finally {
+      getAppConfigStore().updateOptimistically({ agentAiDefaults: {}, userPreferences: undefined });
+    }
+  });
+
   test("the shared resolver preserves explicit speed, workspace fallback and task pins", () => {
     const base = {
       targetAgentId: "exec",

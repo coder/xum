@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createMuxMessage, type MuxMessage } from "@/common/types/message";
-import { estimateMuxMessageTokens } from "@/common/utils/messages/keepRecentTail";
+import { estimateMuxMessageTokens } from "@/common/utils/messages/messageTokenEstimate";
 import { selectRollingCut, type RollingCutBudget } from "./rollingCut";
 
 const budget: RollingCutBudget = {

@@ -6,7 +6,11 @@ import { LeftSidebar } from "./LeftSidebar";
 import { PIXEL_DUAL_THEME } from "@/browser/stories/meta.js";
 import { createOnChatAdapter, type ChatHandler } from "@/browser/stories/helpers/chatSetup";
 import { setWorkspaceDrafts } from "@/browser/stories/helpers/drafts";
-import { clearWorkspaceSelection, expandProjects } from "@/browser/stories/helpers/uiState";
+import {
+  clearWorkspaceSelection,
+  expandProjects,
+  unfoldSubAgents,
+} from "@/browser/stories/helpers/uiState";
 import { createStreamingChatHandler } from "@/browser/stories/mocks/chatHandlers";
 import { createGitStatusOutput, type GitStatusFixture } from "@/browser/stories/mocks/git";
 import { createUserMessage } from "@/browser/stories/mocks/messages";
@@ -549,6 +553,7 @@ export const BestOfSubagents: AppStory = {
         );
 
         expandProjects([projectPath]);
+        unfoldSubAgents(parent.id);
 
         return createMockORPCClient({
           projects: groupWorkspacesByProject(workspaces),
@@ -646,6 +651,7 @@ export const SingleOldWorkspaceInOlderTier: AppStory = {
         ];
 
         expandProjects([projectPath]);
+        unfoldSubAgents(oldWorkspace.id);
         // Keep this regression deterministic even when Storybook reuses localStorage
         // across stories/runs and a prior interaction expanded an old-age tier.
         localStorage.setItem(EXPANDED_OLD_WORKSPACES_KEY, JSON.stringify({}));
@@ -664,8 +670,8 @@ export const SingleOldWorkspaceInOlderTier: AppStory = {
 
     await waitFor(() => {
       const tierToggle = getTierToggle();
-      if (!tierToggle.textContent?.includes("(2)")) {
-        throw new Error("Expected older-than-1-day tier count to include only active rows");
+      if (!tierToggle.textContent?.includes("(1)")) {
+        throw new Error("Expected older-than-1-day tier count to include only top-level chats");
       }
     });
 
@@ -702,7 +708,7 @@ export const SingleOldWorkspaceInOlderTier: AppStory = {
     });
     for (const workspaceId of ["ws-old-completed-subagent-1", "ws-old-completed-subagent-2"]) {
       if (canvasElement.querySelector(`[data-workspace-id="${workspaceId}"]`)) {
-        throw new Error(`Inactive workspace ${workspaceId} should stay out of the left sidebar`);
+        throw new Error(`Inactive workspace ${workspaceId} should stay behind the finished line`);
       }
     }
   },
@@ -710,7 +716,7 @@ export const SingleOldWorkspaceInOlderTier: AppStory = {
 
 /**
  * Regression variant: the parent and active child are less than 1 day old, so they render in the
- * recent section while inactive persistent children remain available only in the transcript.
+ * recent section while finished children stay behind the "N finished" line.
  */
 export const SingleRecentWorkspaceInTopTier: AppStory = {
   render: () => (
@@ -772,6 +778,7 @@ export const SingleRecentWorkspaceInTopTier: AppStory = {
         ];
 
         expandProjects([projectPath]);
+        unfoldSubAgents(recentWorkspace.id);
 
         return createMockORPCClient({
           projects: groupWorkspacesByProject(workspaces),
@@ -805,7 +812,7 @@ export const SingleRecentWorkspaceInTopTier: AppStory = {
       "ws-recent-completed-subagent-2",
     ]) {
       if (canvasElement.querySelector(`[data-workspace-id="${workspaceId}"]`)) {
-        throw new Error(`Inactive workspace ${workspaceId} should stay out of the left sidebar`);
+        throw new Error(`Inactive workspace ${workspaceId} should stay behind the finished line`);
       }
     }
   },
@@ -858,6 +865,7 @@ export const FlatListWhenAgeGroupingDisabled: AppStory = {
         const workspaces = [oldWorkspace, activeSubAgent, completedSubAgent];
 
         expandProjects([projectPath]);
+        unfoldSubAgents(oldWorkspace.id);
         // Grouping is off, so no tier should need expansion for rows to show.
         localStorage.setItem(EXPANDED_OLD_WORKSPACES_KEY, JSON.stringify({}));
         return createMockORPCClient({
@@ -881,7 +889,7 @@ export const FlatListWhenAgeGroupingDisabled: AppStory = {
     });
 
     if (canvasElement.querySelector('[data-workspace-id="ws-flat-old-completed-subagent"]')) {
-      throw new Error("Inactive sub-agent should stay out of the flat left-sidebar list");
+      throw new Error("Finished sub-agent should stay behind the finished line");
     }
 
     const tierToggle = within(canvasElement).queryByRole("button", {
@@ -1504,6 +1512,7 @@ export const MixedAgentStatesAndAges: AppStory = {
         ]);
 
         expandProjects([projectPath]);
+        unfoldSubAgents(parentWithActiveSubagentsWorkspace.id);
 
         return createMockORPCClient({
           projects: groupWorkspacesByProject(workspaces),

@@ -80,6 +80,24 @@ export async function setPlaygroundHeartbeat(
 }
 
 /**
+ * Turns Anthropic beta features on or off, as Settings → Providers does for zero data retention
+ * (ZDR) setups. The setting is server-wide and every test of a run shares the server, so a test
+ * that turns them off must turn them on again.
+ */
+export async function setAnthropicBetaFeatures(
+  app: { baseUrl: string | undefined },
+  enabled: boolean
+): Promise<void> {
+  const result = await appClient(app).providers.setProviderConfig({
+    provider: "anthropic",
+    keyPath: ["disableBetaFeatures"],
+    // An empty value deletes the key, so "on" leaves no trace in providers.jsonc.
+    value: enabled ? "" : true,
+  });
+  if (!result.success) throw new Error(`setProviderConfig failed: ${result.error}`);
+}
+
+/**
  * Switches tutorials off on the server before the page loads (one would show over the
  * workspace). The preference follows the user, so it stays off for the rest of the run.
  */

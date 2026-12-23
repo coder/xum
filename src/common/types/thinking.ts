@@ -293,8 +293,8 @@ interface OpenAIGptTier {
  * The supported OpenAI GPT tiers, keyed by API id. Older GPT models are not built
  * in. Every tier has the native "max" reasoning effort, Pro reasoning mode on the
  * same model id, and explicit prompt-cache breakpoints (GPT-5.6 and later). GPT-6
- * Astra and GPT-6.1 Sol keep their rows after the aliases moved to GPT-6.2: they
- * stay usable as custom model strings.
+ * Astra, GPT-6.1 Sol and GPT-6.2 Astra keep their rows after the aliases moved on:
+ * they stay usable as custom model strings.
  */
 const OPENAI_GPT_TIERS: Readonly<Record<string, OpenAIGptTier>> = {
   // GPT-6 Astra (September 3, 2026). https://developers.openai.com/api/docs/models/gpt-6-astra
@@ -312,6 +312,11 @@ const OPENAI_GPT_TIERS: Readonly<Record<string, OpenAIGptTier>> = {
   // https://developers.openai.com/api/docs/models/gpt-6.2-sol
   "gpt-6.2-astra": { rejectsNoneEffort: true, ultrafast: true, flex: false },
   "gpt-6.2-sol": { rejectsNoneEffort: true, ultrafast: true, flex: false },
+  // GPT-6.3 Astra (December 11, 2026) takes low through max, so it rejects `none`. Its
+  // page says it "supports Fast mode but doesn't support Ultrafast mode", and the
+  // pricing page says it does not "support Flex processing".
+  // https://developers.openai.com/api/docs/models/gpt-6.3-astra
+  "gpt-6.3-astra": { rejectsNoneEffort: true, ultrafast: false, flex: false },
 };
 
 /**
@@ -380,8 +385,8 @@ export function openaiSupportsNativeMaxEffort(modelString: string): boolean {
  * Whether the given OpenAI model rejects `reasoning.effort: "none"`.
  *
  * GPT-6 Astra returns HTTP 400 for `none` and lists no `minimal`; reasoning
- * cannot be turned off. The GPT-6.1 Sol and GPT-6.2 model pages likewise reject
- * `none` (see OPENAI_GPT_TIERS). OpenAI's migration guidance for callers of
+ * cannot be turned off. The GPT-6.1 Sol, GPT-6.2 and GPT-6.3 Astra model pages
+ * likewise reject `none` (see OPENAI_GPT_TIERS). OpenAI's migration guidance for callers of
  * either value is to send `low`, so the thinking policy drops "off" and clamps
  * it to "low".
  */
@@ -485,7 +490,9 @@ export function isKimiK3Model(modelString: string): boolean {
  * same way in every id form while `claude-sonnet-5-5-foo` stays a different model.
  */
 const CLAUDE_ID_END = String.raw`(?:-(?:\d{8}|\d{4}-\d{2}-\d{2}))?(?:-v\d+(?::\d+)?)?(?![\w-])`;
-const OPUS_OR_SONNET_5_5 = new RegExp(`claude-(?:opus|sonnet)-5-5${CLAUDE_ID_END}`);
+const OPUS_OR_SONNET_WITHOUT_DISABLED_THINKING = new RegExp(
+  `claude-(?:opus|sonnet)-5-[56]${CLAUDE_ID_END}`
+);
 const SONNET_5_5 = new RegExp(`claude-sonnet-5-5${CLAUDE_ID_END}`);
 
 /**
@@ -496,6 +503,10 @@ const SONNET_5_5 = new RegExp(`claude-sonnet-5-5${CLAUDE_ID_END}`);
  * adaptive mode when not specified'. Callers must either clamp "off" away via the
  * thinking policy or omit the `thinking` field entirely (letting the API default
  * to adaptive).
+ *
+ * Opus and Sonnet 5.6 require adaptive thinking. Unlike Sonnet 5.5, Sonnet 5.6
+ * rejects `between_tools` too.
+ * https://platform.claude.com/docs/en/models/sonnet-5-6/whats-new-sonnet-5-6
  *
  * Claude Opus 5.5 inherits this restriction (a documented breaking change from
  * Opus 5, which still accepts `disabled` at effort high or below): both
@@ -512,7 +523,10 @@ const SONNET_5_5 = new RegExp(`claude-sonnet-5-5${CLAUDE_ID_END}`);
  */
 export function anthropicRejectsDisabledThinking(modelString: string): boolean {
   const withoutPrefix = stripModelProviderPrefixes(modelString);
-  return /claude-(?:fable|mythos)-/.test(withoutPrefix) || OPUS_OR_SONNET_5_5.test(withoutPrefix);
+  return (
+    /claude-(?:fable|mythos)-/.test(withoutPrefix) ||
+    OPUS_OR_SONNET_WITHOUT_DISABLED_THINKING.test(withoutPrefix)
+  );
 }
 
 /**
@@ -563,7 +577,7 @@ export function anthropicSupportsBetweenToolsThinking(modelString: string): bool
  */
 export function anthropicBindsThinkingToPrefix(modelString: string): boolean {
   const withoutPrefix = stripModelProviderPrefixes(modelString);
-  return /claude-(?:opus-5-5|sonnet-5-5|haiku-5-5|fable-5-1|fable-5-2|mythos-5-1|mythos-5-2)(?:-(?:\d{8}|\d{4}-\d{2}-\d{2}))?(?![\w-])/.test(
+  return /claude-(?:(?:opus|sonnet)-5-[56]|haiku-5-5|fable-5-1|fable-5-2|mythos-5-1|mythos-5-2)(?:-(?:\d{8}|\d{4}-\d{2}-\d{2}))?(?![\w-])/.test(
     withoutPrefix
   );
 }

@@ -1,5 +1,7 @@
 import { estimatePdfAttachmentTokens } from "@/node/utils/pdfTokenEstimate";
+import { launchesTurnFields, launchesTurnOf, launchIdFields } from "@/common/utils/launchesTurn";
 import type { CompactionHistoryDeletion } from "./compactionCancellation";
+import type { BridgedCallsByBashCall, TurnBridgedCalls } from "@/common/utils/tools/bridgeCalls";
 import { getSendProviderOptions } from "@/common/utils/ai/chatServiceTier";
 import { resolvePlanFileLocation } from "@/node/utils/runtime/planLocation";
 import type { ContinuousCompactionPublication } from "./continuousCompactionJournal";
@@ -40,8 +42,11 @@ import {
 import { isModelHiddenMessage } from "@/common/utils/messages/modelHiddenMessages";
 import { isNonNegativeInteger } from "@/common/utils/numbers";
 import { randomUUID } from "crypto";
-import { sandboxHostService } from "./sandbox/sandboxHostService";
-import { getValidAgentPeerTriggerMeta } from "@/common/utils/agentMessageEnvelope";
+import { discardDerivedContextState } from "./contextDiscard";
+import {
+  getValidAgentPeerTriggerMeta,
+  type AgentMessageRelationship,
+} from "@/common/utils/agentMessageEnvelope";
 import { prepareFreshRequestTokenCount } from "@/common/utils/compaction/contextBudget";
 import { getEffectiveContextLimit } from "@/common/utils/compaction/contextLimit";
 import type { TurnStreamHandle } from "./streamManager";
@@ -75,9 +80,11 @@ import {
   type StreamErrorRecoveryOutcome,
 } from "./turnCoordinator";
 export type { StreamErrorRecoveryOutcome } from "./turnCoordinator";
-import type { StreamMessageOptions } from "@/node/services/turnRequestBuilder";
+import type { StreamMessageOptions, StreamTurnOrigin } from "@/node/services/turnRequestBuilder";
+import { processWakeAnswer, streamContinuationMuxMetadata } from "@/node/config/delegatedWork";
 import type { HistoryService } from "@/node/services/historyService";
 import type {
+  CliSendReceipt,
   QueueCutReceipt,
   TurnAcceptanceOrigin,
   TurnAdmissionToken,
@@ -122,16 +129,19 @@ import type {
 } from "@/common/orpc/types";
 import { WORKSPACE_DEFAULTS } from "@/constants/workspaceDefaults";
 import { COMPACTION_RETRY_INPUT_BUDGET_SCALE } from "@/constants/continuousCompaction";
-import { readTodosForSessionDir } from "@/node/services/todos/todoStorage";
+import { coerceTodoItems, readTodosForSessionDir } from "@/node/services/todos/todoStorage";
+import { readBridgeCalls } from "@/node/services/xumToolBridge/bridgeCallLog";
 import {
   mergeTurnStopContinuation,
   needsTodoTurnEndNudge,
   resumedStreamStartedByUserMessage,
+  BASH_ONLY_TODO_TURN_END_NUDGE,
   TODO_TURN_END_NUDGE,
   streamStartedByUserMessage,
   type TurnStopContinuation,
 } from "@/node/services/agentNotifications/todoTurnEndNudge";
 import { resolveLegacyTodoNudgeToolPolicy, type ToolPolicy } from "@/common/utils/tools/toolPolicy";
+import { hasNoInteractiveUser } from "@/node/services/toolMode";
 import { readAssistedReviewForSessionDir } from "@/node/services/reviewPane/assistedReviewStorage";
 import { PLAN_REVIEW_SNAPSHOT_CAPTURE_TIMEOUT_MS } from "@/constants/planReview";
 import { MAX_PLUGIN_CONTINUATIONS_PER_USER_TURN } from "@/constants/pluginHooks";
@@ -143,6 +153,7 @@ import {
   type TaskTurnKind,
 } from "@/constants/goals";
 import { synthesizeSilentContinuationSummary } from "@/constants/goalPrompts";
+import { silentContinuationGoalAction } from "@/node/services/goalSilentContinuation";
 import type { SendMessageAccepted, SendMessageError, StreamErrorType } from "@/common/types/errors";
 import { ChatMuxMessageSchema, SendMessageOptionsSchema } from "@/common/orpc/schemas";
 import { AutoModelRoutingRecordSchema } from "@/common/orpc/schemas/message";
@@ -243,7 +254,6 @@ import {
   type WorkspaceTurnTaskCorrelation,
 } from "@/common/types/message";
 import { toValidGoalId } from "@/common/types/goal";
-import { extractReadFilePaths, mergeReadFilePaths } from "@/common/utils/messages/extractReadFiles";
 import type { RuntimeFactory } from "@/node/services/runtimeFactory/runtimeFactoryService";
 import {
   carriedPlanReviewFeedback,
@@ -267,7 +277,9 @@ interface HeldInputEntry {
 }
 import {
   copyStreamLifecycleSnapshot,
+  type BridgeCallEvent,
   type CompletedMessagePart,
+  type ParallelSlotWaitEvent,
   type RuntimeStatusEvent,
   type StreamAbortReason,
   type StreamEndEvent,
@@ -297,7 +309,6 @@ import {
 } from "./retryUserMessage";
 import {
   inheritOpenWorkspaceTurnMetadata,
-  computeKeepRecentTailStamp,
   isCompactionRequestMetadata,
   type CompactionRequestMetadata,
 } from "./contextManagement/compactionRequests";
@@ -315,7 +326,6 @@ import type { BackgroundProcessManager } from "./backgroundProcessManager";
 
 import { AttachmentService } from "./attachmentService";
 import { generateArtifactsIndexAttachment } from "./artifactPublishOperations";
-import type { TodoItem } from "@/common/types/tools";
 import type {
   LoadedSkillSnapshot,
   PostCompactionAttachment,
@@ -396,14 +406,12 @@ import {
   skillDynamicDirectiveCommands,
   substituteSkillBodyForDirectives,
 } from "@/node/services/agentSkills/skillDynamicContext";
-import { EXPERIMENT_IDS, type ExperimentId } from "@/common/constants/experiments";
 import {
-  awaitPendingBranchSummary,
-  clearPendingBranchSummary,
-  isRlmModeEnabled,
-  runInlineAbandonedBranchSummary,
-  type BranchSummaryAiService,
-} from "@/node/services/branchSummary";
+  EXPERIMENT_IDS,
+  effectiveWindowExperiments,
+  enabledExperimentSet,
+  type ExperimentId,
+} from "@/common/constants/experiments";
 import { isRuntimeReadFailure, type Runtime } from "@/node/runtime/Runtime";
 import type { XumToolScope } from "@/common/types/toolScope";
 import { execBuffered } from "@/node/utils/runtime/helpers";
@@ -505,6 +513,33 @@ function resolveStreamMuxMetadata(
   return retry?.type === "bash-monitor-wake"
     ? inheritOpenWorkspaceTurnMetadata(messages)
     : undefined;
+}
+
+/**
+ * StreamTurnOrigin of a stream: a process wake or a continuation of one (the send's own
+ * metadata, or the user row it replays) with the answer it carries (processWakeAnswer), or the
+ * user's own message, one that is neither synthetic nor agent-initiated. Any other send has none.
+ */
+function resolveTurnOrigin(
+  options: MuxMessageMetadata | undefined,
+  lastUserMessage: MuxMessage | undefined,
+  agentInitiated: boolean | undefined
+): StreamTurnOrigin | undefined {
+  const wake = processWakeAnswer(options ?? lastUserMessage?.metadata?.muxMetadata);
+  if (wake != null) return { kind: "process-wake", ...wake };
+  return isUserOwnSend(lastUserMessage, agentInitiated) ? { kind: "user" } : undefined;
+}
+
+/** A send the user typed: neither synthetic (a row Xum wrote) nor agent-initiated. */
+function isUserOwnSend(
+  lastUserMessage: MuxMessage | undefined,
+  agentInitiated: boolean | undefined
+): boolean {
+  return (
+    agentInitiated !== true &&
+    lastUserMessage != null &&
+    lastUserMessage.metadata?.synthetic !== true
+  );
 }
 
 function manualSendPreservesGoalActivation(
@@ -811,6 +846,24 @@ function compactionFollowUpText(muxMetadata: CompactionRequestMetadata): string 
  * hooks a second time as a system send, and its row gets the admission context. Built here from
  * the hook outcome, never from client input (stripClientPluginSendHookFields drops a client's).
  */
+/**
+ * A compaction request with its follow-up's launchesTurn set to `launches`, never taken from the
+ * metadata it arrived with. Other metadata passes through.
+ */
+function withCompactionFollowUpLaunch<T extends MuxMessageMetadata | undefined>(
+  metadata: T,
+  launches: boolean
+): T {
+  if (metadata?.type !== "compaction-request") return metadata;
+  const followUp = metadata.parsed.followUpContent;
+  if (followUp == null || (followUp.launchesTurn === true) === launches) return metadata;
+  const { launchesTurn: _dropped, ...rest } = followUp;
+  return {
+    ...metadata,
+    parsed: { ...metadata.parsed, followUpContent: { ...rest, ...launchesTurnFields(launches) } },
+  };
+}
+
 function withHookedCompactionFollowUp(
   muxMetadata: Extract<MuxMessageMetadata, { type: "compaction-request" }>,
   context: PluginHookContextEntry[] | undefined
@@ -871,6 +924,8 @@ interface StopContinuationProvenance {
   autoModelRouting?: AutoModelRoutingRecord;
   /** The stream was a delegated workspace turn: WorkspaceTurnManager owns its end. */
   delegatedWorkspaceTurn: boolean;
+  /** Who sent the stream's turn: a process wake's continuation runs as the wake did. */
+  turnOrigin?: StreamTurnOrigin;
   /**
    * A client outside this session owns the turn's end: an ACP prompt (its `prompt()` resolves on
    * this stream-end) or a caller with `callerOwnsTurnEnd` (`xum run`, which stops waiting and can
@@ -1235,7 +1290,8 @@ interface RejectedTurnRepairOutcome {
  * its rows are ModelMessages by then, so the step scan cannot classify them
  * and the swap carries its own verdict — and project-scope skill descriptors
  * advertised in the request's tool descriptions (repository-controlled text
- * no row carries).
+ * no row carries), and the stream's live tool provenance, which also covers a
+ * skill that bash-only mode read through `xum tool`.
  */
 function gateContextCarriesProjectSkillContent(
   context: PreDispatchConsentGateContext | undefined
@@ -1244,7 +1300,8 @@ function gateContextCarriesProjectSkillContent(
   return (
     (context.stepMessages != null && stepMessagesCarryProjectSkillContent(context.stepMessages)) ||
     context.swappedPrefixCarriesProjectSkillContent === true ||
-    context.toolDescriptionsCarryProjectSkillContent === true
+    context.toolDescriptionsCarryProjectSkillContent === true ||
+    context.toolOutputsCarryProjectSkillContent === true
   );
 }
 
@@ -1370,7 +1427,10 @@ export interface AgentSessionStreamManager {
 }
 
 /** Keeps AgentSession coupled only to the AI operations and events it consumes. */
-export interface AgentSessionAIService extends BranchSummaryAiService {
+export interface AgentSessionAIService {
+  getWorkspaceMetadata: AIService["getWorkspaceMetadata"];
+  sendResolutionConfig: AIService["sendResolutionConfig"];
+  recordSendLaunch: AIService["recordSendLaunch"];
   /** Builds the session's runtimes. Test doubles of AIService pass one too (nodeRuntimeFactory). */
   readonly runtimeFactory: RuntimeFactory;
   createModelWithPinnedOptions: AIService["createModelWithPinnedOptions"];
@@ -1389,7 +1449,6 @@ export interface AgentSessionAIService extends BranchSummaryAiService {
     modelString: string,
     options?: { excludeProjectSkillContent?: boolean }
   ): Promise<MemorySessionContext | null>;
-  isClaudeSkillsCompatEnabled?(): boolean;
   captureRequestAssemblySnapshot?(
     workspaceId: string
   ): Promise<Result<RequestAssemblySnapshot, SendMessageError>>;
@@ -1411,7 +1470,14 @@ export interface AgentSessionAIService extends BranchSummaryAiService {
   /** The Agent interface view's status page nudge the turn earns, or null. Absent: never. */
   statusPageTurnEndNudge?(
     workspaceId: string,
-    input: { messageId: string; parts: readonly CompletedMessagePart[] }
+    input: {
+      messageId: string;
+      parts: readonly CompletedMessagePart[];
+      /** The turn ran bash-only: the nudge names `xum tool` commands. */
+      bashOnly?: boolean;
+      /** A bash-only turn's: its `xum tool status_update` call has no part. */
+      bridgedCalls?: TurnBridgedCalls;
+    }
   ): Promise<string | null>;
   /** The layout nudge for HTML artifacts that are due for an audit, or null. Absent: never. */
   layoutTurnEndNudge?(
@@ -1421,6 +1487,8 @@ export interface AgentSessionAIService extends BranchSummaryAiService {
       messageId: string;
       /** A user Stop (or a shutdown) ends the audit: no nudge is returned. */
       abortSignal: AbortSignal;
+      /** The turn ran bash-only: the nudge names `xum tool` commands. */
+      bashOnly?: boolean;
     }
   ): Promise<string | null>;
   resolveXumToolScopeForWorkspace?(
@@ -1493,6 +1561,11 @@ interface AgentSessionOptions {
   /** Await durable response bookkeeping before compaction, queued input, or idle. */
   onBeforeTurnCompletion?: () => Promise<void>;
   /**
+   * Queues input that waits for a settled step of the streaming turn (WorkspaceService: an owed
+   * bash-monitor wake), so the queued-input stop continues the turn with it.
+   */
+  onSettledStep?: () => Promise<void>;
+  /**
    * Stop-cascade admission barrier and generation for this workspace (TaskService via
    * WorkspaceService). Consulted at every turn admission and by the provider-start fence; an
    * accepted turn captures the epoch at admission and must not start once it moved.
@@ -1544,6 +1617,7 @@ function canReuseMemoryContext(
 }
 
 interface SendMessageInternalOptions {
+  cliReceipt?: CliSendReceipt;
   /**
    * Idempotent sends: the ids this send carries (WorkspaceService assigns one per manual send at
    * entry; a queued batch or a held Retry carries every add's; an automatic send carries only
@@ -1583,6 +1657,12 @@ interface SendMessageInternalOptions {
   goalId?: string;
   /** Automatic sub-agent turn provenance persisted on the user row (see TaskTurnKind). */
   taskTurnKind?: TaskTurnKind;
+  /**
+   * This send launches its turn (a user's send, a task's start or a delegated turn's start): its
+   * user row carries `launchesTurn`, so its agent's tools become the workspace's launch tool
+   * policy (launchToolPolicy.ts). Unset on every other send, which runs within that policy.
+   */
+  launchesTurn?: boolean;
   startStreamInBackground?: boolean;
   onAccepted?: () => Promise<void> | void;
   onAcceptedPreStreamFailure?: (error: SendMessageError) => Promise<void> | void;
@@ -1626,7 +1706,7 @@ interface SendMessageInternalOptions {
   inheritedConsentRejection?: RoutedConsentRejection;
   /**
    * Synthetic assistant rows persisted immediately before this turn's user
-   * row (family-message payloads). Persisting them inside turn admission —
+   * row (agent message payloads). Persisting them inside turn admission —
    * instead of a direct history append from the sender — keeps them out of
    * another turn's PREPARING window, where they could land between that
    * turn's user row and its assistant response (consecutive assistant
@@ -1756,6 +1836,7 @@ export interface CompactionStopAdmission {
 // Enqueueing creates no preparation attempt. Once dispatched, Promise success alone cannot
 // distinguish cancellation, a background transfer, and delivery to terminal policy.
 interface PreparationAttempt {
+  cliReceipt?: CliSendReceipt;
   intent: "send" | "resume";
   acceptanceOrigin: TurnAcceptanceOrigin;
   compactionAdmissionStale: () => boolean;
@@ -1795,8 +1876,15 @@ interface PreparationAttempt {
  * The user row a send wrote, which its agent switch note goes right before (decision F5). A resume
  * or retry wrote none, and the row its request ends with already went out without the note.
  */
-function sendUserRowId(preparation: PreparationAttempt | undefined): string | undefined {
-  return preparation?.intent === "send" ? preparation.inputPublication?.id : undefined;
+function sendUserRowOptions(
+  preparation: PreparationAttempt | undefined
+): Pick<StreamMessageOptions, "turnUserRowId" | "sentRowAtMs"> {
+  const row = preparation?.intent === "send" ? preparation.inputPublication : undefined;
+  return { turnUserRowId: row?.id, sentRowAtMs: rowTimestampMs(row) };
+}
+
+function rowTimestampMs(row: MuxMessage | undefined): number | undefined {
+  return row?.metadata?.timestamp;
 }
 
 /**
@@ -1844,6 +1932,47 @@ function resolveStartupRetryToolPolicy(
 function newestHistorySequence(rows: readonly MuxMessage[]): number {
   return rows.reduce((newest, row) => Math.max(newest, row.metadata?.historySequence ?? -1), -1);
 }
+
+interface CliWorkspaceIdentity {
+  projectPath: string;
+  workspaceName: string;
+}
+
+/**
+ * The project path and workspace name a directly registered (CLI) workspace is keyed by: the
+ * runtime's own identity when a runtime created it, a worktree under srcBaseDir
+ * (srcBaseDir/project/branch), or else the workspace directory itself as both (in place, e.g.
+ * benchmarks).
+ */
+function cliWorkspaceIdentity(
+  workspacePath: string,
+  srcBaseDir: string,
+  runtimeIdentity: CliWorkspaceIdentity | null | undefined
+): CliWorkspaceIdentity {
+  if (runtimeIdentity) {
+    return {
+      projectPath: runtimeIdentity.projectPath,
+      workspaceName: runtimeIdentity.workspaceName,
+    };
+  }
+  if (workspacePath.startsWith(path.resolve(srcBaseDir) + path.sep)) {
+    return {
+      projectPath: path.dirname(workspacePath),
+      workspaceName: PlatformPaths.basename(workspacePath),
+    };
+  }
+  return { projectPath: workspacePath, workspaceName: workspacePath };
+}
+
+/**
+ * Senders in the recipient's own task tree (its creator, a sub-agent of it, a sibling): their
+ * messages need no user consent, so a startup retry may replay one.
+ */
+const SAME_TREE_RELATIONSHIPS: ReadonlySet<AgentMessageRelationship> = new Set([
+  "sibling",
+  "descendant",
+  "ancestor",
+]);
 
 export class AgentSession {
   private readonly replayPublication = new AsyncLocalStorage<{
@@ -1899,6 +2028,7 @@ export class AgentSession {
   private observedTurn: { id: symbol; idle: boolean } | undefined;
   private readonly planSnapshotCaptureTimeoutMs: number;
   private readonly onBeforeTurnCompletion?: AgentSessionOptions["onBeforeTurnCompletion"];
+  private readonly onSettledStep?: AgentSessionOptions["onSettledStep"];
   // No listener cap: chat-event gets one listener from WorkspaceService, one per open onChat
   // subscription (each client showing this workspace) and one per waitForIdleAndNoQueuedMessages
   // caller (each sub-agent report deferred while this owner has queued or retrying work). Their
@@ -2019,6 +2149,8 @@ export class AgentSession {
   // Track known siblings and reserve soft interruption for that native-only boundary.
   private queuedProviderToolEndAbortInFlight = false;
   private readonly activeToolCallIds = new Set<string>();
+  /** Task calls that wait for a parallel slot, by toolCallId: the latest place each was told. */
+  private readonly parallelSlotWaits = new Map<string, ParallelSlotWaitEvent>();
   /**
    * Plan bytes each successful propose_plan read and validated, by tool call (see
    * ToolConfiguration.recordProposedPlan); consumed by that proposal's snapshot capture.
@@ -2073,7 +2205,11 @@ export class AgentSession {
       () => this.runStartupRecoveryStep(() => this.settleFinishedStartupPartial()),
       () =>
         this.runStartupRecoveryStep(() => this.requireGoalAcknowledgmentForCrashRecoveredPartial()),
-      () => this.runStartupRecoveryStep(() => this.contextController.recover()),
+      () =>
+        this.runStartupRecoveryStep(async () => {
+          await this.adoptSavedExperiments();
+          return await this.contextController.recover();
+        }),
       () => this.runStartupRecoveryStep(() => this.dispatchPendingFollowUp()),
       () =>
         this.runStartupRecoveryStep(() =>
@@ -2204,6 +2340,11 @@ export class AgentSession {
   private memoryContextRestore: Promise<void> | undefined;
   /** The window key of the last save or restore; undefined when the file holds no window. */
   private savedMemoryContextWindowKey: string | undefined;
+  private windowExperiments: ReadonlySet<ExperimentId> | undefined;
+  /** See adoptSavedExperiments. */
+  private savedExperimentsAdoption: Promise<void> | undefined;
+  /** The window key of a set adopted before its key was checked (adoptSavedExperiments). */
+  private unverifiedExperimentsWindowKey: string | undefined;
 
   /**
    * Cache the last-known experiment state so we don't spam metadata refresh
@@ -2364,6 +2505,8 @@ export class AgentSession {
      * skill invocation nor its consent obligation, so it runs on these.
      */
     preRoutingOptions?: SendMessageOptions;
+    /** Who sent this stream's turn; its continuations run as it did (streamContinuationMuxMetadata). */
+    turnOrigin?: StreamTurnOrigin;
     /** The Stop epoch at this turn's admission: a Stop since then fences its turn.stop continuation. */
     admissionStopEpoch: number;
     /** autoRetryStops when this turn's stream started: a Stop since then arms no retry for it. */
@@ -2380,10 +2523,10 @@ export class AgentSession {
   };
 
   /**
-   * RLM keep-recent floor: summary ID of the just-completed compaction whose
-   * preserved-tail copies were appended after the boundary. With copies, the
+   * Summary ID of the just-completed compaction whose preserved-tail copies
+   * (continuous compaction) were appended after the boundary. With copies, the
    * summary is no longer the last history row, so the stream-end follow-up
-   * dispatch must target it by ID; null for default (RLM-off) compactions so
+   * dispatch must target it by ID; null for compactions without copies so
    * their "last message is the summary" staleness guard stays byte-identical.
    */
   private get pendingCompactionFollowUpSummaryId(): string | null {
@@ -2421,6 +2564,7 @@ export class AgentSession {
       onTurnSettled,
       onTurnSuperseded,
       onBeforeTurnCompletion,
+      onSettledStep,
       planSnapshotCaptureTimeoutMs,
     } = options;
 
@@ -2465,6 +2609,7 @@ export class AgentSession {
     this.onTurnSettled = onTurnSettled;
     this.onTurnSuperseded = onTurnSuperseded;
     this.onBeforeTurnCompletion = onBeforeTurnCompletion;
+    this.onSettledStep = onSettledStep;
     this.planSnapshotCaptureTimeoutMs =
       planSnapshotCaptureTimeoutMs ?? PLAN_REVIEW_SNAPSHOT_CAPTURE_TIMEOUT_MS;
     assert(
@@ -2563,6 +2708,7 @@ export class AgentSession {
       emitChatEvent: (event) => this.emitChatEvent(event),
       onCompactionComplete: (metadata) => onCompactionComplete?.(metadata),
       onIdleCompactionOutcome: (success) => onIdleCompactionOutcome?.(success),
+      isWindowExperimentEnabled: (id) => this.windowExperimentSet().has(id),
     };
     this.contextController = options.contextManagement.openSession(contextHost);
 
@@ -2707,7 +2853,7 @@ export class AgentSession {
     const backgroundStopped = this.keepBackgroundProcesses
       ? undefined
       : cleanup("background processes", () =>
-          this.backgroundProcessManager.cleanup(this.workspaceId)
+          this.backgroundProcessManager.cleanup(this.workspaceId, { keepWatcherRuns: true })
         );
     Promise.all([stopped, invalidated, compactionStopped, retryStopped, backgroundStopped])
       .then(async () => {
@@ -4301,8 +4447,7 @@ export class AgentSession {
     );
     if (
       isPeerTrigger &&
-      peerMetadata?.relationship !== "sibling" &&
-      peerMetadata?.relationship !== "descendant"
+      (peerMetadata == null || !SAME_TREE_RELATIONSHIPS.has(peerMetadata.relationship))
     ) {
       this.emitRetryEvent({
         type: "auto-retry-abandoned",
@@ -4584,6 +4729,55 @@ export class AgentSession {
     }
   }
 
+  /** Keeps a waiting task call's latest place for replayParallelSlotWaits, until it stops waiting. */
+  private keepParallelSlotWait(event: ParallelSlotWaitEvent): void {
+    if (event.wait !== null) this.parallelSlotWaits.set(event.toolCallId, event);
+    else this.parallelSlotWaits.delete(event.toolCallId);
+  }
+
+  /**
+   * Task calls still waiting for a parallel slot: their places changed while no subscription
+   * listened (another workspace was open, or a reload), so the card would show a stale place.
+   */
+  private replayParallelSlotWaits(listener: (event: AgentSessionReplayEvent) => void): void {
+    for (const event of this.parallelSlotWaits.values()) {
+      listener({ workspaceId: this.workspaceId, message: event });
+    }
+  }
+
+  /**
+   * Bash-only: the side-log records of the replayed messages, as `bridge-call` events marked
+   * `replay`. A bridged call has no transcript row, so without them a reloaded chat would lose
+   * the todo list those calls wrote, the questions they asked and the files they attached. Never
+   * throws: an unreadable side log replays no records.
+   */
+  private async replayBridgeCalls(
+    listener: (event: AgentSessionReplayEvent) => void,
+    messageIds: ReadonlySet<string>
+  ): Promise<void> {
+    if (messageIds.size === 0) return;
+    let records: Awaited<ReturnType<typeof readBridgeCalls>>;
+    try {
+      records = await readBridgeCalls(path.join(this.config.sessionsDir, this.workspaceId));
+    } catch (error) {
+      log.warn("onChat replay: could not read the bridge call log", {
+        workspaceId: this.workspaceId,
+        error: getErrorMessage(error),
+      });
+      return;
+    }
+    for (const call of records) {
+      if (!messageIds.has(call.messageId)) continue;
+      const event: BridgeCallEvent = {
+        type: "bridge-call",
+        workspaceId: this.workspaceId,
+        call,
+        replay: true,
+      };
+      listener({ workspaceId: this.workspaceId, message: event });
+    }
+  }
+
   private async emitHistoricalEvents(
     listener: (event: AgentSessionReplayEvent) => void,
     mode?: OnChatMode,
@@ -4631,6 +4825,8 @@ export class AgentSession {
     // stringify per row. Turned off after the history loop so the partial and every later
     // emission stay single and in order.
     let batchingRows = batchReplay;
+    // The rows this replay sent: their side-log records follow them (replayBridgeCalls).
+    const replayedMessageIds = new Set<string>();
     let pendingBatch: ChatMuxMessage[] = [];
     let pendingBatchTextLength = 0;
     const flushReplayBatch = (): void => {
@@ -4660,6 +4856,7 @@ export class AgentSession {
         return false;
       }
       emittedReplayMessages = true;
+      replayedMessageIds.add(validation.data.id);
       if (batchingRows) {
         const textLength = getBatchableRowTextLength(validation.data);
         if (textLength !== undefined) {
@@ -5076,6 +5273,7 @@ export class AgentSession {
           this.streamManager.replayStream(this.workspaceId, { afterTimestamp })
         );
         streamReplayed = true;
+        replayedMessageIds.add(streamInfo.messageId);
       }
 
       // Re-read stream state after replay. The stream can end while we are
@@ -5096,6 +5294,7 @@ export class AgentSession {
         // duplicate text/tool output when combined with replayed stream events.
         emitReplayMessage({ ...partial, type: "message" });
       }
+      await this.replayBridgeCalls(listener, replayedMessageIds);
 
       // Re-emit current init state for all replay modes. Incremental reconnects can
       // otherwise miss init-end while disconnected and remain stuck in running state.
@@ -5153,6 +5352,7 @@ export class AgentSession {
       }
 
       this.replayPendingSandboxApprovals(listener);
+      this.replayParallelSlotWaits(listener);
 
       // Rehydrate auto-retry state on reconnect/reload so RetryBarrier keeps showing "Stop"
       // while a backend timer is armed, or the stop reason after auto-retry gave up.
@@ -5204,10 +5404,20 @@ export class AgentSession {
     workspacePath: string;
     projectName?: string;
     runtimeConfig?: RuntimeConfig;
+    /**
+     * The project path and workspace name a runtime created the workspace under (a Docker
+     * container is named after them). Without it, the workspace is a host directory.
+     */
+    runtimeIdentity?: CliWorkspaceIdentity | null;
+    /**
+     * `xum run --output-schema`: the run's workspace owes this structured result, so it gets
+     * agent_report the way a workflow step does, and its sub-agents do not.
+     */
+    taskOutputSchema?: Record<string, unknown>;
   }): Promise<void> {
     this.assertNotDisposed("ensureMetadata");
     assert(args, "ensureMetadata requires arguments");
-    const { workspacePath, projectName, runtimeConfig } = args;
+    const { workspacePath, projectName, runtimeConfig, runtimeIdentity, taskOutputSchema } = args;
 
     assert(typeof workspacePath === "string", "workspacePath must be a string");
     const trimmedWorkspacePath = workspacePath.trim();
@@ -5230,34 +5440,15 @@ export class AgentSession {
       return;
     }
 
-    // Detect in-place workspace: if workspacePath is not under srcBaseDir,
-    // it's a direct workspace (e.g., for CLI/benchmarks) rather than a worktree
-    const srcBaseDir = this.config.srcDir;
-    const normalizedSrcBaseDir = path.resolve(srcBaseDir);
-    const isUnderSrcBaseDir = normalizedWorkspacePath.startsWith(normalizedSrcBaseDir + path.sep);
-
-    let derivedProjectPath: string;
-    let workspaceName: string;
-    let derivedProjectName: string;
-
-    if (isUnderSrcBaseDir) {
-      // Standard worktree mode: workspace is under ~/.xum/src/project/branch
-      derivedProjectPath = path.dirname(normalizedWorkspacePath);
-      workspaceName = PlatformPaths.basename(normalizedWorkspacePath);
-      derivedProjectName =
-        projectName && projectName.trim().length > 0
-          ? projectName.trim()
-          : PlatformPaths.basename(derivedProjectPath) || "unknown";
-    } else {
-      // In-place mode: workspace is a standalone directory
-      // Store the workspace path directly by setting projectPath === name
-      derivedProjectPath = normalizedWorkspacePath;
-      workspaceName = normalizedWorkspacePath;
-      derivedProjectName =
-        projectName && projectName.trim().length > 0
-          ? projectName.trim()
-          : PlatformPaths.basename(normalizedWorkspacePath) || "unknown";
-    }
+    const { projectPath: derivedProjectPath, workspaceName } = cliWorkspaceIdentity(
+      normalizedWorkspacePath,
+      this.config.srcDir,
+      runtimeIdentity
+    );
+    const derivedProjectName =
+      projectName && projectName.trim().length > 0
+        ? projectName.trim()
+        : PlatformPaths.basename(derivedProjectPath) || "unknown";
 
     const metadata: FrontendWorkspaceMetadata = {
       id: this.workspaceId,
@@ -5266,6 +5457,8 @@ export class AgentSession {
       projectPath: derivedProjectPath,
       namedWorkspacePath: normalizedWorkspacePath,
       runtimeConfig: runtimeConfig ?? DEFAULT_RUNTIME_CONFIG,
+      // Undefined without --output-schema: the config entry then has no such field.
+      taskOutputSchema,
     };
 
     // Write metadata directly to config.json (single source of truth)
@@ -5297,12 +5490,13 @@ export class AgentSession {
       return Err(createUnknownSendMessageError(SESSION_SHUTDOWN_SEND_BLOCKED_MESSAGE));
     if (internal?.preparation)
       return this.prepareMessage(message, options, internal, internal.preparation);
+    const acceptanceOrigin = internal?.acceptanceOrigin ?? "manual";
     if (!internal?.readCompactionAdmission) {
       const admission = internal?.recoveryReplacement
         ? Promise.resolve(Ok(internal.recoveryReplacement))
         : this.historyService.captureCompactionReplacement(this.workspaceId, {
             onRepaired: () => this.clearUsageState(),
-            replaceUnreadable: (internal?.acceptanceOrigin ?? "manual") === "manual",
+            replaceUnreadable: acceptanceOrigin === "manual",
           });
       internal = { ...internal, readCompactionAdmission: () => admission };
     }
@@ -5310,15 +5504,13 @@ export class AgentSession {
     // PREPARING or exits: an auto-retry whose backoff ends meanwhile defers instead of moving the
     // turn under the send. Only user sends: their acceptance cancels the pending retry anyway.
     const releaseManualPreflight =
-      internal?.synthetic !== true && (internal?.acceptanceOrigin ?? "manual") === "manual"
+      internal?.synthetic !== true && acceptanceOrigin === "manual"
         ? this.beginManualSendPreflight()
         : undefined;
     const attempt: PreparationAttempt = {
       intent: "send",
-      acceptanceOrigin: internal?.acceptanceOrigin ?? "manual",
-      compactionAdmissionStale: this.captureCompactionAdmission(
-        internal?.acceptanceOrigin ?? "manual"
-      ),
+      acceptanceOrigin,
+      compactionAdmissionStale: this.captureCompactionAdmission(acceptanceOrigin),
       owner: internal?.turnReservation,
       expectedTurn: this.coordinator.turnId,
       outcome: "preparing",
@@ -5326,6 +5518,7 @@ export class AgentSession {
       queued: internal?.turnReservation != null || internal?.dequeued === true,
       failureNotified: false,
       onFailure: internal?.onAcceptedPreStreamFailure,
+      cliReceipt: internal?.cliReceipt,
       releaseManualPreflight,
       sendIdentities: internal?.sendIdentities,
     };
@@ -5883,6 +6076,7 @@ export class AgentSession {
       return Ok(undefined);
     }
     if (leaseRefusal != null) return Err(createUnknownSendMessageError(leaseRefusal));
+    await this.adoptSavedExperiments();
 
     // Capture before the first automatic gate: a foreign Stop discovered during preparation
     // belongs to a later admission and cannot grant this attempt replacement authority.
@@ -6280,35 +6474,6 @@ export class AgentSession {
             })
           : undefined;
 
-    // A fork starts its abandoned-branch summary in the background so the fork
-    // itself returns fast; the first send must then await that pending row so
-    // it keeps its position BEFORE this turn's user message and request build
-    // (the "summary lands before the next request" contract). Bounded by the
-    // generation deadline; resolves immediately when nothing is pending.
-    const pendingBranchSummary = await awaitPendingBranchSummary(
-      this.workspaceId,
-      // Session dir enables the cross-process pending-marker wait (r48): a
-      // fork registered in another backend has no entry in this process.
-      {
-        sessionDir: path.join(this.config.sessionsDir, this.workspaceId),
-        locks: this.historyService.locks,
-      }
-    );
-    // Workspace removal disposes the session and cancels the summary writer
-    // while this send is parked on the await above; every append between here
-    // and the late pre-stream disposed check would recreate the session
-    // directory removal is about to delete. Bail exactly like that check
-    // (nothing durable has been persisted for this turn yet, so a plain Ok is
-    // safe — no monitor wake can be past its point of no return here).
-    if (this.coordinator.disposed) {
-      return Ok(undefined);
-    }
-    if (pendingBranchSummary) {
-      // The renderer loaded history before the background row landed; surface
-      // it without requiring a reload.
-      this.emitChatEvent({ ...pendingBranchSummary, type: "message" });
-    }
-
     // The shared completion owns the edit reservation: a reentrant PREPARING observer
     // may retire admission back to idle, but queued work must still wait for failure cleanup.
 
@@ -6481,8 +6646,7 @@ export class AgentSession {
       // A rejected turn whose durable stamp failed can still be unstamped
       // here: after a restart, startup recovery runs asynchronously and the
       // in-memory quarantine is empty. The truncation below removes rows for
-      // good and the abandoned-branch summarizer reads them (possibly on
-      // another provider), so the marker/record-gated repair must land first.
+      // good, so the marker/record-gated repair must land first.
       await this.loadAutoRetryEnabledPreference();
       await this.repairUnstampedRejectedTurn();
 
@@ -6571,44 +6735,6 @@ export class AgentSession {
       if (truncateResult.success) {
         editTailTruncated = true;
         editTailDelete.sequences = historySequencesOf(truncateResult.data.removedMessages);
-        // RLM mode: summarize the truncated tail into a durable labeled row
-        // BEFORE the edited user message is appended and this turn's request is
-        // built (log purity by construction). Best-effort with a hard deadline —
-        // never blocks or fails the edit beyond that bound. Registered (r57
-        // P1): workspace removal racing this await must find a cancellation
-        // handle in clearPendingBranchSummary, or the writer's late append
-        // could recreate the just-deleted session directory.
-        // The abandoned replies were generated with the RETAINED context in
-        // the model's context; a project skill there taints them even though
-        // its row survives the truncation. Unreadable history: assume tainted.
-        const retainedRows = await this.historyService.getHistoryFromLatestBoundary(
-          this.workspaceId
-        );
-        const branchSummaryMessage = await runInlineAbandonedBranchSummary({
-          historyService: this.historyService,
-          aiService: this.aiService,
-          workspaceId: this.workspaceId,
-          // Rejected rows (durably stamped, or quarantined after a failed
-          // stamp) are transcript-only: the side-channel summarizer must not
-          // distill them either.
-          abandonedMessages: this.excludeRejectedRows(truncateResult.data.removedMessages),
-          priorContextCarriesProjectSkillContent:
-            !retainedRows.success || messagesCarryProjectSkillContent(retainedRows.data),
-          // The summarizer may run on another provider: without Project Trust it
-          // sees a copy that withholds project skill content, and content kept
-          // under trust is re-verified right before its request.
-          projectTrusted: await this.isRoutedProjectSkillTurnStillTrusted(),
-          recheckProjectTrust: () => this.isRoutedProjectSkillTurnStillTrusted(),
-          isExperimentEnabled: (experimentId) => this.aiService.isExperimentEnabled(experimentId),
-          // Side-channel spend must reach session usage / the cost UI.
-          ...(this.sessionUsageService ? { sessionUsageService: this.sessionUsageService } : {}),
-        });
-        if (branchSummaryMessage) {
-          // The renderer just truncated its visible chat; surface the durable
-          // summary row without requiring a history reload.
-          this.flushEditTailDelete(editTailDelete);
-          this.emitChatEvent({ ...branchSummaryMessage, type: "message" });
-        }
       }
     }
 
@@ -6776,32 +6902,32 @@ export class AgentSession {
       }
     }
 
-    // RLM keep-recent floor: stamp compaction requests (manual /compact,
-    // mid-stream forced, idle) with the durable tail-start sequence before the
-    // row is persisted. No-op when RLM is off. Takes the routing-aware
-    // metadata so a routed re-stamp (requestedModel) survives; the two stamps
-    // touch disjoint metadata types (compaction-request vs agent-skill).
-    const stampedMuxMetadata =
-      isCompactionRequest && muxMetadataForMessage?.type === "compaction-request"
-        ? await this.withKeepRecentTailStamp(
-            classifyUserTurn
-              ? await this.withAutoRoutedFollowUp(
-                  muxMetadataForMessage,
-                  optionsForStream,
-                  routingDimensions,
-                  cancelSignal,
-                  attempt
-                )
-              : muxMetadataForMessage
+    // Takes the routing-aware metadata, so a routed re-stamp (requestedModel) survives.
+    const routedMuxMetadata =
+      isCompactionRequest &&
+      muxMetadataForMessage?.type === "compaction-request" &&
+      classifyUserTurn
+        ? await this.withAutoRoutedFollowUp(
+            muxMetadataForMessage,
+            optionsForStream,
+            routingDimensions,
+            cancelSignal,
+            attempt
           )
         : muxMetadataForMessage;
     // A manual /compact whose follow-up the hooks checked: that run's context belongs to the
     // follow-up (the message the model acts on), so it travels there instead of onto this
     // summarization request. Context from texts batched behind the request stays on this row.
-    const persistedMuxMetadata =
-      pluginSend.followUpHook != null && stampedMuxMetadata?.type === "compaction-request"
-        ? withHookedCompactionFollowUp(stampedMuxMetadata, pluginSend.followUpHook.context)
-        : stampedMuxMetadata;
+    const hookedMuxMetadata =
+      pluginSend.followUpHook != null && routedMuxMetadata?.type === "compaction-request"
+        ? withHookedCompactionFollowUp(routedMuxMetadata, pluginSend.followUpHook.context)
+        : routedMuxMetadata;
+    // A /compact follow-up launches its turn exactly when this send does; a flag that arrived in
+    // the metadata is dropped.
+    const persistedMuxMetadata = withCompactionFollowUpLaunch(
+      hookedMuxMetadata,
+      launchesTurnOf(internal)
+    );
 
     // Routed sends report the class model and the effective thinking level
     // back to the caller so successful-send telemetry attributes the
@@ -6910,6 +7036,7 @@ export class AgentSession {
         // cannot reactivate its successor during chat-tail reconciliation.
         ...(goalKind != null && internal?.goalId != null ? { goalId: internal.goalId } : {}),
         ...(taskTurnKind != null ? { taskTurnKind } : {}),
+        ...launchIdFields(launchesTurnOf(internal), messageId),
         // Persist the queue-entry authoring time so goal-safety reconciliation
         // can re-derive the pre-goal/post-goal distinction after a restart.
         ...(internal?.enqueuedAtMs != null ? { enqueuedAtMs: internal.enqueuedAtMs } : {}),
@@ -7004,7 +7131,7 @@ export class AgentSession {
       contextBudgetPrefix[0]?.metadata?.muxMetadata?.type === "context-window-rollover";
     // Pre-turn rows cannot ride the on-send compaction follow-up (its durable
     // metadata carries only text + send options), and compacting a payload row
-    // away would dangle the trigger's message-ID reference. Family sends are
+    // away would dangle the trigger's message-ID reference. Agent messages are
     // small and bounded, so skip on-send compaction for them; mid-stream
     // forcing still protects the context limit.
     // Consent recheck before the on-send compaction request and the turn's
@@ -7125,6 +7252,7 @@ export class AgentSession {
         goalKind,
         goalId: internal?.goalId,
         taskTurnKind,
+        launchesTurn: launchesTurnOf(internal),
         muxMetadata: typedMuxMetadata,
         // Pre-routing options/model: the deferred follow-up re-enters
         // sendMessage with the same skill metadata and re-resolves routing at
@@ -7280,7 +7408,7 @@ export class AgentSession {
 
     // r41: reject before persisting the turn's rows when a context-discarding
     // mutation is in flight or completed after this send entered — otherwise
-    // rows composed against the discarded context (snapshots, family
+    // rows composed against the discarded context (snapshots, agent message
     // payloads, the user row) land in the fresh transcript even though the
     // PREPARING gate below refuses the turn. Still pre-acceptance here, so a
     // plain Err keeps cancellation/rollback contracts clean. Mutations also
@@ -7464,8 +7592,8 @@ export class AgentSession {
     // exit. They still join the rollback set for in-process failures.
     // hasPreTurnMessages implies autoCompactionMessage === null (exempted above).
     for (const preTurnMessage of internal?.preTurnMessages ?? []) {
-      // Family payloads are the only producer today: synthetic assistant rows
-      // only, so a future caller cannot smuggle user-role content past the
+      // Agent message payloads are the only producer today: synthetic assistant
+      // rows only, so a future caller cannot smuggle user-role content past the
       // provenance rules or non-synthetic rows past queue/restore projections.
       assert(
         preTurnMessage.role === "assistant" && preTurnMessage.metadata?.synthetic === true,
@@ -7670,6 +7798,7 @@ export class AgentSession {
             internal?.goalId,
             taskTurnKind,
             cancelSignal,
+            rowTimestampMs(userMessage),
             // A prepared request bakes its turn options in NOW, not at start():
             // the gate streamWithHistory passes later cannot be added to it, so
             // the routed turn's consent gate rides the preparation itself.
@@ -7698,7 +7827,7 @@ export class AgentSession {
           if (isAdmissionStale() || this.coordinator.admissionBlocked || this.coordinator.closing) {
             return Err(createUnknownSendMessageError(CONTEXT_MUTATION_SEND_BLOCKED_MESSAGE));
           }
-          // Invalidate disposable/kernel state before publication. Pending carryover must
+          // Invalidate disposable state before publication. Pending carryover must
           // wait for the writer's generation fence or it still qualifies as current.
           await this.applyContextResetSideEffects({ deferCarryoverDiscard: true });
         }
@@ -7802,11 +7931,8 @@ export class AgentSession {
     }
 
     if (contextRollover) {
-      // Branch summaries must remain discoverable if the append/rollback failed. Only
-      // discard their registration once the new window has crossed the rollback horizon.
       this.contextController.clearBudgetState();
       (internal?.onContextWindowRollover ?? this.onContextWindowRollover)?.();
-      await clearPendingBranchSummary(this.workspaceId);
     } else if (tokenBudgetActive) {
       this.contextController.onSendAccepted(userMessage, contextBudgetPrefix);
     }
@@ -8081,23 +8207,10 @@ export class AgentSession {
     const startPreparedStream = async (
       startup: PreparationAttempt
     ): Promise<AgentSessionResult<SendMessageAccepted | undefined>> => {
-      if (
-        !this.coordinator.isCurrentTurn(preparedTurn) ||
-        preparedTurnAbortController.signal.aborted
-      ) {
-        await this.settlePreparationFailure(
-          startup,
-          createUnknownSendMessageError("Accepted stream startup was canceled before it began.")
-        );
-        return Ok(ACCEPTED_WITHOUT_STREAM);
-      }
-      // Background processes are workspace-scoped, not context-scoped. Compaction must preserve
-      // processes, monitors, and queued wakes so a waiting agent is not stranded.
-      // Note: Follow-up content for compaction is now stored on the summary message
-      // and dispatched via dispatchPendingFollowUp() after compaction completes.
-      // This provides crash safety - the follow-up survives app restarts.
-
-      if (this.coordinator.disposed || preparedTurnAbortController.signal.aborted) {
+      const { signal } = preparedTurnAbortController;
+      const beforeStart = startup.cliReceipt?.beforeStart;
+      if (beforeStart) await this.awaitCliStart(startup, preparedTurnAbortController, beforeStart);
+      if (!this.coordinator.isCurrentTurn(preparedTurn) || signal.aborted) {
         await this.settlePreparationFailure(
           startup,
           createUnknownSendMessageError("Accepted stream startup was canceled before streaming.")
@@ -8106,7 +8219,7 @@ export class AgentSession {
       }
 
       // Consent check before streamWithHistory's startup work: every await
-      // since the last gate (branch summary, file snapshot, MCP snapshots,
+      // since the last gate (file snapshot, MCP snapshots,
       // history writes) is a revocation window — on edits those all run
       // AFTER truncation. Post-acceptance, so the rejection settles as an
       // accepted pre-stream failure (the emitted stream error is the visible
@@ -8129,7 +8242,7 @@ export class AgentSession {
         undefined,
         undefined,
         agentInitiated,
-        preparedTurnAbortController.signal,
+        signal,
         goalKind,
         internal?.goalId,
         taskTurnKind,
@@ -8153,7 +8266,7 @@ export class AgentSession {
         await this.settlePreparationFailure(startup, streamResult.error);
         return Ok(ACCEPTED_WITHOUT_STREAM);
       }
-      if (streamResult.success && preparedTurnAbortController.signal.aborted) {
+      if (streamResult.success && signal.aborted) {
         await this.settlePreparationFailure(
           startup,
           createUnknownSendMessageError("Accepted stream startup was canceled during preparation.")
@@ -8708,16 +8821,13 @@ export class AgentSession {
     this.lastUsageState = undefined;
     this.contextController.reset("settings-changed");
     this.clearFileState();
-    await this.discardMemoryContext();
+    await this.discardWindowState();
     if (!options?.deferCarryoverDiscard) await this.discardContextResetCarryover();
     try {
-      await sandboxHostService.discardScope(
-        this.workspaceId,
-        path.join(this.config.sessionsDir, this.workspaceId)
-      );
+      await discardDerivedContextState(path.join(this.config.sessionsDir, this.workspaceId));
     } catch (error) {
       throw new Error(
-        `The sandbox kernel state could not be durably invalidated (${getErrorMessage(error)}). The sandbox stays unavailable and cleared variables may reappear after a restart.`,
+        `The saved bash outputs could not be deleted (${getErrorMessage(error)}). Later commands may still read output from the cleared context.`,
         { cause: error }
       );
     }
@@ -9002,6 +9112,7 @@ export class AgentSession {
           context.goalId,
           context.taskTurnKind,
           undefined,
+          undefined,
           // The fresh window copies the routed turn's snapshot rows: the class
           // provider must not receive them without the turn's consent verdict.
           this.bindRolloverConsentGate(context.routedConsentRejection, rows, retryMemoryConsent),
@@ -9060,7 +9171,6 @@ export class AgentSession {
       this.acceptedFileSnapshotBaseline = copiedFileBaseline;
       this.contextController.clearBudgetState();
       this.onContextWindowRollover?.();
-      await clearPendingBranchSummary(this.workspaceId);
       if (!this.coordinator.isCurrentTurn(turn) || !this.coordinator.isCurrentOperation(operation))
         return Ok(undefined);
       for (const row of rows) this.emitChatEvent({ ...row, type: "message" });
@@ -9106,6 +9216,8 @@ export class AgentSession {
     goalId: string | undefined,
     taskTurnKind: TaskTurnKind | undefined,
     signal?: AbortSignal,
+    /** StreamMessageOptions.sentRowAtMs; context recovery retries a request and passes none. */
+    sentRowAtMs?: number,
     // The request is built NOW (turn options included), not at start(): a
     // routed turn's consent gate must be part of the preparation.
     preDispatchConsentGate?: StreamMessageOptions["preDispatchConsentGate"],
@@ -9120,6 +9232,7 @@ export class AgentSession {
     const cache = new Map<string, CachedMemoryContext>();
     // The rows open the new window, so its first row keys the saved context.
     const windowKey = contextWindowKey(messages);
+    const experiments = this.liveExperimentSet();
 
     const providersConfig = this.getProvidersConfigSafe();
     const minThinkingLevel = resolveMinimumThinkingLevel(
@@ -9138,6 +9251,7 @@ export class AgentSession {
     if (signal?.aborted) cancelAdmission();
     else signal?.addEventListener("abort", cancelAdmission, { once: true });
     const optionsMuxMetadata = options?.muxMetadata as MuxMessageMetadata | undefined;
+    const lastUserMessage = findLastRetryUserMessage(messages);
     let prepared: Result<PreparedStreamMessage, SendMessageError>;
     try {
       prepared = await this.aiService.prepareStreamMessage({
@@ -9172,9 +9286,13 @@ export class AgentSession {
           extractAcpDelegatedTools(optionsMuxMetadata),
         muxMetadata: resolveStreamMuxMetadata(
           optionsMuxMetadata,
-          findLastRetryUserMessage(messages)?.metadata?.muxMetadata,
+          lastUserMessage?.metadata?.muxMetadata,
           messages
         ),
+        // The prepared request builds its tools now, so it needs the origin streamWithHistory
+        // resolves for the same turn: a process wake's window runs as the wake did.
+        turnOrigin: resolveTurnOrigin(optionsMuxMetadata, lastUserMessage, agentInitiated),
+        sentRowAtMs,
         recordFileState: this.fileChangeTracker.record.bind(this.fileChangeTracker),
         recordProposedPlan: this.recordProposedPlan,
         postCompactionAttachments: null,
@@ -9185,7 +9303,8 @@ export class AgentSession {
               excludeProjectSkillContent: memoryConsent?.excludeProjectSkillContent === true,
             },
             cache,
-            { windowKey }
+            { windowKey },
+            experiments
           );
           if (memoryConsent && memoryContext?.carriesProjectSkillContent === true) {
             memoryConsent.carriesProjectSkillContent = true;
@@ -9206,9 +9325,11 @@ export class AgentSession {
         strictAgentResolution: options?.strictAgentResolution,
         hasQueuedMessages: this.hasQueuedMessages.bind(this),
         getQueuedInputStopCause: this.getQueuedInputStopCause.bind(this),
+        queueSettledStepInput: this.queueSettledStepInput.bind(this),
         contextBudgetRolloverAvailable:
-          this.contextController.isTokenBudgetActive(options) &&
+          this.contextController.isTokenBudgetActive(options, (id) => experiments.has(id)) &&
           this.contextController.autoCompactionThreshold(modelString) < 1,
+        enabledExperiments: experiments,
         onStepSettled: this.contextController.stepSettlement({ kind: "prepared" }),
         requestAssemblySnapshot: snapshot,
       });
@@ -9230,10 +9351,13 @@ export class AgentSession {
         : prepared;
     return Ok({
       start: async (startOptions) => {
-        // The candidate's snapshot is the new window's frozen memory context. Save it before
-        // the stream: a restart during this turn must not rebuild the window's bytes.
+        // The candidate's snapshot is the new window's frozen memory context and experiment
+        // set. Save them before the stream: a restart during this turn must not rebuild the
+        // window's bytes.
         this.memoryContextByModelString = cache;
-        await this.persistMemoryContext(cache, windowKey, { force: true });
+        this.windowExperiments = experiments;
+        this.unverifiedExperimentsWindowKey = undefined;
+        await this.persistWindowState(cache, windowKey, { force: true });
         return prepared.data.start(startOptions);
       },
       [Symbol.asyncDispose]: () => prepared.data[Symbol.asyncDispose](),
@@ -9562,30 +9686,6 @@ export class AgentSession {
     };
   }
 
-  /** True when RLM-mode history behaviors (keep-recent compaction floor) apply. */
-  private isRlmCompactionEnabled(): boolean {
-    return isRlmModeEnabled((experimentId: ExperimentId) =>
-      this.aiService.isExperimentEnabled(experimentId)
-    );
-  }
-
-  /**
-   * Compute the durable keep-recent stamp for a compaction request (RLM mode).
-   *
-   * The stamp records the historySequence where the preserved tail starts so
-   * live request assembly, compaction completion, and replay all derive the
-   * exact same tail from durable rows. Returns undefined when RLM is off,
-   * when history cannot be read (self-healing: compaction proceeds without a
-   * tail), or when the tail clamps away entirely.
-   */
-  private computeKeepRecentTailStamp(): Promise<{ startHistorySequence: number } | undefined> {
-    return computeKeepRecentTailStamp(
-      this.historyService,
-      this.workspaceId,
-      this.isRlmCompactionEnabled()
-    );
-  }
-
   /**
    * A user-built compaction request (`/compact` plus a follow-up, or compact-and-retry after
    * a context overflow) is never routed itself, but the follow-up it carries is the user's
@@ -9632,14 +9732,6 @@ export class AgentSession {
         },
       },
     };
-  }
-
-  /** Stamp a compaction-request metadata payload with the keep-recent tail (no-op when RLM is off). */
-  private async withKeepRecentTailStamp(
-    metadata: Extract<MuxMessageMetadata, { type: "compaction-request" }>
-  ): Promise<MuxMessageMetadata> {
-    const stamp = await this.computeKeepRecentTailStamp();
-    return stamp === undefined ? metadata : { ...metadata, keepRecentTail: stamp };
   }
 
   // Request construction stays session-owned: it resolves live workspace compact settings
@@ -9827,7 +9919,7 @@ export class AgentSession {
     signal: AbortSignal | undefined,
     attempt: PreparationAttempt
   ): Promise<ResolvedSendMessageOptions> {
-    const experimentEnabled = this.aiService.isExperimentEnabled(EXPERIMENT_IDS.AUTO_MODEL_ROUTING);
+    const experimentEnabled = this.windowExperimentSet().has(EXPERIMENT_IDS.AUTO_MODEL_ROUTING);
     if (!experimentEnabled) return options;
 
     const fallback = (
@@ -10296,6 +10388,26 @@ export class AgentSession {
     };
   }
 
+  // Before there is a stream for Stop to interrupt, a CLI turn may be awaiting capacity.
+  private pendingCliStart?: AbortController;
+
+  private async awaitCliStart(
+    attempt: PreparationAttempt,
+    controller: AbortController,
+    start: NonNullable<CliSendReceipt["beforeStart"]>
+  ) {
+    if (attempt.compactionAdmissionStale()) {
+      controller.abort();
+      return;
+    }
+    this.pendingCliStart = controller;
+    try {
+      await start(AbortSignal.any([controller.signal, this.closingSignal]));
+    } finally {
+      if (this.pendingCliStart === controller) this.pendingCliStart = undefined;
+    }
+  }
+
   private pendingStopCompletion?: AbortController;
 
   async cancelCompaction(
@@ -10310,6 +10422,7 @@ export class AgentSession {
   ): Promise<Result<void>> {
     this.pendingStopCompletion?.abort();
     this.compactionStopGeneration++;
+    this.pendingCliStart?.abort();
     this.pendingResumeIntent?.abort();
     this.coordinator.abandonCompaction();
     this.contextController.reset("user-interrupt");
@@ -10409,6 +10522,7 @@ export class AgentSession {
     soft?: boolean;
     abandonPartial?: boolean;
     preserveCompactionIntent?: boolean;
+    sendQueuedImmediately?: boolean;
     onCompactionCanceled?: (capture: CompactionReplacementCapture) => void;
     onCompactionSettled?: () => void;
     deferCompactionSettlement?: (
@@ -10417,15 +10531,22 @@ export class AgentSession {
   }): Promise<AgentSessionInterruptResult> {
     this.assertNotDisposed("interruptStream");
     this.abortTurnStopHooksOnHardStop(options);
+    const { soft, abandonPartial, sendQueuedImmediately, preserveCompactionIntent } = options ?? {};
     const settled = Promise.withResolvers<boolean>();
     const initiallySettled = Promise.withResolvers<Result<void>>();
     let physicallyStopped = false;
     let settledCapture: CompactionReplacementCapture | undefined;
+    const preserveQueue = sendQueuedImmediately
+      ? this.messageQueue.captureReceiptedQueue()
+      : undefined;
     const cancellation =
-      options?.soft || options?.preserveCompactionIntent
+      soft || preserveCompactionIntent
         ? undefined
         : this.cancelCompaction(false, settled.promise, {
-            onCaptured: options?.onCompactionCanceled,
+            onCaptured: (capture) => {
+              preserveQueue?.(() => generation !== this.compactionStopGeneration, capture);
+              options?.onCompactionCanceled?.(capture);
+            },
             onInitialSettlement: () => initiallySettled.resolve(Ok(undefined)),
             onSettled: (capture) => {
               settledCapture = capture;
@@ -10453,7 +10574,7 @@ export class AgentSession {
     const deferred = cancellation && options?.deferCompactionSettlement;
     const generation = this.compactionStopGeneration;
     // Physical Stop can acknowledge startup abort delivery before that original producer exits.
-    const producerCompletion = this.coordinator.captureInterruptSettlement(options?.soft, true);
+    const producerCompletion = this.coordinator.captureInterruptSettlement(soft, true);
     let producerSettled = producerCompletion === undefined;
     producerCompletion?.then(
       () => {
@@ -10543,8 +10664,8 @@ export class AgentSession {
     // renderer before replacement PREPARING invalidates its operation identity.
     // Startup edits must still preempt a blocked envelope; soft stop only requests
     // a future boundary, so neither joins policy here.
-    const interruptedPolicy = this.coordinator.captureInterruptSettlement(options?.soft);
-    this.contextController.onUserInterrupt({ abandonPartial: options?.abandonPartial === true });
+    const interruptedPolicy = this.coordinator.captureInterruptSettlement(soft);
+    this.contextController.onUserInterrupt({ abandonPartial: abandonPartial === true });
 
     // Explicit user interruption should immediately stop any pending auto-retry loop. Abandon,
     // not a bare cancel: a Stop that also disables auto-retry starts its opt-out before this
@@ -10552,7 +10673,7 @@ export class AgentSession {
     // finds no retry left and stays silent. The renderer must still leave its countdown.
     this.retryManager.abandon("user_interrupt");
 
-    if (options?.soft !== true) {
+    if (soft !== true) {
       this.queuedProviderToolEndAbortInFlight = false;
       this.activeToolCallIds.clear();
     }
@@ -10741,11 +10862,10 @@ export class AgentSession {
     // Re-read at every pre-stream checkpoint below: dispose or shutdown can land while a
     // recovery-initiated stream (which carries no abortSignal) awaits commitPartial, file-change
     // detection, or history reads, and must not reach the provider afterwards.
+    const isTurnLive = () =>
+      this.coordinator.isCurrentTurn(turn) && !this.coordinator.closing && !abortSignal?.aborted;
     const isStreamStartAborted = (): boolean =>
-      preparation?.compactionAdmissionStale() === true ||
-      !this.coordinator.isCurrentTurn(turn) ||
-      this.coordinator.closing ||
-      abortSignal?.aborted === true;
+      preparation?.compactionAdmissionStale() === true || !isTurnLive();
 
     if (isStreamStartAborted()) {
       return Ok(undefined);
@@ -10997,6 +11117,9 @@ export class AgentSession {
       if (!historyResult.success) {
         return await fail(createUnknownSendMessageError(historyResult.error));
       }
+      // The stream's first experiment read comes below: a restarted session takes its window's
+      // saved set here, keyed by the history this stream already read.
+      await this.restoreWindowState(contextWindowKey(historyResult.data));
 
       const lastUserMessage = findLastRetryUserMessage(historyResult.data);
       if (lastUserMessage?.metadata?.contextBudgetRejected) {
@@ -11103,7 +11226,7 @@ export class AgentSession {
       let postCompactionAttachments =
         disablePostCompactionAttachments === true || preparedRequest != null || leaseRefusal != null
           ? null
-          : await this.getPostCompactionAttachmentsIfNeeded(this.isRlmCompactionEnabled());
+          : await this.getPostCompactionAttachmentsIfNeeded();
       if (isStreamStartAborted()) {
         return Ok(undefined);
       }
@@ -11150,11 +11273,14 @@ export class AgentSession {
         lastUserMessage?.metadata?.muxMetadata,
         requestMessages
       );
+      const turnOrigin = resolveTurnOrigin(optionsMuxMetadata, lastUserMessage, agentInitiated);
       // Mid-stream compaction runs after the original send options have already been resolved against
-      // history (notably bash-monitor wakes). Persist the actual correlation used by this stream so the
-      // post-compaction continuation remains the same delegated workspace turn.
+      // history (notably bash-monitor wakes). Persist the actual correlation and turn origin used by
+      // this stream so the post-compaction continuation remains the same delegated workspace turn,
+      // and a process wake's continuation runs as the wake did.
       if (this.activeStreamContext != null) {
         this.activeStreamContext.workspaceTurnMetadata = streamMuxMetadata;
+        this.activeStreamContext.turnOrigin = turnOrigin;
       }
       const acpPromptId =
         normalizeAcpPromptId(options?.acpPromptId) ?? extractAcpPromptId(optionsMuxMetadata);
@@ -11272,6 +11398,11 @@ export class AgentSession {
       } catch (error) {
         return await fail(createUnknownSendMessageError(getErrorMessage(error)));
       }
+      await this.persistWindowState(
+        this.memoryContextByModelString,
+        contextWindowKey(historyResult.data),
+        { force: false }
+      );
       if (isStreamStartAborted()) return Ok(undefined);
       const stopFence = () => !this.stoppedSince(admissionStopEpoch);
       const streamResult = await startRequest({
@@ -11298,6 +11429,7 @@ export class AgentSession {
         delegatedToolNames,
         autoModelRouting: options?.autoModelRoutingRecord,
         muxMetadata: streamMuxMetadata,
+        turnOrigin,
         recordFileState,
         recordProposedPlan: this.recordProposedPlan,
         postCompactionAttachments,
@@ -11337,9 +11469,11 @@ export class AgentSession {
         strictAgentResolution: options?.strictAgentResolution,
         hasQueuedMessages: this.hasQueuedMessages.bind(this),
         getQueuedInputStopCause: this.getQueuedInputStopCause.bind(this),
+        queueSettledStepInput: this.queueSettledStepInput.bind(this),
         contextBudgetRolloverAvailable:
           this.contextController.isTokenBudgetActive(options) &&
           this.contextController.autoCompactionThreshold(modelString) < 1,
+        enabledExperiments: this.windowExperimentSet(),
         requestAssemblySnapshot,
         onStepSettled: this.contextController.stepSettlement({
           kind: "starting",
@@ -11359,7 +11493,7 @@ export class AgentSession {
         openaiTruncationModeOverride,
         ...this.compactionRetryInputBudget(),
         ...this.toolMediaRetryInput(),
-        turnUserRowId: sendUserRowId(preparation),
+        ...sendUserRowOptions(preparation),
         compactionContextRetryAvailable: this.hasCompactionContextRetry(),
         // Mid-turn thinking overrides clamp against the same floor as the
         // send-time level above (single source of truth for the floor).
@@ -11453,14 +11587,10 @@ export class AgentSession {
         this.adoptEvaluatorGoalCharge(preparation);
         // An already-resolved handle can launch recovery synchronously. Release the
         // valid edit's history exclusion first; canceled startup keeps it through its callback.
-        if (
-          this.coordinator.isCurrentTurn(turn) &&
-          !this.coordinator.closing &&
-          !abortSignal?.aborted
-        )
-          this.releasePreparationEdit(preparation);
+        if (isTurnLive()) this.releasePreparationEdit(preparation);
       }
-      this.coordinator.consumeCompletion(operation, streamResult.data).catch((error: unknown) => {
+      const handle = this.joinSendReceipt(streamResult.data, preparation?.cliReceipt);
+      this.coordinator.consumeCompletion(operation, handle).catch((error: unknown) => {
         log.error("Failed to consume turn completion", { error: getErrorMessage(error) });
       });
       completionTransferred = true;
@@ -11470,6 +11600,23 @@ export class AgentSession {
       // failures. A delivered handle keeps ownership through independent engine + policy completion.
       if (!completionTransferred) this.coordinator.finishStartup(operation);
     }
+  }
+
+  // A workspace event can be late or belong to a retry. Hand the sender only this preparation's
+  // engine promise, and join its bookkeeping before terminal policy.
+  private joinSendReceipt(handle: TurnStreamHandle, receipt?: CliSendReceipt): TurnStreamHandle {
+    const dispatched = receipt?.onDispatch?.(handle).catch((error: unknown) => {
+      log.error("Send receipt failed", {
+        requestId: receipt.requestId,
+        workspaceId: this.workspaceId,
+        error: getErrorMessage(error),
+      });
+    });
+    if (dispatched == null) return handle;
+    return {
+      messageId: handle.messageId,
+      completion: Promise.all([handle.completion, dispatched]).then(([result]) => result),
+    };
   }
 
   private resolveCompactionRequest(
@@ -12775,11 +12922,13 @@ export class AgentSession {
       if (handled) {
         // Dispatch follow-up AFTER reset so it can set its own stream state. Child lifecycle
         // settlement defers only when this durable continuation was actually accepted.
-        // RLM keep-recent floor: when tail copies were appended the summary is
-        // not the last row, so target it by ID (stashed in onCompactionComplete).
-        const rlmSummaryId = this.pendingCompactionFollowUpSummaryId;
+        // When tail copies were appended the summary is not the last row, so
+        // target it by ID (stashed in onCompactionComplete).
+        const tailCopySummaryId = this.pendingCompactionFollowUpSummaryId;
         this.coordinator.recordCompactionSummary(null);
-        continuedAfterCompaction = await this.dispatchPendingFollowUp(rlmSummaryId ?? undefined);
+        continuedAfterCompaction = await this.dispatchPendingFollowUp(
+          tailCopySummaryId ?? undefined
+        );
         if (
           !this.coordinator.isCurrentTurn(turn) ||
           !this.coordinator.isCurrentOperation(operation)
@@ -12869,7 +13018,10 @@ export class AgentSession {
           // mistaken for completion. `requestContinuationAfterStreamEnd`
           // below safely no-ops once the goal flips to `complete`.
           if (activeStreamGoalKind === GOAL_CONTINUATION_KIND) {
-            await this.maybeAutoCompleteGoalFromSilentContinuation(streamEndPayload);
+            await this.maybeAutoCompleteGoalFromSilentContinuation(
+              streamEndPayload,
+              sendOptions.toolPolicy
+            );
             if (
               !this.coordinator.isCurrentTurn(turn) ||
               !this.coordinator.isCurrentOperation(operation)
@@ -13105,6 +13257,35 @@ export class AgentSession {
     });
   }
 
+  /** A bash-only turn's todo_write calls are in the side log, as its bash calls' bridged calls. */
+  private async readTodoTurnEndNudge(
+    payload: StreamEndEvent,
+    bridgedCalls: TurnBridgedCalls | undefined
+  ): Promise<string | null> {
+    const needed = await needsTodoTurnEndNudge({
+      sessionDir: path.join(this.config.sessionsDir, this.workspaceId),
+      messageId: payload.messageId,
+      parts: payload.parts,
+      files: this.historyService.files,
+      readBridgedCalls: bridgedCalls?.read,
+    });
+    if (!needed) return null;
+    return bridgedCalls == null ? TODO_TURN_END_NUDGE : BASH_ONLY_TODO_TURN_END_NUDGE;
+  }
+
+  /**
+   * A bash-only turn's `xum tool` calls, which only the side log holds: read at most once per
+   * turn end, and only by a check that needs them. Undefined for any other turn.
+   */
+  private turnBridgedCalls(payload: StreamEndEvent): TurnBridgedCalls | undefined {
+    if (payload.metadata.toolMode !== "bashOnly") return undefined;
+    let read: Promise<BridgedCallsByBashCall> | undefined;
+    return {
+      messageId: payload.messageId,
+      read: () => (read ??= this.historyService.readBridgedCalls(this.workspaceId)),
+    };
+  }
+
   /**
    * Xum's turn-end nudges for the continuation: TODO, then the status page, then layout (see
    * readTurnStopContinuation). `abortSignal` is the turn.stop hooks' (a user Stop or a shutdown).
@@ -13125,20 +13306,24 @@ export class AgentSession {
       return [];
     }
     const nudges: string[] = [];
-    const todoNudge =
-      provenance.startedByUserMessage &&
-      (await needsTodoTurnEndNudge({
-        sessionDir: path.join(this.config.sessionsDir, this.workspaceId),
-        parts: payload.parts,
-        files: this.historyService.files,
-      }));
-    if (todoNudge) nudges.push(TODO_TURN_END_NUDGE);
+    // A bash-only turn calls Xum's tools as `xum tool` commands: the nudges name those.
+    const bashOnly = payload.metadata.toolMode === "bashOnly";
+    const bridgedCalls = this.turnBridgedCalls(payload);
+    const todoNudge = provenance.startedByUserMessage
+      ? await this.readTodoTurnEndNudge(payload, bridgedCalls)
+      : null;
+    if (todoNudge != null) nudges.push(todoNudge);
     const statusPageNudge = await this.aiService.statusPageTurnEndNudge?.(this.workspaceId, {
       messageId: payload.messageId,
       parts: payload.parts,
+      bashOnly,
+      bridgedCalls,
     });
     if (statusPageNudge != null) nudges.push(statusPageNudge);
-    const layoutNudge = await this.readLayoutNudge(provenance, payload.messageId, abortSignal);
+    const layoutNudge = await this.readLayoutNudge(provenance, payload.messageId, {
+      abortSignal,
+      bashOnly,
+    });
     if (layoutNudge != null) nudges.push(layoutNudge);
     return nudges;
   }
@@ -13152,12 +13337,12 @@ export class AgentSession {
   private async readLayoutNudge(
     provenance: StopContinuationProvenance,
     messageId: string,
-    abortSignal: AbortSignal
+    turn: { abortSignal: AbortSignal; bashOnly: boolean }
   ): Promise<string | null> {
     if (provenance.externallyOwnedTurn) return null;
     const nudge = await this.aiService.layoutTurnEndNudge?.(this.workspaceId, {
       messageId,
-      abortSignal,
+      ...turn,
     });
     return nudge ?? null;
   }
@@ -13194,6 +13379,7 @@ export class AgentSession {
       streamModel: context.modelString,
       autoModelRouting: context.autoModelRouting,
       delegatedWorkspaceTurn: context.workspaceTurnMetadata != null,
+      turnOrigin: context.turnOrigin,
       externallyOwnedTurn: this.isExternallyOwnedTurn(payload, context.options),
       admissionStopEpoch: context.admissionStopEpoch ?? this.getStopEpoch(),
       startedByUserMessage: this.turnStartedByUserMessage,
@@ -13224,8 +13410,12 @@ export class AgentSession {
     options: SendMessageOptions,
     provenance: StopContinuationProvenance
   ): SendMessageOptions & { autoModelRoutingRecord?: AutoModelRoutingRecord } {
+    // A delegated workspace turn queues no continuation (runTurnStopHooks), so only the turn
+    // origin can apply here.
+    const muxMetadata = streamContinuationMuxMetadata({ turnOrigin: provenance.turnOrigin });
     return {
       ...pickStartupRetrySendOptions(options),
+      ...(muxMetadata != null ? { muxMetadata } : {}),
       ...(options.additionalSystemContext !== undefined
         ? { additionalSystemContext: options.additionalSystemContext }
         : {}),
@@ -13313,6 +13503,9 @@ export class AgentSession {
       this.markActiveStreamHadAnyOutput();
       this.emitChatEvent(payload);
     });
+    forward("stream-rewind", (payload) => {
+      this.emitChatEvent(payload);
+    });
     forward("tool-call-start", (payload) => {
       this.markActiveStreamHadAnyOutput();
       this.emitChatEvent(payload);
@@ -13333,7 +13526,14 @@ export class AgentSession {
     forward("task-created", (payload) => {
       this.emitChatEvent(payload);
     });
+    forward("parallel-slot-wait", (payload) => {
+      this.keepParallelSlotWait(payload as ParallelSlotWaitEvent);
+      this.emitChatEvent(payload);
+    });
     forward("workflow-run-attached", (payload) => {
+      this.emitChatEvent(payload);
+    });
+    forward("bridge-call", (payload) => {
       this.emitChatEvent(payload);
     });
     forward("session-usage-delta", (payload) => {
@@ -13580,8 +13780,8 @@ export class AgentSession {
    * During that window the session looks idle (turnPhase IDLE, no stream,
    * the original send's preflight already settled), but interruptForCompaction
    * will imminently call sendMessage directly — bypassing WorkspaceService
-   * entry accounting — so context-discarding mutations and refine publication
-   * must treat it as turn work and refuse.
+   * entry accounting — so context-discarding mutations must treat it as turn
+   * work and refuse.
    */
   hasActiveOrPendingTurnWork(): boolean {
     return this.isBusy() || this.midStreamCompactionPending;
@@ -13634,8 +13834,8 @@ export class AgentSession {
    * Block new turn admission while a context-discarding history mutation
    * (reset, full clear, destructive replace) runs (r40). Unlike
    * edit reservations this does NOT claim busy-ness — the holder requires an
-   * idle session — it refuses turn starts during the mutation's awaits
-   * (refine drain + cross-process lock, up to seconds) that would otherwise
+   * idle session — it refuses turn starts during the mutation's awaits (up
+   * to seconds) that would otherwise
    * snapshot the about-to-be-discarded transcript and stream across the
    * mutation, repopulating the cleared context with derived output.
    *
@@ -13693,6 +13893,12 @@ export class AgentSession {
     return { accepted: true };
   }
 
+  // A receipt publishes the answer before terminal policy releases the turn. A remove
+  // immediately after a wait can join that cleanup, but must never wait out a running model.
+  async waitForTerminalCleanup(signal: AbortSignal): Promise<void> {
+    if (this.coordinator.phase === "completing") await this.waitForIdle(signal);
+  }
+
   isPreparingTurn(): boolean {
     return this.coordinator.phase === "preparing";
   }
@@ -13718,6 +13924,7 @@ export class AgentSession {
     message: string,
     options?: SendMessageOptions & { fileParts?: FilePart[] },
     internal?: {
+      cliReceipt?: CliSendReceipt;
       /** The send ids the queued entry keeps; see MessageQueue sendIdentities. */
       sendIdentities?: SendIdentity[];
       /** Never batch this send with other queued input (a held Retry: its ids stay together). */
@@ -13731,6 +13938,8 @@ export class AgentSession {
       workspaceTurnContinuation?: boolean;
       /** Automatic sub-agent turn provenance carried to the dispatched send. */
       taskTurnKind?: TaskTurnKind;
+      /** The send launches its turn (SendMessageInternalOptions.launchesTurn). */
+      launchesTurn?: boolean;
       /** Goal-loop provenance carried to the dispatched send (seals the entry). */
       goalKind?: GoalSyntheticMessageKind;
       goalId?: string;
@@ -13799,11 +14008,13 @@ export class AgentSession {
     return nextDispatchableMode ?? null;
   }
 
-  clearQueue(cancelReason = "Queued message cleared before dispatch."): void {
+  clearQueue(cancelReason = "Queued message cleared before dispatch.", composerOnly = false): void {
     this.assertNotDisposed("clearQueue");
     using _execution = this.coordinator.enterExecution();
-    const callbackSets = this.messageQueue.getClearCallbacks();
-    this.messageQueue.clear();
+    const callbackSets = composerOnly
+      ? this.messageQueue.clearComposer()
+      : this.messageQueue.getClearCallbacks();
+    if (!composerOnly) this.messageQueue.clear();
     this.emitQueuedMessageChanged();
     for (const callbacks of callbackSets) {
       this.notifyQueuedMessageCleared(callbacks, cancelReason);
@@ -13891,6 +14102,31 @@ export class AgentSession {
     this.emitQueuedMessageChanged();
     this.notifyQueuedMessageCleared(callbacks, cancelReason);
     return true;
+  }
+
+  /**
+   * A settled step of the streaming turn, before the queued-input stop check: input that waits
+   * for the step boundary may queue now as this turn's successor. Only into a queue with nothing
+   * to dispatch, so it neither waits behind other input nor holds input behind it. Never rejects:
+   * input that did not queue waits for idle.
+   */
+  private async queueSettledStepInput(): Promise<void> {
+    if (
+      this.onSettledStep == null ||
+      this.coordinator.phase !== "streaming" ||
+      this.queueDispatchBlocked() ||
+      this.hasQueuedMessages()
+    ) {
+      return;
+    }
+    try {
+      await this.onSettledStep();
+    } catch (error: unknown) {
+      log.debug("Settled-step input failed to queue", {
+        workspaceId: this.workspaceId,
+        error: getErrorMessage(error),
+      });
+    }
   }
 
   getQueuedInputStopCause(): QueuedInputStopCause | undefined {
@@ -14776,9 +15012,15 @@ export class AgentSession {
       // consume a replacement entry or notify callbacks already handled by queue removal.
       if (this.messageQueue.peekNext()?.identity !== candidate.identity) return Ok(undefined);
       attempt.queued = true;
-      const { entryId, message, options, internal, enqueuedAtMs } = this.messageQueue.dequeueNext();
+      const {
+        entryId,
+        message,
+        options,
+        internal = {},
+        enqueuedAtMs,
+      } = this.messageQueue.dequeueNext();
       // Synchronously with the dequeue: the entry's ids stay pending (getPendingSendIds).
-      attempt.sendIdentities = internal?.sendIdentities;
+      attempt.sendIdentities = internal.sendIdentities;
       // Admission transfers the cut to this turn; streamStarted or this attempt's failure
       // settlement records the outcome (see QueueCutReceipt).
       const receipt = entryId != null ? this.queueCutReceipts.get(entryId) : undefined;
@@ -14791,8 +15033,9 @@ export class AgentSession {
         read: candidate.inputForRestore,
         readSend: candidate.sendForRestore,
       };
-      attempt.acceptanceOrigin = internal?.acceptanceOrigin ?? "manual";
-      attempt.onFailure = internal?.onAcceptedPreStreamFailure;
+      attempt.acceptanceOrigin = internal.acceptanceOrigin ?? "manual";
+      attempt.onFailure = internal.onAcceptedPreStreamFailure;
+      attempt.cliReceipt = internal.cliReceipt;
       this.dispatchingQueuedEntry = true;
       this.dispatchingQueuedEntryMuxMetadata = options?.muxMetadata;
       this.preparingWorkspaceTurnMetadata = getWorkspaceTurnMuxMetadata(options?.muxMetadata);
@@ -14811,14 +15054,14 @@ export class AgentSession {
         attempt.compactionAdmissionStale = admission;
         attempt.queuedStopAdmission = stopAdmission;
         const captured = stopAdmission?.readCapture();
-        if (captured) internal?.refreshCompactionAdmission?.(admission, captured);
+        if (captured) internal.refreshCompactionAdmission?.(admission, captured);
         else if (!stopAdmission) {
           const fresh = await this.historyService.captureCompactionReplacement(this.workspaceId, {
             onRepaired: () => this.clearUsageState(),
-            replaceUnreadable: (internal?.acceptanceOrigin ?? "manual") === "manual",
+            replaceUnreadable: (internal.acceptanceOrigin ?? "manual") === "manual",
           });
           if (!fresh.success) return Err(createUnknownSendMessageError(fresh.error));
-          internal?.refreshCompactionAdmission?.(admission, fresh.data);
+          internal.refreshCompactionAdmission?.(admission, fresh.data);
         }
       }
       return this.sendMessage(message, options, {
@@ -14889,22 +15132,27 @@ export class AgentSession {
    * partial assistant text must not prematurely finalize the goal.
    */
   private async maybeAutoCompleteGoalFromSilentContinuation(
-    payload: StreamEndEvent
+    payload: StreamEndEvent,
+    callerToolPolicy: ToolPolicy | undefined
   ): Promise<void> {
     if (!this.workspaceGoalService) {
       return;
     }
-    if (payload.metadata.finishReason !== "stop") {
+    const action = silentContinuationGoalAction(payload, hasNoInteractiveUser(callerToolPolicy));
+    if (action === "none") {
       return;
     }
-    if (payload.parts.some((part) => part.type === "dynamic-tool")) {
-      return;
-    }
-    const summary = synthesizeSilentContinuationSummary(payload.parts);
     try {
+      if (action === "pause") {
+        await this.workspaceGoalService.pauseGoalFromSilentContinuation({
+          workspaceId: this.workspaceId,
+          reason: "waiting for you: a bash-only continuation ended with text alone",
+        });
+        return;
+      }
       await this.workspaceGoalService.completeGoalFromSilentContinuation({
         workspaceId: this.workspaceId,
-        completionSummary: summary,
+        completionSummary: synthesizeSilentContinuationSummary(payload.parts),
       });
     } catch (error) {
       // Best-effort: never let goal-completion bookkeeping break the
@@ -15087,7 +15335,7 @@ export class AgentSession {
         return false;
       }
       // Same staleness rule as the startup-recovery branch below: background
-      // writers (family-message and refine-summary rows) can append between
+      // writers (such as agent peer messages) can append between
       // the compaction boundary committing and this stream-end dispatch. Any
       // non-copy row after the targeted summary means the follow-up would
       // continue after unrelated content — do not fire. Model-hidden records
@@ -15154,7 +15402,7 @@ export class AgentSession {
         summaryMessage = newestVisible;
       }
 
-      // RLM keep-recent floor: preserved-tail copies sit after the boundary,
+      // Preserved-tail copies (continuous compaction) sit after the boundary,
       // so "compaction just completed" means the epoch is exactly
       // [summary, ...tail copies]. Any non-copy row after the summary means
       // something else happened and the follow-up must not fire (same
@@ -15554,6 +15802,8 @@ export class AgentSession {
       // reconciliation (Codex P2 PRRT_kwDOPxxmWM6cIv2E).
       goalId: persistedGoalId,
       taskTurnKind: persistedTaskTurnKind,
+      // The follow-up of a send that launched its turn is the rest of that launch.
+      ...launchesTurnFields(followUp.launchesTurn),
       goalContinuation: persistedGoalKind === GOAL_CONTINUATION_KIND,
       // Codex P1 (PRRT_kwDOPxxmWM6cPuMw): re-derived admission guard for the
       // redispatched goal turn (see buildGoalRedispatchAdmission above).
@@ -15850,7 +16100,7 @@ export class AgentSession {
    * post-compaction.json) and the periodic capture of qualified carryover.
    */
   async clearPostCompactionState(): Promise<void> {
-    await this.discardMemoryContext();
+    await this.discardWindowState();
     // In-memory clears stay unconditional: they stop THIS session from
     // injecting carryover even when the durable discard below fails.
     this.compactionOccurred = false;
@@ -15878,24 +16128,25 @@ export class AgentSession {
       excludeProjectSkillContent?: boolean;
     },
     cache = this.memoryContextByModelString,
-    persistence?: { windowKey: string | undefined }
+    persistence?: { windowKey: string | undefined },
+    experiments?: ReadonlySet<ExperimentId>
   ): Promise<MemorySessionContext | undefined> {
     assert(modelString.length > 0, "resolveMemoryContext requires a model string");
     const excludeProjectSkillContent = options?.excludeProjectSkillContent === true;
-    const memoryEnabled = this.aiService.isExperimentEnabled(EXPERIMENT_IDS.MEMORY);
     const windowKey = persistence?.windowKey;
     // The rollover candidate cache belongs to a window that may never start: only the
     // live map is restored from disk.
-    if (cache === this.memoryContextByModelString) await this.restoreMemoryContext(windowKey);
+    if (cache === this.memoryContextByModelString) await this.restoreWindowState(windowKey);
+    const memoryEnabled = (experiments ?? this.windowExperimentSet()).has(EXPERIMENT_IDS.MEMORY);
     const cached = cache.get(modelString);
     if (canReuseMemoryContext(cached, { memoryEnabled, excludeProjectSkillContent })) {
-      await this.persistMemoryContext(cache, windowKey, { force: false });
+      await this.persistWindowState(cache, windowKey, { force: false });
       return cached.context ?? undefined;
     }
 
     // buildMemorySessionContext is an optional AgentSessionAIService capability.
     const context =
-      typeof this.aiService.buildMemorySessionContext === "function"
+      memoryEnabled && typeof this.aiService.buildMemorySessionContext === "function"
         ? await this.aiService.buildMemorySessionContext(this.workspaceId, modelString, {
             excludeProjectSkillContent,
           })
@@ -15906,17 +16157,66 @@ export class AgentSession {
       // Recorded only when set: an entry without it is a trusted turn's context.
       ...(excludeProjectSkillContent ? { excludesProjectSkillContent: true } : {}),
     });
-    await this.persistMemoryContext(cache, windowKey, { force: true });
+    await this.persistWindowState(cache, windowKey, { force: true });
     return context ?? undefined;
   }
 
   /**
-   * Restore the window's saved memory context once per session (the first resolve after a
-   * server restart). The file must name the same window: its first row id. A file left from
-   * an older window (a failed delete, or an older build that crossed a boundary without
-   * deleting it) is ignored. Entries this process already built win: they are what it sent.
+   * The maintainer's rule: an experiment toggle applies to a chat at its next context window.
+   * A toggle changes the system prompt and the tool list, and Anthropic drops each replayed
+   * thinking block whose prefix changed (we send prefixMismatchBehavior "drop_block"). The one
+   * exception: turning off an experiment that grants access applies on the next turn
+   * (EXPERIMENT_WINDOW_POLICY).
    */
-  private restoreMemoryContext(windowKey: string | undefined): Promise<void> {
+  private windowExperimentSet(): ReadonlySet<ExperimentId> {
+    return effectiveWindowExperiments(this.pinnedWindowExperiments(), (id) =>
+      this.aiService.isExperimentEnabled(id)
+    );
+  }
+
+  /** The set the window started with, before revocations (EXPERIMENT_WINDOW_POLICY). Saved. */
+  private pinnedWindowExperiments(): ReadonlySet<ExperimentId> {
+    this.windowExperiments ??= this.liveExperimentSet();
+    return this.windowExperiments;
+  }
+
+  /** The flags as they are now: what a new context window starts with. */
+  private liveExperimentSet(): ReadonlySet<ExperimentId> {
+    return enabledExperimentSet((id) => this.aiService.isExperimentEnabled(id));
+  }
+
+  /**
+   * Once per session, before the first experiment read of startup recovery or a send: take the
+   * saved window set without checking its key, since those paths have not read history yet. It
+   * reads the small saved file, never chat.jsonl (chat open stays windowed, #4961). The stream's
+   * restoreWindowState checks the key and drops a set saved for another window.
+   */
+  private adoptSavedExperiments(): Promise<void> {
+    this.savedExperimentsAdoption ??= (async () => {
+      const saved = await this.memoryContextStore.load();
+      // A restore or a window boundary that ran meanwhile owns the window state.
+      if (saved?.experiments == null || this.memoryContextRestore !== undefined) return;
+      this.windowExperiments = saved.experiments;
+      this.unverifiedExperimentsWindowKey = saved.windowKey;
+    })();
+    return this.savedExperimentsAdoption;
+  }
+
+  /** A set adopted from a file saved for another window: this window takes the live flags. */
+  private checkAdoptedExperiments(windowKey: string): void {
+    const adoptedKey = this.unverifiedExperimentsWindowKey;
+    this.unverifiedExperimentsWindowKey = undefined;
+    if (adoptedKey !== undefined && adoptedKey !== windowKey) this.windowExperiments = undefined;
+  }
+
+  /**
+   * Restore the window's saved state once per session (after a server restart). The file must
+   * name the same window: its first row id. A file left from an older window (a failed delete,
+   * or an older build that crossed a boundary without deleting it) is ignored. Memory entries
+   * this process already built win: they are what it sent. The saved experiment set wins over
+   * one an earlier read pinned.
+   */
+  private restoreWindowState(windowKey: string | undefined): Promise<void> {
     // A blank id (corrupted history row) is no usable key: skip persistence, never throw.
     if (!windowKey) return Promise.resolve();
     this.memoryContextRestore ??= (async () => {
@@ -15924,20 +16224,27 @@ export class AgentSession {
       const saved = await this.memoryContextStore.load();
       // load() returns null when a window boundary ran during the read. A rollover that
       // started meanwhile swapped in its own map: the saved file is not its window.
-      if (this.memoryContextByModelString !== map || saved?.windowKey !== windowKey) return;
+      if (this.memoryContextByModelString !== map) return;
+      this.checkAdoptedExperiments(windowKey);
+      if (saved?.windowKey !== windowKey) return;
       for (const [modelString, cached] of saved.contexts) {
         if (!map.has(modelString)) map.set(modelString, cached);
       }
-      this.savedMemoryContextWindowKey = windowKey;
+      // A file from an older build has no experiment set. Leaving the saved key unset makes the
+      // next save rewrite the file with this window's set.
+      if (saved.experiments != null) {
+        this.windowExperiments = saved.experiments;
+        this.savedMemoryContextWindowKey = windowKey;
+      }
     })();
     return this.memoryContextRestore;
   }
 
   /**
-   * Save the live map for this window. `force: false` (a cache hit) writes only when the file
-   * names another window, for example after a rollover keyed by its own first row.
+   * Save the live window state. `force: false` writes only when the file names another window,
+   * for example after a rollover keyed by its own first row.
    */
-  private async persistMemoryContext(
+  private async persistWindowState(
     cache: Map<string, CachedMemoryContext>,
     windowKey: string | undefined,
     options: { force: boolean }
@@ -15946,16 +16253,19 @@ export class AgentSession {
     if (!windowKey || cache !== this.memoryContextByModelString) return;
     if (!options.force && this.savedMemoryContextWindowKey === windowKey) return;
     // Record the key only after a confirmed write, so a failed save is retried on the next hit.
-    if (await this.memoryContextStore.save(windowKey, cache)) {
+    if (await this.memoryContextStore.save(windowKey, cache, this.pinnedWindowExperiments())) {
       this.savedMemoryContextWindowKey = windowKey;
     }
   }
 
-  /** A window boundary: drop the cached context in memory and on disk. */
-  private async discardMemoryContext(): Promise<void> {
+  /** A window boundary: drop the cached window state in memory and on disk. */
+  private async discardWindowState(): Promise<void> {
     this.memoryContextByModelString.clear();
-    // The saved file belongs to the window that just ended: never restore it.
+    this.windowExperiments = undefined;
+    this.unverifiedExperimentsWindowKey = undefined;
+    // The saved file belongs to the window that just ended: never restore or adopt it.
     this.memoryContextRestore = Promise.resolve();
+    this.savedExperimentsAdoption = Promise.resolve();
     this.savedMemoryContextWindowKey = undefined;
     await this.memoryContextStore.discard();
   }
@@ -15969,9 +16279,7 @@ export class AgentSession {
    *
    * @returns Attachments to inject, or null if none needed
    */
-  private async getPostCompactionAttachmentsIfNeeded(
-    includeReadFiles: boolean
-  ): Promise<PostCompactionAttachment[] | null> {
+  private async getPostCompactionAttachmentsIfNeeded(): Promise<PostCompactionAttachment[] | null> {
     // Check if compaction just occurred (immediate injection with cached post-compaction state)
     const pendingState = await this.contextController.compaction.peekPendingState();
     if (pendingState !== null) {
@@ -15980,16 +16288,16 @@ export class AgentSession {
       this.turnsSinceLastAttachment = 0;
       // Compaction boundary: invalidate the session-cached memory context so
       // the next stream recomputes the index from current files.
-      await this.discardMemoryContext();
+      await this.discardWindowState();
       // Clear file state cache since history context is gone
       this.clearFileState();
 
       return this.buildAttachmentsFromContext({
         diffs: pendingState.diffs,
         loadedSkills: pendingState.loadedSkills,
-        // Read tracking is internal bookkeeping in both modes but only ever
-        // model-visible in RLM mode, keeping RLM-off prompts byte-identical.
-        readFilePaths: includeReadFiles ? pendingState.readFiles : [],
+        // Read tracking feeds continuous compaction's attachments; full compaction never
+        // surfaces it.
+        readFilePaths: [],
         // Compaction just completed, so every already-completed report predates the boundary.
         // Wall clock: TaskService and WorkflowService stamp report completion with Date.now() (#7282).
         reportsCompletedBeforeMs: nodeClock.nowMs(),
@@ -16004,7 +16312,7 @@ export class AgentSession {
       const warm = await this.contextController.compaction.peekCarryoverState();
       this.pendingPostCompactionStateToAcknowledge = warm;
       this.turnsSinceLastAttachment = 0;
-      return this.generatePostCompactionAttachments(includeReadFiles, warm);
+      return this.generatePostCompactionAttachments(warm);
     }
 
     return null;
@@ -16014,7 +16322,6 @@ export class AgentSession {
    * Generate post-compaction attachments by extracting diffs and loaded skills from message history.
    */
   private async generatePostCompactionAttachments(
-    includeReadFiles: boolean,
     warm: Awaited<ReturnType<CompactionHandler["peekCarryoverState"]>>
   ): Promise<PostCompactionAttachment[]> {
     // getHistoryFromLatestBoundary already returns only the active compaction epoch,
@@ -16030,13 +16337,11 @@ export class AgentSession {
     const fileDiffs = extractEditedFileDiffs(epochMessages);
     const loadedSkills = mergeLoadedSkillSnapshots([
       ...(warm?.loadedSkills ?? []),
-      ...extractLoadedSkillSnapshotsFromMessages(epochMessages),
+      ...extractLoadedSkillSnapshotsFromMessages(
+        epochMessages,
+        await this.historyService.readBridgedCalls(this.workspaceId)
+      ),
     ]);
-    // Mirror loadedSkills: cumulative pre-boundary reads carried in memory,
-    // merged with reads from the current epoch (newest-first, capped).
-    const readFilePaths = includeReadFiles
-      ? mergeReadFilePaths(warm?.readFiles ?? [], extractReadFilePaths(epochMessages))
-      : [];
 
     // Reports completed before the latest boundary had their tool results summarized away;
     // anything newer is still visible in the active epoch and would be redundant.
@@ -16047,7 +16352,7 @@ export class AgentSession {
     return this.buildAttachmentsFromContext({
       diffs: fileDiffs,
       loadedSkills,
-      readFilePaths,
+      readFilePaths: [],
       // Wall clock, like the boundary timestamp: report times come from Date.now() (#7282).
       reportsCompletedBeforeMs: boundaryTimestampMs ?? nodeClock.nowMs(),
     });
@@ -16061,7 +16366,7 @@ export class AgentSession {
   private async buildAttachmentsFromContext(context: {
     diffs: FileEditDiff[];
     loadedSkills: LoadedSkillSnapshot[];
-    /** RLM read tracking (already gated by the caller); empty means "do not surface". */
+    /** Read tracking (continuous compaction only); empty means "do not surface". */
     readFilePaths: string[];
     /** Cutoff for the completed-reports index: reports completed before this were summarized away. */
     reportsCompletedBeforeMs: number;
@@ -16081,7 +16386,7 @@ export class AgentSession {
     );
     // Artifacts M4: handles of published artifacts (host session dir; empty without records).
     // Off with the Artifacts experiment: records made while it was on stay out of context.
-    const artifactsIndexAttachment = this.aiService.isExperimentEnabled(EXPERIMENT_IDS.ARTIFACTS)
+    const artifactsIndexAttachment = this.windowExperimentSet().has(EXPERIMENT_IDS.ARTIFACTS)
       ? await generateArtifactsIndexAttachment(
           path.join(this.config.sessionsDir, this.workspaceId)
         ).catch((error: unknown) => {
@@ -16321,10 +16626,8 @@ export class AgentSession {
       : args.workspacePath;
 
     // claude-skills-compat experiment: resolve slash-invoked skills with the same
-    // roots as discovery. Guard for test mocks that may not implement the gate.
-    const includeClaudeSkills =
-      typeof this.aiService.isClaudeSkillsCompatEnabled === "function" &&
-      this.aiService.isClaudeSkillsCompatEnabled();
+    // roots as discovery.
+    const includeClaudeSkills = this.windowExperimentSet().has(EXPERIMENT_IDS.CLAUDE_SKILLS_COMPAT);
     // Resolve project workspaces through the same storage context as the
     // skill tools so subprojects inherit checkout-level skills and plugins
     // across host-local and runtime-backed workspaces. disableWorkspaceAgents
@@ -16684,7 +16987,7 @@ export class AgentSession {
 
   /**
    * Rows quarantined after a failed durable rejection stamp: side-channel
-   * model calls (refine) exclude them like request assembly does.
+   * model calls (memory harvest) exclude them like request assembly does.
    */
   getQuarantinedRejectedRowIds(): ReadonlySet<string> {
     return this.unstampedRejectedRowIds;
@@ -17403,6 +17706,8 @@ export class AgentSession {
     /** Skill-directory variables for directive commands (skillDirectoryEnv). */
     env: Record<string, string>;
   }): Promise<string> {
+    // Live flag, not the window's set: this gate runs SKILL.md shell commands, so turning it off
+    // must stop them at once. Its output lands in a new tail row, so the prefix stays the same.
     if (!this.aiService.isExperimentEnabled(EXPERIMENT_IDS.SKILL_DYNAMIC_CONTEXT)) {
       return args.body;
     }
@@ -17477,27 +17782,6 @@ export class AgentSession {
     }
   }
 
-  private coerceTodoItems(value: unknown): TodoItem[] {
-    if (!Array.isArray(value)) {
-      return [];
-    }
-
-    const result: TodoItem[] = [];
-    for (const item of value) {
-      if (!item || typeof item !== "object") continue;
-
-      const content = (item as { content?: unknown }).content;
-      const status = (item as { status?: unknown }).status;
-
-      if (typeof content !== "string") continue;
-      if (status !== "pending" && status !== "in_progress" && status !== "completed") continue;
-
-      result.push({ content, status });
-    }
-
-    return result;
-  }
-
   private async loadTodoListAttachment(
     excludedItems: Set<string>
   ): Promise<PostCompactionAttachment | null> {
@@ -17510,7 +17794,7 @@ export class AgentSession {
     try {
       const data = await this.historyService.files.promises.readFile(todoPath, "utf-8");
       const parsed: unknown = JSON.parse(data);
-      const todos = this.coerceTodoItems(parsed);
+      const todos = coerceTodoItems(parsed);
       if (todos.length === 0) {
         return null;
       }

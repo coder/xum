@@ -7,6 +7,13 @@ import { MAX_POST_COMPACTION_LOADED_SKILLS } from "@/common/constants/attachment
 import type { LoadedSkillSnapshot } from "@/common/types/attachment";
 import type { AgentSkillFrontmatter, AgentSkillScope } from "@/common/types/agentSkill";
 import { isTurnStartingUserRow, type ModelMessage, type MuxMessage } from "@/common/types/message";
+import type { NestedToolCall } from "@/common/orpc/schemas/message";
+import {
+  bridgedCallsOfPart,
+  NO_BRIDGED_CALLS,
+  type BridgedCallsByBashCall,
+} from "@/common/utils/tools/bridgeCalls";
+import { getToolOutputUiOnly } from "@/common/utils/tools/toolOutputUiOnly";
 import { AgentSkillPackageSchema, AgentSkillScopeSchema } from "@/common/orpc/schemas/agentSkill";
 import {
   extractAgentSkillBodyFromSnapshotText,
@@ -251,11 +258,35 @@ function extractLoadedSkillSnapshotsFromCodeExecutionOutput(
   return snapshots;
 }
 
-function extractLoadedSkillSnapshotsFromMessage(message: MuxMessage): LoadedSkillSnapshot[] {
+/** Bash-only: the agent_skill_read calls a bash call made through `xum tool` (the side log). */
+function extractLoadedSkillSnapshotsFromBridgedCalls(
+  calls: readonly NestedToolCall[]
+): LoadedSkillSnapshot[] {
+  return calls.flatMap((call) => {
+    if (call.toolName !== "agent_skill_read" || call.state !== "output-available") return [];
+    if (call.failed === true) return [];
+    const snapshot = extractLoadedSkillSnapshotFromToolOutput(call.output, call.input);
+    return snapshot ? [snapshot] : [];
+  });
+}
+
+function extractLoadedSkillSnapshotsFromMessage(
+  message: MuxMessage,
+  bridged: BridgedCallsByBashCall
+): LoadedSkillSnapshot[] {
   const snapshots: LoadedSkillSnapshot[] = [];
 
   for (const part of message.parts) {
     if (part.type !== "dynamic-tool" || part.state !== "output-available") {
+      continue;
+    }
+
+    if (part.toolName === "bash") {
+      snapshots.push(
+        ...extractLoadedSkillSnapshotsFromBridgedCalls(
+          bridgedCallsOfPart(bridged, message.id, part)
+        )
+      );
       continue;
     }
 
@@ -344,21 +375,27 @@ export function toolOutputCarriesProjectSkillContent(toolName: unknown, output: 
     toolName === "session_history" ||
     toolName === "task_list"
   ) {
-    return outputIsStampedCodeExecution(output);
+    return outputIsStamped(output);
   }
   // Completed task / task_await results carry a child's report: stamped by the
   // task tools from the persisted report provenance (a grouped result stamps
   // each report and the result).
   if (toolName === "task" || toolName === "task_await") {
-    return outputIsStampedCodeExecution(output) || taskReportsCarryProjectSkillContent(output);
+    return outputIsStamped(output) || taskReportsCarryProjectSkillContent(output);
   }
+  // Bash-only: a skill read through `xum tool` has no row of its own, so the
+  // bash call's result carries the provenance (bashResultCalls.ts).
+  if (toolName === "bash") {
+    return getToolOutputUiOnly(output)?.project_skill_content?.carried === true;
+  }
+  // No tool writes code_execution rows any more; history of older builds still
+  // holds them, and their text still reaches the provider.
   if (toolName === "code_execution") {
-    // The execution's own provenance stamp (CodeExecutionResult
-    // .carriesProjectSkillContent) covers content the guest copied into the
-    // return value or console and records kernel-mode compaction dropped;
-    // the nested scan covers outputs persisted before the stamp existed.
+    // The execution's own provenance stamp covers content the guest copied
+    // into the return value or console and records kernel-mode compaction
+    // dropped; the nested scan covers outputs persisted before the stamp.
     return (
-      outputIsStampedCodeExecution(output) ||
+      outputIsStamped(output) ||
       nestedSkillContentRecords(output).some(nestedSkillRecordCarriesProjectSkillContent)
     );
   }
@@ -368,10 +405,10 @@ export function toolOutputCarriesProjectSkillContent(toolName: unknown, output: 
 function taskReportsCarryProjectSkillContent(output: unknown): boolean {
   if (typeof output !== "object" || output === null) return false;
   const reports = (output as { reports?: unknown }).reports;
-  return Array.isArray(reports) && reports.some(outputIsStampedCodeExecution);
+  return Array.isArray(reports) && reports.some(outputIsStamped);
 }
 
-function outputIsStampedCodeExecution(output: unknown): boolean {
+function outputIsStamped(output: unknown): boolean {
   return (
     typeof output === "object" &&
     output !== null &&
@@ -405,13 +442,15 @@ function summaryCarriesProjectSkillContent(message: MuxMessage): boolean {
 
 /**
  * Every durable summary row a side channel distills from the transcript:
- * compaction and branch summaries, /refine's proposal/audit rows, and a child
- * task's report (distilled from the child's whole context). Unstamped, its
+ * compaction summaries, a child task's report (distilled from the child's
+ * whole context), and the branch summaries and /refine rows of older builds. Unstamped, its
  * provenance is unknown.
  */
 function isDurableSummaryRow(message: MuxMessage): boolean {
   const metadata = message.metadata;
-  const kind = metadata?.muxMetadata?.type;
+  // Read as a plain string: older builds wrote "branch-summary" and "refine-summary" rows, whose
+  // types are gone but whose text still reaches the provider.
+  const kind: string | undefined = metadata?.muxMetadata?.type;
   return (
     metadata?.compactionBoundary === true ||
     (metadata?.compacted !== undefined && metadata.compacted !== false) ||
@@ -510,7 +549,7 @@ export function withholdProjectSkillContentFromRequest(
       // notifications, prompt snapshots) were produced while the content was
       // in context too; only the user's own prompts and turn-starting
       // synthetic requests stay verbatim — unless the row itself is stamped as
-      // carrying (a child's progress report, a forwarded agent message, the
+      // carrying (a child's report, a forwarded agent message, the
       // opening prompt a parent authored for a child task — an agent-written
       // row that is not synthetic): its text IS the content, wherever it sits
       // in the turn and whatever its shape.
@@ -674,7 +713,7 @@ export function redactProjectSkillToolResults(messages: MuxMessage[]): MuxMessag
     // MuxMessageMetadata.carriesProjectSkillContent) is plain assistant text
     // with no structure to redact around: its text is withheld whole, the row
     // (and the context boundary it marks) kept.
-    // Stamped USER rows (a child's report or progress wake, a forwarded agent
+    // Stamped USER rows (a child's report, a forwarded agent
     // message) are withheld by withholdProjectSkillContentFromRequest with
     // their own message; this pass covers assistant rows only.
     // An ordinary assistant turn stamped at dispatch (its request advertised
@@ -703,7 +742,8 @@ export function redactProjectSkillToolResults(messages: MuxMessage[]): MuxMessag
           part.toolName === "session_history" ||
           part.toolName === "task_list" ||
           part.toolName === "task" ||
-          part.toolName === "task_await") &&
+          part.toolName === "task_await" ||
+          part.toolName === "bash") &&
         toolOutputCarriesProjectSkillContent(part.toolName, part.output)
       ) {
         changed = true;
@@ -800,14 +840,19 @@ export function stepMessagesCarryProjectSkillContent(messages: readonly ModelMes
   });
 }
 
+/**
+ * The skills `messages` loaded, newest last. `bridged` adds the agent_skill_read calls that
+ * bash-only bash calls made through `xum tool` (HistoryService.readBridgedCalls).
+ */
 export function extractLoadedSkillSnapshotsFromMessages(
-  messages: MuxMessage[]
+  messages: MuxMessage[],
+  bridged: BridgedCallsByBashCall = NO_BRIDGED_CALLS
 ): LoadedSkillSnapshot[] {
   assert(Array.isArray(messages), "extractLoadedSkillSnapshotsFromMessages requires messages");
 
   const snapshots: LoadedSkillSnapshot[] = [];
   for (const message of messages) {
-    snapshots.push(...extractLoadedSkillSnapshotsFromMessage(message));
+    snapshots.push(...extractLoadedSkillSnapshotsFromMessage(message, bridged));
   }
 
   return mergeLoadedSkillSnapshots(snapshots);

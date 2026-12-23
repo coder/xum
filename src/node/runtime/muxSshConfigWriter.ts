@@ -7,6 +7,7 @@ import {
   MUX_CODER_SSH_BLOCK_END,
   MUX_CODER_SSH_BLOCK_START,
 } from "@/constants/coder";
+import { realpathKeepingBackslash } from "@/node/utils/fs";
 
 interface EnsureMuxCoderSSHConfigFileOptions {
   coderBinaryPath: string;
@@ -153,7 +154,7 @@ async function resolveSSHConfigWritePath(sshConfigPath: string): Promise<string>
 
     try {
       // Fast path: realpath follows full chain when target exists.
-      return await fs.realpath(sshConfigPath);
+      return await realpathKeepingBackslash(sshConfigPath);
     } catch (error) {
       if ((error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
         // Dangling symlink: target doesn't exist yet.

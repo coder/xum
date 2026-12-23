@@ -71,6 +71,7 @@ import {
   isWorktreeRuntime,
   normalizeRuntimeEnablement,
   RUNTIME_ENABLEMENT_IDS,
+  withoutCoderWorkspaceOwnership,
   type RuntimeEnablementId,
 } from "@/common/types/runtime";
 import {
@@ -108,7 +109,9 @@ import {
   DelegatedCreationMarkSchema,
   PendingArchiveSchema,
   PendingRemovalSchema,
+  WorkspaceConfigSchema,
 } from "@/common/schemas/project";
+import { sanitizeLaunchToolPolicy } from "@/common/utils/tools/launchToolPolicyRecord";
 import {
   getValidAgentMessageDispatchMode,
   getValidMessagingTag,
@@ -136,6 +139,19 @@ import { stripTrailingSlashes } from "@/node/utils/pathUtils";
 import { isProviderAutoRouteEligible } from "@/node/utils/providerRequirements";
 import { getContainerName as getDockerContainerName } from "@/node/runtime/DockerRuntime";
 import { deriveProjectHierarchy } from "@/common/utils/subProjects";
+import { isSourceOnly } from "@/common/utils/creatorTree";
+import { backfillCreatorWorkspaceIds, relinkCreatedWorkspaces } from "./creatorWorkspaceIds";
+import {
+  delegatedRegistrationFields,
+  keepDelegatedWorkOfCreatedWorkspaces,
+  keptDelegatedWorkStamp,
+  normalizeDelegatedWorkStamp,
+} from "./delegatedWork";
+import { keptHardStopStamp, normalizeHardStopStamp } from "./hardStopStamp";
+import {
+  keepIsolationOfCreatedWorkspaces,
+  normalizeInheritedMessagingIsolation,
+} from "./messagingIsolation";
 import { deriveSharedTaskCheckouts } from "./sharedTaskCheckouts";
 import { loadOrCreateInstallationId } from "./installationIdentity";
 import {
@@ -915,9 +931,45 @@ function dropRemovedWorkspaceNotifications(
   });
 }
 
-function normalizePersistedWorkspace(
+/**
+ * An empty `id` (hand edit, corruption) names no workspace, so it reads as absent. The row is kept:
+ * it still records a checkout and its settings, and dropping it would strand that checkout with
+ * nothing left to remove it. Without its empty id it is a legacy row without one, which the
+ * read-time id migration gives its generated id and persists; no API call, lock or session
+ * directory can address an empty id (`sessions/` + "" is every session).
+ *
+ * An empty `parentWorkspaceId` stays: it is a damaged child marker, and the messaging tag rule
+ * (sharesMessagingTag) reads any present marker as a child, so a sub-agent that copied its
+ * parent's tag is never promoted into a tagged root. The creator tree already reads it as no
+ * creator, and backfillCreatorWorkspaceIds drops an empty `creatorWorkspaceId`.
+ */
+function dropEmptyWorkspaceId(
   workspace: ProjectConfig["workspaces"][number]
 ): ProjectConfig["workspaces"][number] {
+  if (workspace.id !== "") return workspace;
+  const { id: _empty, ...rest } = workspace;
+  return rest;
+}
+
+function normalizeWorkspaceCliState(persisted: ProjectConfig["workspaces"][number]) {
+  const hasMalformedCliGeneration =
+    persisted.workspaceCliGeneration != null &&
+    !WorkspaceConfigSchema.shape.workspaceCliGeneration.safeParse(persisted.workspaceCliGeneration)
+      .success;
+  const hasMalformedTaskCli =
+    persisted.taskCli !== undefined &&
+    !WorkspaceConfigSchema.shape.taskCli.safeParse(persisted.taskCli).success;
+  if (!hasMalformedCliGeneration && !hasMalformedTaskCli) return persisted;
+  const workspace = { ...persisted };
+  if (hasMalformedCliGeneration) workspace.workspaceCliGeneration = null;
+  if (hasMalformedTaskCli) delete workspace.taskCli;
+  return workspace;
+}
+
+function normalizePersistedWorkspace(
+  raw: ProjectConfig["workspaces"][number]
+): ProjectConfig["workspaces"][number] {
+  const workspace = normalizeWorkspaceCliState(raw);
   const persisted = workspace as ProjectConfig["workspaces"][number] &
     Record<string, unknown> & {
       workflowSchedule?: unknown;
@@ -1006,6 +1058,20 @@ function normalizePersistedWorkspace(
 }
 
 /**
+ * A malformed launch record (hand edit, corruption) would fail output validation of the whole
+ * project list. It reads as sanitizeLaunchToolPolicy reads it, a bound that enables no tool, never
+ * as absent: an absent record lets the next automatic send launch unbounded.
+ */
+function normalizeLaunchToolPolicy(
+  workspace: ProjectConfig["workspaces"][number]
+): ProjectConfig["workspaces"][number] {
+  if (!Object.hasOwn(workspace, "launchToolPolicy")) return workspace;
+  const { launchToolPolicy: raw, ...rest } = workspace;
+  const launchToolPolicy = sanitizeLaunchToolPolicy(raw);
+  return launchToolPolicy == null ? rest : { ...rest, launchToolPolicy };
+}
+
+/**
  * #5569: only `true` on a row without a creation mark is a birth stamp. Anything else (hand edit,
  * corruption) reads as absent, so the active-turn lookup falls back to its global scan. Runs before
  * normalizePersistedWorkspace, so a malformed mark (dropped there) still cancels the stamp.
@@ -1018,6 +1084,16 @@ function normalizeBirthStamp(
   if (stamp === true && workspace.delegatedCreation === undefined) return workspace;
   const { bornWithoutDelegation: _dropped, ...rest } = workspace;
   return rest;
+}
+
+/**
+ * Load-time repairs of task-tree links: shared checkouts follow their owner's path, and legacy rows
+ * name their creator. Returns whether any row changed, so load persists the repair.
+ */
+function deriveTaskTreeLinks(projects: Map<string, ProjectConfig>): boolean {
+  const checkoutsChanged = deriveSharedTaskCheckouts(projects);
+  const creatorsChanged = backfillCreatorWorkspaceIds(projects);
+  return checkoutsChanged || creatorsChanged;
 }
 
 const HAND_EDITABLE_STRING_PROJECT_FIELDS = [
@@ -1135,7 +1211,17 @@ function normalizeProjectRuntimeSettings(projectConfig: ProjectConfig): ProjectC
 
   const workspaces = Array.isArray(record.workspaces) ? record.workspaces : [];
   next.workspaces = workspaces.map((workspace) =>
-    normalizePersistedWorkspace(normalizeBirthStamp(workspace))
+    normalizeLaunchToolPolicy(
+      normalizePersistedWorkspace(
+        normalizeBirthStamp(
+          normalizeHardStopStamp(
+            normalizeDelegatedWorkStamp(
+              normalizeInheritedMessagingIsolation(dropEmptyWorkspaceId(workspace))
+            )
+          )
+        )
+      )
+    )
   );
 
   const projectKind = normalizeProjectKind(record.projectKind);
@@ -1879,9 +1965,11 @@ type ConfigTreeField = {
  */
 export const CONFIG_TREE_FIELDS = [
   "parentWorkspaceId",
+  "creatorWorkspaceId",
   "agentType",
   "agentId",
   "workflowTask",
+  "taskOutputSchema",
   "taskStatus",
   "taskPendingGuidance",
   "taskLaunchError",
@@ -1898,9 +1986,16 @@ export const CONFIG_TREE_FIELDS = [
   "taskExecutionStatus",
 ] as const satisfies readonly ConfigTreeField[];
 
+function workspaceOrigin(row: Workspace) {
+  return isSourceOnly(row)
+    ? { sourceWorkspaceId: row.creatorWorkspaceId, creatorWorkspaceId: undefined }
+    : { creatorWorkspaceId: row.creatorWorkspaceId, sourceWorkspaceId: undefined };
+}
+
 /** Sets each CONFIG_TREE_FIELDS value of `metadata` to the config row's, absent included. */
 function takeTreeFieldsFromConfig(metadata: WorkspaceMetadata, row: Workspace): void {
   for (const key of CONFIG_TREE_FIELDS) Object.assign(metadata, { [key]: row[key] });
+  Object.assign(metadata, workspaceOrigin(row));
 }
 
 /** Marks a build degraded; `fallbackId` names an entry built from its config row alone. */
@@ -2013,6 +2108,41 @@ export const CONFIG_UNCHANGED: unique symbol = Symbol("config unchanged");
 export type ConfigEditTransform = (
   config: ProjectsConfig
 ) => ProjectsConfig | typeof CONFIG_UNCHANGED;
+
+/** Whether a registration's required parent is still the active row it was read as. */
+function isStillActiveParent(
+  parent: Workspace | undefined,
+  workspacePath: string
+): parent is Workspace {
+  return (
+    parent?.path === workspacePath &&
+    parent.pendingRemoval == null &&
+    parent.pendingArchive == null &&
+    !isWorkspaceArchived(parent.archivedAt, parent.unarchivedAt)
+  );
+}
+
+/** addWorkspace's refusals inside its write: the caller's admission, then the required parent. */
+function assertRegistrationAdmitted(
+  config: ProjectsConfig,
+  projectPath: string,
+  options: {
+    requireActiveParent?: { workspaceId: string; workspacePath: string };
+    admit?: (config: ProjectsConfig) => void;
+  }
+): void {
+  options.admit?.(config);
+  const requiredParent = options.requireActiveParent;
+  if (requiredParent == null) return;
+  const parent = config.projects
+    .get(projectPath)
+    ?.workspaces.find((workspace) => workspace.id === requiredParent.workspaceId);
+  if (!isStillActiveParent(parent, requiredParent.workspacePath)) {
+    throw new Error(
+      `Parent workspace ${requiredParent.workspaceId} changed or is being archived/removed; retry from an active workspace.`
+    );
+  }
+}
 
 export class Config {
   readonly rootDir: string;
@@ -3153,7 +3283,7 @@ export class Config {
       configModified = true;
     }
 
-    if (deriveSharedTaskCheckouts(projectsMap)) {
+    if (deriveTaskTreeLinks(projectsMap)) {
       configModified = true;
     }
 
@@ -4669,6 +4799,13 @@ export class Config {
       namedWorkspacePath: workspacePath,
     };
 
+    // A sub-agent sharing its parent's checkout runs on the parent's Coder workspace and never
+    // owns it. Rows older builds wrote copied the parent's ownership; healed here, every reader
+    // (the Coder lifecycle hooks, the archive guards, removal) sees the row as non-owning.
+    if (metadata.taskIsolation === "none") {
+      result.runtimeConfig = withoutCoderWorkspaceOwnership(metadata.runtimeConfig);
+    }
+
     // Check for incompatible runtime configs (from newer xum versions)
     if (isIncompatibleRuntimeConfig(metadata.runtimeConfig)) {
       result.incompatibleRuntime =
@@ -4775,6 +4912,12 @@ export class Config {
     }
   }
 
+  /** Indexed row for hot read-only checks. Only a durable id may authorize a workspace. */
+  findRegisteredWorkspace(workspaceId: string, snapshot: ProjectsConfig) {
+    this.ensureWorkspaceIndex(snapshot);
+    return this.workspaceIndex.get(workspaceId);
+  }
+
   /**
    * This installation's identity (installationIdentity.ts), created on first use under this
    * config's root. Rejects with InstallationIdentityError when the file is unusable.
@@ -4836,8 +4979,7 @@ export class Config {
   } | null {
     const config = this.loadConfigOrDefault({ throwOnError: options?.throwOnError });
 
-    this.ensureWorkspaceIndex(config);
-    const indexed = this.workspaceIndex.get(workspaceId);
+    const indexed = this.findRegisteredWorkspace(workspaceId, config);
     if (indexed) {
       const { projectPath, workspace } = indexed;
       const attributionProjectPath = workspace.projects?.[0]?.projectPath ?? projectPath;
@@ -5232,10 +5374,12 @@ export class Config {
                     }
                   : undefined),
               parentWorkspaceId: workspace.parentWorkspaceId,
+              ...workspaceOrigin(workspace),
               agentType: workspace.agentType,
               agentId: workspace.agentId,
               tags: workspace.tags,
               workflowTask: workspace.workflowTask,
+              taskOutputSchema: workspace.taskOutputSchema,
               bestOf: normalizeWorkspaceBestOf(workspace.bestOf),
               taskStatus: workspace.taskStatus,
               taskPendingGuidance: workspace.taskPendingGuidance,
@@ -5257,6 +5401,7 @@ export class Config {
               pinnedAt: workspace.pinnedAt,
               projects: workspaceProjects,
               subProjectPath: workspace.subProjectPath,
+              cleanupStatus: workspace.cleanupStatus,
             };
 
             // Migrate missing createdAt to config for next load
@@ -5543,10 +5688,12 @@ export class Config {
                     }
                   : undefined),
               parentWorkspaceId: workspace.parentWorkspaceId,
+              ...workspaceOrigin(workspace),
               agentType: workspace.agentType,
               agentId: workspace.agentId,
               tags: workspace.tags,
               workflowTask: workspace.workflowTask,
+              taskOutputSchema: workspace.taskOutputSchema,
               bestOf: normalizeWorkspaceBestOf(workspace.bestOf),
               taskStatus: workspace.taskStatus,
               taskPendingGuidance: workspace.taskPendingGuidance,
@@ -5568,6 +5715,7 @@ export class Config {
               pinnedAt: workspace.pinnedAt,
               projects: workspaceProjects,
               subProjectPath: workspace.subProjectPath,
+              cleanupStatus: workspace.cleanupStatus,
             };
 
             // Save to config for next load
@@ -5627,10 +5775,12 @@ export class Config {
                   }
                 : undefined),
             parentWorkspaceId: workspace.parentWorkspaceId,
+            ...workspaceOrigin(workspace),
             agentType: workspace.agentType,
             agentId: workspace.agentId,
             tags: workspace.tags,
             workflowTask: workspace.workflowTask,
+            taskOutputSchema: workspace.taskOutputSchema,
             bestOf: workspace.bestOf,
             taskStatus: workspace.taskStatus,
             taskPendingGuidance: workspace.taskPendingGuidance,
@@ -5762,26 +5912,24 @@ export class Config {
         workspaceId: string;
         runtimeConfig: WorkspaceMetadata["runtimeConfig"];
       };
+      /**
+       * A delegated creation's mark and creator link (#4983), written only on a new row in its
+       * registration write, as create() writes them.
+       */
+      delegation?: { creatorWorkspaceId: string } & (
+        | { delegatedCreation: NonNullable<Workspace["delegatedCreation"]> }
+        | { bornWithoutDelegation: true }
+      );
+      /**
+       * Runs inside the registration write, before the row lands: a throw refuses the
+       * registration. A created workspace passes its creator admission (#4928) here, so another
+       * backend's cascade archive either sees the row or this write sees its marker.
+       */
+      admit?: (config: ProjectsConfig) => void;
     } = {}
   ): Promise<void> {
     await this.editConfig((config) => {
-      const requiredParent = options.requireActiveParent;
-      if (requiredParent != null) {
-        const parent = config.projects
-          .get(projectPath)
-          ?.workspaces.find((workspace) => workspace.id === requiredParent.workspaceId);
-        if (
-          parent == null ||
-          parent.path !== requiredParent.workspacePath ||
-          parent.pendingRemoval != null ||
-          parent.pendingArchive != null ||
-          isWorkspaceArchived(parent.archivedAt, parent.unarchivedAt)
-        ) {
-          throw new Error(
-            `Parent workspace ${requiredParent.workspaceId} changed or is being archived/removed; retry from an active workspace.`
-          );
-        }
-      }
+      assertRegistrationAdmitted(config, projectPath, options);
       const sourceUpdate = options.sourceRuntimeConfigUpdate;
       if (sourceUpdate != null) {
         const source = [...config.projects.values()]
@@ -5859,6 +6007,7 @@ export class Config {
         agentId: metadata.agentId,
         tags: metadata.tags,
         workflowTask: metadata.workflowTask,
+        taskOutputSchema: metadata.taskOutputSchema,
         bestOf: normalizeWorkspaceBestOf(metadata.bestOf),
         taskStatus: metadata.taskStatus,
         taskPendingGuidance: metadata.taskPendingGuidance,
@@ -5888,10 +6037,21 @@ export class Config {
         const existing = project.workspaces[existingIndex];
         project.workspaces[existingIndex] = {
           ...workspaceEntry,
+          // A stale metadata write must not undo archive or revive a retired CLI binding.
+          archivedAt: existing.archivedAt,
+          unarchivedAt: existing.unarchivedAt,
+          workspaceCliGeneration: existing.workspaceCliGeneration,
           taskAttemptId: existing.taskAttemptId,
           taskAttemptUnproven: existing.taskAttemptUnproven,
+          // Backend-owned (CREATOR_WORKSPACE_ID_DESCRIPTION): kept from the row, so a metadata
+          // round trip can neither drop the link nor name another creator.
+          creatorWorkspaceId: existing.creatorWorkspaceId,
+          // Written only by removal and unpublished: a round trip must not lift the isolation a
+          // moved workspace kept (keepIsolationOfCreatedWorkspaces).
+          inheritedMessagingIsolation: existing.inheritedMessagingIsolation,
           // Server-owned, not part of WorkspaceMetadata (see TaskLaunchStart in taskService).
           taskPromptSendId: existing.taskPromptSendId,
+          taskCli: existing.taskCli,
           taskAttemptRetiredBy: existing.taskAttemptRetiredBy,
           taskTerminalFailure: existing.taskTerminalFailure,
           taskReservationTombstones: existing.taskReservationTombstones,
@@ -5904,6 +6064,10 @@ export class Config {
           delegatedCreation: existing.delegatedCreation,
           // Written only at birth (#5569): kept from the row, never taken from metadata.
           bornWithoutDelegation: existing.bornWithoutDelegation,
+          // Monotone and server-owned: kept from the row, never taken from metadata.
+          ...keptDelegatedWorkStamp(existing),
+          // Server-owned and unpublished on metadata: a round trip must not lift a hard Stop.
+          ...keptHardStopStamp(existing),
           // Monotone (#5174): a metadata round trip never un-marks a migrated plan.
           remotePlanMigrated: existing.remotePlanMigrated,
         };
@@ -5916,6 +6080,8 @@ export class Config {
           ...(options.unrelatedWorkspaceConsentPending === true
             ? { unrelatedWorkspaceConsentPending: true as const }
             : {}),
+          // The delegation with its birth stamp, in the same write, as create() writes them.
+          ...delegatedRegistrationFields(config, options.delegation),
         });
       }
 
@@ -5931,7 +6097,13 @@ export class Config {
    *   it still carries that marker (throws otherwise), so a removal whose marker another backend
    *   took over cannot deregister the workspace under it.
    */
-  async removeWorkspace(workspaceId: string, options?: { removalId?: string }): Promise<void> {
+  /**
+   * Deregister a workspace. The workspaces it created move up to its own creator in the same
+   * write (relinkCreatedWorkspaces), keeping the messaging isolation they inherited from it
+   * (keepIsolationOfCreatedWorkspaces); returns their IDs, whose nesting the caller republishes.
+   */
+  async removeWorkspace(workspaceId: string, options?: { removalId?: string }): Promise<string[]> {
+    let moved: string[] = [];
     await this.editConfig((config) => {
       if (options?.removalId != null) {
         const row = [...config.projects.values()]
@@ -5941,6 +6113,11 @@ export class Config {
           throw new Error(`Workspace ${workspaceId} is no longer held by this removal`);
         }
       }
+      keepIsolationOfCreatedWorkspaces(config, workspaceId, (id) =>
+        this.getLegacyTaskVariantGroup(id)
+      );
+      keepDelegatedWorkOfCreatedWorkspaces(config, workspaceId);
+      moved = relinkCreatedWorkspaces(config.projects, workspaceId);
       let workspaceFound = false;
 
       for (const [_projectPath, project] of config.projects) {
@@ -5958,6 +6135,7 @@ export class Config {
 
       return config;
     });
+    return moved;
   }
 
   /**

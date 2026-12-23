@@ -38,7 +38,23 @@ const incompleteToolPart: CompletedMessagePart = {
   state: "input-available",
   input: {},
 };
+const finishedToolPart: CompletedMessagePart = {
+  type: "dynamic-tool",
+  toolCallId: "call-0",
+  toolName: "bash",
+  state: "output-available",
+  input: {},
+  output: "ok",
+};
+// A provider-run tool call (Anthropic web search) the refusal cut off.
+const openServerToolPart: CompletedMessagePart = {
+  ...incompleteToolPart,
+  toolCallId: "srv-1",
+  toolName: "web_search",
+  providerExecuted: true,
+};
 const textPart: CompletedMessagePart = { type: "text", text: "partial" };
+const reasoningPart: CompletedMessagePart = { type: "reasoning", text: "thinking" };
 
 describe("withModelFallbackRecord", () => {
   test("keeps other metadata and snapshots the refused models", () => {
@@ -57,33 +73,65 @@ describe("withModelFallbackRecord", () => {
 
 describe("resolveNextFallbackModel", () => {
   test("picks the chain entry after the refusals so far", () => {
-    expect(resolveNextFallbackModel(chainState(["a"]), false, [])).toEqual({
+    expect(resolveNextFallbackModel(chainState(["a"]), [])).toEqual({
       kind: "next",
       modelString: "openai:gpt-5",
+      keptPartCount: 0,
     });
-    expect(resolveNextFallbackModel(chainState(["a", "b"]), false, [])).toEqual({
+    expect(resolveNextFallbackModel(chainState(["a", "b"]), [])).toEqual({
       kind: "next",
       modelString: "google:gemini-2.5-pro",
+      keptPartCount: 0,
     });
   });
 
   test("ends the chain with the refused models once every entry refused", () => {
-    expect(resolveNextFallbackModel(chainState(["a", "b", "c"]), true, [textPart])).toEqual({
+    expect(resolveNextFallbackModel(chainState(["a", "b", "c"]), [textPart])).toEqual({
       kind: "terminal",
       terminalNote: "Model fallback chain exhausted; refused models: a, b, c.",
     });
   });
 
-  test("skips the fallback for an incomplete tool call only when parts are preserved", () => {
-    expect(resolveNextFallbackModel(chainState(["a"]), true, [incompleteToolPart])).toMatchObject({
-      kind: "terminal",
-    });
-    expect(resolveNextFallbackModel(chainState(["a"]), true, [textPart])).toMatchObject({
-      kind: "next",
-    });
-    expect(resolveNextFallbackModel(chainState(["a"]), false, [incompleteToolPart])).toMatchObject({
-      kind: "next",
-    });
+  const keptCases: Array<{ name: string; parts: CompletedMessagePart[]; kept: number }> = [
+    { name: "a refused response without a tool call", parts: [reasoningPart, textPart], kept: 0 },
+    {
+      name: "output after the last finished tool call",
+      parts: [
+        textPart,
+        finishedToolPart,
+        textPart,
+        { ...finishedToolPart, toolCallId: "call-1" },
+        reasoningPart,
+        textPart,
+      ],
+      kept: 4,
+    },
+    {
+      name: "a provider-run tool call the refusal cut off",
+      parts: [finishedToolPart, textPart, openServerToolPart],
+      kept: 1,
+    },
+  ];
+  test.each(keptCases)(
+    "keeps the parts up to the last client tool call: $name",
+    ({ parts, kept }) => {
+      expect(resolveNextFallbackModel(chainState(["a"]), parts)).toMatchObject({
+        kind: "next",
+        keptPartCount: kept,
+      });
+    }
+  );
+
+  test("skips the fallback when a kept tool call has no result", () => {
+    const cases: CompletedMessagePart[][] = [
+      [incompleteToolPart, textPart],
+      [incompleteToolPart, finishedToolPart],
+    ];
+    for (const parts of cases) {
+      expect(resolveNextFallbackModel(chainState(["a"]), parts)).toMatchObject({
+        kind: "terminal",
+      });
+    }
   });
 });
 
@@ -192,30 +240,30 @@ function testTool(deferLoading: boolean): Tool {
 }
 
 describe("canReuseFallbackPrefix", () => {
-  test("accepts a fallback that matches the journal's family, cut and thinking", () => {
+  test("accepts a fallback that matches the journal's provider, cut and thinking", () => {
     const swap = swapFixture(journalFixture());
-    expect(canReuseFallbackPrefix("anthropic", swap, undefined, { tools: undefined })).toBe(true);
+    expect(
+      canReuseFallbackPrefix(swap, undefined, {
+        tools: undefined,
+        providerForMessages: "anthropic",
+      })
+    ).toBe(true);
   });
 
-  test("rejects another provider family, an internal cut or another thinking level", () => {
-    const request = { tools: undefined };
-    expect(canReuseFallbackPrefix("openai", swapFixture(journalFixture()), "off", request)).toBe(
-      false
-    );
+  test("rejects another provider, an internal cut or another thinking level", () => {
+    const request = { tools: undefined, providerForMessages: "anthropic" };
     expect(
-      canReuseFallbackPrefix(
-        "anthropic",
-        swapFixture(journalFixture({ partIndex: 2 })),
-        "off",
-        request
-      )
+      canReuseFallbackPrefix(swapFixture(journalFixture()), "off", {
+        ...request,
+        providerForMessages: "openai",
+      })
     ).toBe(false);
     expect(
-      canReuseFallbackPrefix("anthropic", swapFixture(journalFixture()), "high", request)
+      canReuseFallbackPrefix(swapFixture(journalFixture({ partIndex: 2 })), "off", request)
     ).toBe(false);
+    expect(canReuseFallbackPrefix(swapFixture(journalFixture()), "high", request)).toBe(false);
     expect(
       canReuseFallbackPrefix(
-        "anthropic",
         swapFixture(journalFixture({ effectiveThinkingLevel: "high" })),
         "high",
         request
@@ -223,12 +271,29 @@ describe("canReuseFallbackPrefix", () => {
     ).toBe(true);
   });
 
+  test("rejects a fallback whose client reads another providerOptions namespace", () => {
+    // The prefix holds its rows as the parent's client reads them: a native Anthropic web
+    // search, for one, as the blocks only the Anthropic API reads (anthropicServerToolsForClient).
+    const journal = journalFixture();
+    journal.preparation.toolCallReplayNamespace = "anthropic";
+    const swap = swapFixture(journal);
+    const request = (toolCallReplayNamespace: string) => ({
+      tools: undefined,
+      providerForMessages: "anthropic",
+      toolCallReplayNamespace,
+    });
+    expect(canReuseFallbackPrefix(swap, undefined, request("anthropic"))).toBe(true);
+    // The same Claude family through OpenRouter.
+    expect(canReuseFallbackPrefix(swap, undefined, request("openrouter"))).toBe(false);
+  });
+
   test("compares the deferred tool names as sets", () => {
     const swap = swapFixture(journalFixture({ deferLoadingToolNames: ["b", "a"] }));
     const tools = { a: testTool(true), b: testTool(true), c: testTool(false) };
-    expect(canReuseFallbackPrefix("anthropic", swap, undefined, { tools })).toBe(true);
+    const providerForMessages = "anthropic";
+    expect(canReuseFallbackPrefix(swap, undefined, { tools, providerForMessages })).toBe(true);
     expect(
-      canReuseFallbackPrefix("anthropic", swap, undefined, { tools: { a: testTool(true) } })
+      canReuseFallbackPrefix(swap, undefined, { tools: { a: testTool(true) }, providerForMessages })
     ).toBe(false);
   });
 });

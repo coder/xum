@@ -1,7 +1,5 @@
 import type { FileReadToolResult } from "@/common/types/tools";
 import * as path from "node:path";
-import { sandboxHostService } from "./sandbox/sandboxHostService";
-import { QuickJSRuntimeFactory } from "./ptc/quickjsRuntime";
 import { ExperimentsService } from "./experimentsService";
 import { TelemetryService } from "./telemetryService";
 import { MemoryService } from "./memoryService";
@@ -706,7 +704,7 @@ describe("pinned full-payload rollover admission", () => {
     }
   });
 
-  test("real prepared tools retain a usable runtime after old sandbox and cache state is discarded", async () => {
+  test("real prepared tools retain a usable runtime after old cache state is discarded", async () => {
     const getToolsForModel = toolsModule.getToolsForModel;
     const fixture = await setup("small");
     const { h, config, start, assembleTools, assembly, oldCache } = fixture;
@@ -724,19 +722,7 @@ describe("pinned full-payload rollover admission", () => {
         )
       ).success
     ).toBe(true);
-    const sessionDir = path.join(config.sessionsDir, workspaceId);
-    const mountOptions = {
-      lifetime: "persistent" as const,
-      runtimeFactory: new QuickJSRuntimeFactory(),
-      scopeKey: workspaceId,
-      sessionDir,
-    };
     try {
-      const oldMount = await sandboxHostService.acquireMount(mountOptions);
-      expect(
-        (await oldMount.runtime.eval("vars.secret = 'old-window'; return true;")).success
-      ).toBe(true);
-      await oldMount.persistVars();
       const filename = path.join(config.rootDir, "prepared-runtime.txt");
       await fs.writeFile(filename, "Prepared runtime is usable\n");
       expect(
@@ -747,7 +733,6 @@ describe("pinned full-payload rollover admission", () => {
           })
         ).success
       ).toBe(true);
-      expect(oldMount.isDisposed).toBe(true);
       expect(oldCache.size).toBe(0);
       expect(assembleTools).toHaveBeenCalledTimes(1);
       expect(assembly).toHaveBeenCalledTimes(1);
@@ -760,12 +745,7 @@ describe("pinned full-payload rollover admission", () => {
       expect(result.success).toBe(true);
       if (!result.success) throw new Error(result.error);
       expect(result.content).toContain("Prepared runtime is usable");
-      const freshMount = await sandboxHostService.acquireMount(mountOptions);
-      expect(freshMount).not.toBe(oldMount);
-      const vars = await freshMount.runtime.eval("return Object.keys(vars);");
-      expect(vars).toMatchObject({ success: true, result: [] });
     } finally {
-      await sandboxHostService.dropScope(workspaceId);
       await fixture.cleanup();
     }
   });

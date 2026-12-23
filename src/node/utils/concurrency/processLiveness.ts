@@ -18,10 +18,10 @@
  *   "indeterminate", or refuses.
  * Serialized across backends: config.json edits (editConfig CAS), history appends (the history
  * write lock), and the crossProcessLock/fileLock kits (including the workspace-turn live-owner
- * locks and refine-apply.lock). Per process: streams, Stop, owned attempts and settlement
- * ledgers, send/rename/remove/busy guards, and delegated-turn reservations, so peer admission and
- * instance discovery honor another backend's delegated turn only as a courtesy (the airtight
- * version needs a cross-process admission registry, #4476).
+ * locks). Per process: streams, Stop, owned attempts and settlement ledgers, send/rename/remove/
+ * busy guards, and delegated-turn reservations, so peer admission and instance discovery honor
+ * another backend's delegated turn only as a courtesy (the airtight version needs a cross-process
+ * admission registry, #4476).
  * A structural mutation (rename, remove, an archive that deletes the checkout, snapshot restore,
  * worktree deletion) refuses while another backend has a turn or terminal lease or a host-local
  * background process in the workspace (#4476, workspaceUseLeases.ts).
@@ -43,6 +43,7 @@
 import { spawnSync } from "node:child_process";
 import { readFileSync, readlinkSync } from "node:fs";
 import * as os from "node:os";
+import { isMainThread } from "node:worker_threads";
 
 /**
  * Identity of the process occupying `pid` right now, uncached, or null when
@@ -172,7 +173,8 @@ const DEAD: Verdict = { dead: true };
 const refuse = (why: string): Verdict => ({ dead: false, why });
 const running = (why: string): Verdict => ({ dead: false, why, running: true });
 
-function pidGone(pid: number): boolean {
+/** Whether no process has `pid`: only ESRCH proves it (EPERM is another user's process). */
+export function pidGone(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return false;
@@ -188,6 +190,52 @@ export interface HolderEvidence {
   identity?: ProcessIdentity;
   /** Legacy records only: a recorded birth (fileLock tokens carried one). */
   legacyBirth?: string | null;
+}
+
+const differs = (a: string | null, b: string | null) => a !== null && b !== null && a !== b;
+
+/**
+ * judgeHolder's steps 1 and 2 for a recorded identity: DEAD for a positively different PID
+ * domain, a refusal for unknown domain evidence, undefined for this process's domain.
+ */
+function judgePidDomain(record: ProcessIdentity): Verdict | undefined {
+  const self = getSelfIdentity();
+  // Positively different PID domain: retired by the deployment contract.
+  if (differs(record.platform, self.platform)) {
+    return DEAD;
+  }
+  if (self.bootId !== null && self.pidNs !== null) {
+    return judgeLinuxPidDomain(record, self);
+  }
+  return record.bootId !== null || record.pidNs !== null
+    ? refuse("it names a PID domain this process cannot verify")
+    : undefined;
+}
+
+function judgeLinuxPidDomain(record: ProcessIdentity, self: ProcessIdentity): Verdict | undefined {
+  if (record.bootId === null || record.pidNs === null) {
+    return refuse("its boot or PID namespace is unknown");
+  }
+  return record.bootId !== self.bootId || record.pidNs !== self.pidNs ? DEAD : undefined;
+}
+
+/** Whether a holder's PID names a process of this PID domain (judgeHolder steps 1, 2 and 3a). */
+export function sharesPidDomain(holder: HolderEvidence): boolean {
+  return holder.identity === undefined || judgePidDomain(holder.identity) === undefined;
+}
+
+/**
+ * Throws on a worker thread, before an acquire writes anything. Each lock kit keeps its registry of
+ * live tokens as module state, so every thread has its own, and judgeHolder takes a token with this
+ * pid that the caller's registry lacks for a leak: a worker thread's lock and the main thread's
+ * would each reclaim the other's. A worker that needs a lock asks the main thread to hold it.
+ */
+export function assertLockOnMainThread(lockPath: string): void {
+  if (!isMainThread) {
+    throw new Error(
+      `Cannot take the lock ${lockPath} on a worker thread: only the main thread may hold process locks`
+    );
+  }
 }
 
 /**
@@ -224,23 +272,12 @@ export function judgeHolder(holder: HolderEvidence, ownTokenLive: boolean): Verd
       ? DEAD
       : running("it was written by an older Xum build and that pid is running");
   }
+  const domain = judgePidDomain(record);
+  if (domain !== undefined) {
+    return domain;
+  }
   const self = getSelfIdentity();
-  const differs = (a: string | null, b: string | null) => a !== null && b !== null && a !== b;
-  // Positively different PID domain: retired by the deployment contract.
-  if (differs(record.platform, self.platform)) {
-    return DEAD;
-  }
   const linuxDomain = self.bootId !== null && self.pidNs !== null;
-  if (linuxDomain) {
-    if (record.bootId === null || record.pidNs === null) {
-      return refuse("its boot or PID namespace is unknown");
-    }
-    if (record.bootId !== self.bootId || record.pidNs !== self.pidNs) {
-      return DEAD;
-    }
-  } else if (record.bootId !== null || record.pidNs !== null) {
-    return refuse("it names a PID domain this process cannot verify");
-  }
   if (pid === process.pid) {
     return ownTokenLive ? running("it is held by this process") : DEAD;
   }

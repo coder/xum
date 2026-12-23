@@ -418,6 +418,35 @@ export const WorkspaceMCPWithToolAllowlist: Story = {
   },
 };
 
+// #8452: the saved allowlist names a tool the server no longer offers. Enabling one more tool
+// must enable only that tool, and the retired name must not count as an enabled tool.
+export const WorkspaceMCPAllowlistWithRetiredTool: Story = {
+  globals: { viewport: { value: "mobile1", isRotated: false } },
+  parameters: { pixel: PIXEL_DISABLED },
+  render: () =>
+    renderWorkspaceMCPModal({
+      servers: {
+        posthog: { transport: "stdio", command: "npx -y posthog-mcp-server", disabled: false },
+      },
+      workspaceOverrides: { toolAllowlist: { posthog: ["docs-search", "retired-tool"] } },
+      testResults: { posthog: POSTHOG_TOOLS },
+      preCacheTools: true,
+    }),
+  play: async ({ canvasElement }) => {
+    const modal = within(await findWorkspaceMCPDialog(canvasElement));
+    await expect(modal.findByText(/1 of 14 tools enabled/i)).resolves.toBeInTheDocument();
+
+    await userEvent.click(modal.getByRole("checkbox", { name: "dashboard-get" }));
+
+    await expect(modal.findByText(/2 of 14 tools enabled/i)).resolves.toBeInTheDocument();
+    const checked = modal
+      .getAllByRole("checkbox")
+      .filter((box) => box.getAttribute("aria-checked") === "true")
+      .map((box) => box.closest("label")?.textContent);
+    await expect(checked).toEqual(["dashboard-get", "docs-search"]);
+  },
+};
+
 // #4718: dialog help text must meet WCAG AA (4.5:1). Light is the failing
 // theme for the old token. Disabled rows are dimmed on purpose (WCAG exempts
 // inactive controls), so only enabled rows are measured.

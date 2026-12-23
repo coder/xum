@@ -63,16 +63,13 @@ struct ModelPickerAutoTests {
         #expect(thinkingWrites == [.xhigh], "max clamps onto the opus-4-6 ladder and the stored value follows")
     }
 
-    /// Issue #8502: the web closes its picker on a concrete model pick
-    /// (ModelSelector.tsx:340-343 handleSelectModel -> handleCancel -> setIsOpen(false)); Auto
-    /// already closed on iOS. The composer closes its popover through the same callback.
-    @Test func aModelPickClosesThePickerLikeTheWeb() {
+    @Test func aModelPickClosesThePopoverLikeTheWeb() {
         var model = "openai:gpt-6-luna"
         var closed = 0
         let picker = ModelPicker(modelId: Binding(get: { model }, set: { model = $0 }),
                                  thinking: .constant(.medium), catalog: catalog,
                                  defaultModel: "anthropic:claude-opus-5-5",
-                                 onPickModel: { closed += 1 })
+                                 dismissPicker: { closed += 1 })
         picker.pickModel("anthropic:claude-opus-5-5")
         #expect(model == "anthropic:claude-opus-5-5")
         #expect(closed == 1, "the concrete pick closes the popover, as the web's handleSelectModel does")
@@ -90,7 +87,7 @@ struct ModelPickerAutoTests {
                                  thinking: Binding(get: { raw }, set: { raw = $0; thinkingWrites.append($0) }),
                                  catalog: ["openai:gpt-6.2-sol", "anthropic:claude-opus-4-6"],
                                  defaultModel: "openai:gpt-6.2-sol",
-                                 onPickThinking: { thinkingPicks += 1 })
+                                 onPickThinking: { _ in thinkingPicks += 1 })
         picker.pickModel("anthropic:claude-opus-4-6")
         #expect(thinkingWrites == [.xhigh], "the clamp still normalizes the stored value")
         #expect(thinkingPicks == 0, "the clamp is not a deliberate thinking pick")
@@ -104,7 +101,7 @@ struct ModelPickerAutoTests {
         var picks = 0
         let control = ThinkingControl(modelId: "openai:gpt-6.2-sol",
                                       thinking: Binding(get: { stored }, set: { stored = $0; writes.append($0) }),
-                                      onPick: { picks += 1 })
+                                      onPick: { _ in picks += 1 })
         control.pick(.high) // the shown level again: web setThinkingLevel still marks it
         #expect(picks == 1)
         #expect(writes.isEmpty, "an unchanged deliberate pick does not rewrite the binding")
@@ -121,11 +118,26 @@ struct ModelPickerAutoTests {
         var picks = 0
         let control = ThinkingControl(modelId: "openai:gpt-6.2-sol",
                                       thinking: Binding(get: { stored }, set: { stored = $0; writes.append($0) }),
-                                      onPick: { picks += 1 })
+                                      onPick: { _ in picks += 1 })
         control.sliderEditingChanged(true)
         #expect(picks == 0, "the touch has not ended yet")
         control.sliderEditingChanged(false)
         #expect(picks == 1)
         #expect(writes.isEmpty, "the level stays")
+    }
+
+    /// The pick's observers (the mid-turn nudge) must see the picked level, not the binding's
+    /// stale value: pick fires the callback after the binding write, with the picked level, for
+    /// the segmented picker (models with 2 to 4 levels) and the slider alike.
+    @Test func aThinkingPickCarriesThePickedLevel() {
+        var stored: ThinkingLevel = .medium
+        var picked: [ThinkingLevel] = []
+        let control = ThinkingControl(modelId: "anthropic:claude-opus-4-6",
+                                      thinking: Binding(get: { stored }, set: { stored = $0 }),
+                                      onPick: { picked.append($0) })
+        control.pick(.high)
+        #expect(picked == [.high], "the nudge sees the new level, not the previous one")
+        control.pick(.off)
+        #expect(picked == [.high, .off])
     }
 }

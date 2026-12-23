@@ -42,28 +42,17 @@ struct ComposerReviewStrip: View {
                 ForEach(reviews) { r in
                     // A tap shows the block exactly as the agent gets it: the chip shows only the path
                     // and the comment, and the selected code comes from the checkout.
-                    Button { previewing = r } label: { ReviewNoteChip(data: r.data, maxWidth: 220) }
-                        .buttonStyle(.plain)
-                        .accessibilityHint("Shows what the message sends")
-                        .padding(.trailing, 14)
-                        .overlay(alignment: .topTrailing) {
-                            Button { onDetach(r.id) } label: {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 9, weight: .bold))
-                                    .foregroundStyle(XumColor.contentPrimary)
-                                    .frame(width: 20, height: 20)
-                                    .background(XumColor.surfaceQuaternary, in: Circle())
-                                    .padding(2)
-                                    .contentShape(Rectangle().inset(by: -8))
-                            }
+                    HStack(spacing: 0) {
+                        Button { previewing = r } label: { ReviewNoteChip(data: r.data, maxWidth: 220) }
                             .buttonStyle(.plain)
-                            .accessibilityLabel("Detach review note")
-                        }
-                        .contextMenu {
-                            Button { previewing = r } label: { Label("Show what is sent", systemImage: "eye") }
-                            Button { onDetach(r.id) } label: { Label("Detach", systemImage: "arrow.uturn.left") }
-                            Button(role: .destructive) { onDelete(r.id) } label: { Label("Delete", systemImage: "trash") }
-                        }
+                            .accessibilityHint("Shows what the message sends")
+                        ComposerRemoveButton(label: "Detach review note") { onDetach(r.id) }
+                    }
+                    .contextMenu {
+                        Button { previewing = r } label: { Label("Show what is sent", systemImage: "eye") }
+                        Button { onDetach(r.id) } label: { Label("Detach", systemImage: "arrow.uturn.left") }
+                        Button(role: .destructive) { onDelete(r.id) } label: { Label("Delete", systemImage: "trash") }
+                    }
                 }
             }
         }

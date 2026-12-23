@@ -11,6 +11,33 @@ describe("MessageQueue", () => {
     queue = new MessageQueue();
   });
 
+  it("keeps a person's receipted send manual but outside composer actions", () => {
+    const options = { model: "m", agentId: "exec" };
+    const send = { id: "srv-cli-two", digest: "digest" };
+    queue.add("one", options);
+    queue.add("two", options, {
+      sendIdentities: [send],
+      cliReceipt: { requestId: "two", onDispatch: () => Promise.resolve() },
+    });
+    queue.add("three", options);
+    expect(queue.getVisibleDisplayText()).toBe("one\nthree");
+    expect(queue.getInputForRestore()?.text).toBe("one\nthree");
+    expect(queue.getVisibleSendIds()).toEqual([]);
+    expect(queue.hasManualUserInput()).toBe(true);
+    expect(queue.setVisibleQueueDispatchMode("tool-end")).toBe(true);
+    expect(queue.dequeueNext().message).toBe("one");
+    expect(queue.dequeueNext().message).toBe("three");
+    expect(queue.hasManualUserInput()).toBe(true);
+    expect(queue.prioritizeNextUserEntry()).toBe(false);
+    expect(queue.peekNext()?.acceptanceOrigin).toBe("manual");
+    expect(queue.peekNext()?.inputForRestore()).toBeUndefined();
+    expect(queue.peekNext()?.sendForRestore()).toBeUndefined();
+    expect(queue.dequeueNext()).toMatchObject({
+      message: "two",
+      internal: { sendIdentities: [send], cliReceipt: { requestId: "two" } },
+    });
+  });
+
   describe("acceptance origin", () => {
     it.each([0, 1])("keeps every compaction probe on a batch (stale add=%s)", (staleAdd) => {
       const stale = [false, false];
@@ -107,6 +134,20 @@ describe("MessageQueue", () => {
       expect(later.message).toBe("later automatic");
       expect(later.internal?.taskTurnKind).toBeUndefined();
       expect(queue.isEmpty()).toBe(true);
+    });
+
+    // A queued user send still launches its turn; a batch that also holds input that launches
+    // nothing runs within the last launch's tools.
+    it("launches a turn only when every batched add launches", () => {
+      queue.add("first", undefined, { launchesTurn: true });
+      queue.add("second", undefined, { launchesTurn: true });
+      expect(queue.dequeueNext().internal?.launchesTurn).toBe(true);
+
+      queue.add("launch", undefined, { launchesTurn: true });
+      queue.add("plain", undefined);
+      const mixed = queue.dequeueNext();
+      expect(mixed.message).toBe("launch\nplain");
+      expect(mixed.internal?.launchesTurn).toBeUndefined();
     });
 
     it("a keyed manual add never lends its manual origin to automatic work", () => {
@@ -275,12 +316,29 @@ describe("MessageQueue", () => {
       expect(enqueuedAtMs).toBe(newerAuthoredAtMs);
     });
 
-    it("falls back to enqueue-time sampling when authoring time is absent", () => {
-      const before = Date.now();
-      queue.add("plain add");
+    it("falls back to the queue's clock when authoring time is absent", () => {
+      let clock = 1_000;
+      const clocked = new MessageQueue({ now: () => clock });
+      clocked.add("plain add");
+      clock = 2_000;
+      // Batches into the same entry: the newer enqueue time wins, as with authoredAtMs.
+      clocked.add("second plain add");
 
-      const { enqueuedAtMs } = queue.dequeueNext();
-      expect(enqueuedAtMs).toBeGreaterThanOrEqual(before);
+      const { enqueuedAtMs } = clocked.dequeueNext();
+      expect(enqueuedAtMs).toBe(2_000);
+    });
+  });
+
+  describe("entry ids", () => {
+    it("takes each new entry's id from the queue's id source", () => {
+      let next = 0;
+      const ids = new MessageQueue({ newEntryId: () => `entry-${++next}` });
+      ids.add("user text");
+      // A synthetic send never batches with a user entry, so it opens a second entry.
+      ids.add("background text", undefined, { synthetic: true });
+
+      expect(ids.dequeueNext().entryId).toBe("entry-1");
+      expect(ids.dequeueNext().entryId).toBe("entry-2");
     });
   });
 
@@ -399,32 +457,6 @@ describe("MessageQueue", () => {
         "agent-msg:task-sibling:uuid-1",
         { synthetic: true, agentInitiated: true }
       );
-      queue.add("User follow-up");
-
-      expect(queue.countAgentPeerMessageEntries()).toBe(1);
-      queue.dequeueNext();
-      expect(queue.countAgentPeerMessageEntries()).toBe(0);
-    });
-
-    it("counts family-message entries by their payload row", () => {
-      // task_message_parent/sibling triggers carry no peer metadata or agent-msg: key, but they
-      // share the peer queue cap, so their family-message payload row must be counted.
-      queue.add("Family message notification", undefined, {
-        synthetic: true,
-        agentInitiated: true,
-        preTurnMessages: [
-          createMuxMessage("family-payload", "assistant", "untrusted payload", {
-            synthetic: true,
-            muxMetadata: { type: "family-message" },
-          }),
-        ],
-      });
-      queue.add("Other synthetic wake", undefined, {
-        synthetic: true,
-        preTurnMessages: [
-          createMuxMessage("other-payload", "assistant", "plain payload", { synthetic: true }),
-        ],
-      });
       queue.add("User follow-up");
 
       expect(queue.countAgentPeerMessageEntries()).toBe(1);
@@ -1391,6 +1423,32 @@ describe("MessageQueue", () => {
       });
       expect(second.internal?.onCanceled).toBeUndefined();
       expect(second.internal?.onAcceptedPreStreamFailure).toBeUndefined();
+    });
+
+    it("retains the sender's receipt callbacks when reordering supersedes a CLI continuation", () => {
+      const onCanceled = () => undefined;
+      const onAcceptedPreStreamFailure = () => undefined;
+      const cliReceipt = { requestId: "peer" };
+      queue.add(
+        "Peer trigger",
+        { model: "gpt-4", agentId: "exec", muxMetadata: metadata },
+        {
+          synthetic: true,
+          agentInitiated: true,
+          workspaceTurnContinuation: true,
+          cliReceipt,
+          onCanceled,
+          onAcceptedPreStreamFailure,
+        }
+      );
+      queue.add("Send now", { model: "gpt-4", agentId: "exec" });
+      expect(queue.setVisibleQueueDispatchMode("tool-end")).toBe(true);
+      expect(queue.dequeueNext().message).toBe("Send now");
+      const peer = queue.dequeueNext();
+      expect(peer.options?.muxMetadata).toBeUndefined();
+      expect(peer.internal?.cliReceipt).toBe(cliReceipt);
+      expect(peer.internal?.onCanceled).toBe(onCanceled);
+      expect(peer.internal?.onAcceptedPreStreamFailure).toBe(onAcceptedPreStreamFailure);
     });
 
     it("should preserve an original queued workspace-turn prompt during reordering", () => {

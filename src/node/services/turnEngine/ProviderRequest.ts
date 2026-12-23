@@ -41,6 +41,7 @@ import {
 import { log, type Logger } from "@/node/services/log";
 import type {
   OnStepSettled,
+  StepCostListener,
   StreamTextOnChunk,
   StreamRequestConfig,
 } from "@/node/services/turnEngine/types";
@@ -78,18 +79,24 @@ export interface StreamRequestOptions {
   tools?: Record<string, Tool>;
   providerOptions?: Record<string, unknown>;
   anthropicCacheTtl?: AnthropicCacheTtl;
+  providerForMessages?: string;
+  toolCallReplayNamespace?: string;
   maxOutputTokens?: number;
   callSettingsOverrides?: ResolvedCallSettingsOverrides;
   toolPolicy?: ToolPolicy;
+  toolPolicyBound?: ToolPolicy | null;
   hasQueuedMessages?: (dispatchMode?: "tool-end" | "turn-end") => boolean;
   getQueuedInputStopCause?: () => QueuedInputStopCause | undefined;
+  queueSettledStepInput?: () => Promise<void>;
   headers?: Record<string, string | undefined>;
   onChunk?: StreamTextOnChunk;
   onStepMessages?: (messages: ModelMessage[]) => void;
   onStepSettled?: OnStepSettled;
+  stepCosts?: StepCostListener;
   contextBudgetLimit?: number;
   contextBudgetTurnAnchor?: TurnBudgetAnchor;
   toolSearchState?: ToolSearchStreamState;
+  bridgedTools?: Record<string, Tool>;
   thinkingOverrideState?: ActiveTurnThinkingOverride;
   rebuildProviderOptionsForThinkingLevel?: RebuildProviderOptionsForThinkingLevel;
   forcedFirstStepToolNames?: string[];
@@ -319,18 +326,24 @@ export class ProviderRequest {
       tools,
       providerOptions,
       anthropicCacheTtl,
+      providerForMessages,
+      toolCallReplayNamespace,
       maxOutputTokens,
       callSettingsOverrides,
       toolPolicy,
+      toolPolicyBound,
       hasQueuedMessages,
       getQueuedInputStopCause,
+      queueSettledStepInput,
       headers,
       onChunk,
       onStepMessages,
       onStepSettled,
+      stepCosts,
       contextBudgetLimit,
       contextBudgetTurnAnchor,
       toolSearchState,
+      bridgedTools,
       onToolExecutionStart,
       thinkingOverrideState,
       rebuildProviderOptionsForThinkingLevel,
@@ -377,19 +390,25 @@ export class ProviderRequest {
       tools: withSequentialExecution(tools, onToolExecutionStart),
       providerOptions: finalProviderOptions,
       anthropicCacheTtl,
+      providerForMessages,
+      toolCallReplayNamespace,
       headers,
       maxOutputTokens: effectiveMaxOutputTokens,
       streamCallSettings:
         Object.keys(streamCallSettings).length > 0 ? streamCallSettings : undefined,
       hasQueuedMessages,
       getQueuedInputStopCause,
+      queueSettledStepInput,
       onChunk,
       onStepMessages,
       onStepSettled,
+      stepCosts,
       contextBudgetLimit,
       contextBudgetTurnAnchor,
       toolPolicy,
+      toolPolicyBound,
       toolSearchState,
+      bridgedTools,
       thinkingOverrideState,
       forcedFirstStepToolNames,
       rebuildProviderOptionsForThinkingLevel,

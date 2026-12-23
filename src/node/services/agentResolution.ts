@@ -44,12 +44,33 @@ import { resolveAgentInheritanceChain } from "@/node/services/agentDefinitions/r
 import { resolveAgentAiSettingsChain } from "@/node/services/agentDefinitions/resolveNodeAgentAiSettings";
 import { resolveToolPolicyForAgent } from "@/node/services/agentDefinitions/resolveToolPolicy";
 import { log } from "./log";
+import { bashOnlyAgentTraits } from "./toolMode";
 import { getTaskDepthFromConfig } from "./taskUtils";
 import { createAssistantMessageId } from "./utils/messageIds";
+import { isCompactionRequestMetadata } from "./contextManagement/compactionRequests";
+import type { MuxMessage } from "@/common/types/message";
 import { createErrorEvent } from "./utils/sendMessageError";
+
+function disableTaskToolsForDepth(
+  atLimit: boolean,
+  opts: ResolveAgentOptions,
+  chain: AgentResolutionResult["agentInheritanceChain"]
+): boolean {
+  if (!atLimit) return false;
+  if (!opts.bashOnlyWorkspace) return true;
+  const traits = bashOnlyAgentTraits(chain, Boolean(opts.metadata.parentWorkspaceId));
+  return (
+    traits.desktop ||
+    traits.planLike ||
+    traits.agentDisablesBash ||
+    applyToolPolicyToNames(["bash"], opts.callerToolPolicy).length === 0
+  );
+}
 
 /** Options for agent resolution. */
 export interface ResolveAgentOptions {
+  /** Task depth must not disable background job tools on a bash-only turn. */
+  bashOnlyWorkspace?: boolean;
   workspaceId: string;
   metadata: WorkspaceMetadata;
   runtime: Runtime;
@@ -78,6 +99,14 @@ export interface ResolveAgentOptions {
    * their pinned (first) candidate.
    */
   automaticGoalTurn?: boolean;
+  /**
+   * The workspace's launch policy this send runs within (launchBoundFor), or null for a send that
+   * launches its turn (a user's send, a task's start or a delegated turn's start) or when none is
+   * stored. Every other send (goal continuations, completion and finish prompts, retries) runs
+   * with at most these tools, whatever agent it resolves, so an edit to a definition cannot add
+   * tools. Required, never defaulted: a caller that left it out would run unbounded.
+   */
+  launchBound: ToolPolicy | null;
   /** Caller-supplied tool policy (applied AFTER agent policy for further restriction). */
   callerToolPolicy: ToolPolicy | undefined;
   /** Loaded config from Config.loadConfigOrDefault(). */
@@ -112,14 +141,21 @@ export interface AgentResolutionResult {
   taskSettings: ProjectsConfig["taskSettings"] & {};
   taskDepth: number;
   shouldDisableTaskToolsForDepth: boolean;
+  /** The agent's own tool policy, before the caller's: what a launch records. */
+  agentToolPolicy: ToolPolicy;
+  /**
+   * The launch policy this send runs within, applied apart from effectiveToolPolicy: a tool is
+   * enabled only where both enable it (applyBoundedToolPolicyToNames). Null for a launch.
+   */
+  launchBound: ToolPolicy | null;
   /** Composed tool policy: agent → caller (in application order). */
   effectiveToolPolicy: ToolPolicy | undefined;
   /**
    * #5253: the policy of every agent the user can switch this workspace to, the
    * active one included. Tool assembly advertises their union and refuses calls
    * the active policy denies, so a mode switch keeps the tools block, and with
-   * it the prompt cache, byte-identical. Sub-agents (their agent is fixed,
-   * except one plan-to-exec handoff) and hidden agents such as compaction get
+   * it the prompt cache, byte-identical. Sub-agents (their agent is fixed) and
+   * hidden agents such as compaction get
    * their own policy only. These policies carry only the caller's `require`
    * rules: its enable/disable rules stay on `effectiveToolPolicy`, so they
    * refuse calls instead of changing the tools block. Undefined only when no
@@ -134,6 +170,8 @@ export interface AgentResolutionResult {
 export interface SwitchableAgent {
   id: string;
   toolPolicy: ToolPolicy;
+  /** A bash-only root chat refuses a plan-like agent, so its tools stay out of that chat's block. */
+  planLike: boolean;
 }
 
 /**
@@ -149,10 +187,16 @@ export interface SwitchableAgent {
  */
 // Derived agents (for example Explore, which uses Exec as its tool-policy base) should not
 // be labeled as their base mode in persisted/public metadata; `agentId` is the source of truth.
+// A compaction request is the exception: a sub-agent streams it under its task agent, not
+// "compact", so the mode is what names that stream a compaction for TaskService,
+// WorkspaceTurnManager and the chat view. The request check is AgentSession's: a
+// compaction-request row without its parsed request starts an ordinary turn there.
 export function getLegacyModeForAgentMetadata(
   effectiveAgentId: string,
-  effectiveMode: "plan" | "exec" | "compact"
+  effectiveMode: "plan" | "exec" | "compact",
+  latestUserMessage: MuxMessage | undefined
 ): "plan" | "exec" | "compact" | undefined {
+  if (isCompactionRequestMetadata(latestUserMessage?.metadata?.muxMetadata)) return "compact";
   return effectiveAgentId === effectiveMode ? effectiveMode : undefined;
 }
 
@@ -597,16 +641,23 @@ export async function resolveAgentForStream(
   // --- Task nesting depth enforcement ---
   const taskSettings = cfg.taskSettings ?? DEFAULT_TASK_SETTINGS;
   const taskDepth = getTaskDepthFromConfig(cfg, workspaceId);
-  const shouldDisableTaskToolsForDepth = taskDepth >= taskSettings.maxTaskNestingDepth;
+  const shouldDisableTaskToolsForDepth = disableTaskToolsForDepth(
+    taskDepth >= taskSettings.maxTaskNestingDepth,
+    opts,
+    agentsForInheritance
+  );
 
   // --- Tool policy composition ---
   // Agent policy establishes baseline (deny-all + enable whitelist + runtime restrictions).
   // Caller policy then narrows further if needed.
-  const agentToolPolicy = resolveToolPolicyForAgent({
+  const definitionToolPolicy = resolveToolPolicyForAgent({
     agents: agentsForInheritance,
     isSubagent: isSubagentWorkspace,
     disableTaskToolsForDepth: shouldDisableTaskToolsForDepth,
   });
+  const agentToolPolicy = definitionToolPolicy;
+  // A send that launches no turn runs with at most its launch's tools (see launchBound).
+  const launchBound = opts.launchBound;
 
   const { composeWithCallerPolicy, composeForUnion } =
     createCallerPolicyComposers(callerToolPolicy);
@@ -688,7 +739,7 @@ export async function resolveAgentForStream(
           // assembly and abort every send, not just a switch to this agent.
           applyToolPolicyToNames([], toolPolicy);
           buildRequiredToolPatterns(toolPolicy);
-          return { id: descriptor.id, toolPolicy };
+          return { id: descriptor.id, toolPolicy, planLike: isPlanLikeInResolvedChain(chain) };
         } catch (error) {
           // An unreadable agent cannot be switched to either; its tools just stay out.
           workspaceLog.debug("Skipping agent for the stable tool set", {
@@ -700,18 +751,30 @@ export async function resolveAgentForStream(
       })
     );
     switchableAgents = [
-      { id: agentDefinition.id, toolPolicy: composeForUnion(agentToolPolicy) },
+      {
+        id: agentDefinition.id,
+        toolPolicy: composeForUnion(agentToolPolicy),
+        planLike: agentIsPlanLike,
+      },
       ...policies.filter((agent): agent is SwitchableAgent => agent !== undefined),
     ];
   } else if (effectiveToolPolicy !== undefined) {
     // Sub-agents and hidden agents: a union of their own policy only, so a caller policy
     // refuses calls instead of removing tools there too. With no caller policy the union
     // equals the active policy, and the tool block is the same as before.
-    switchableAgents = [{ id: agentDefinition.id, toolPolicy: composeForUnion(agentToolPolicy) }];
+    switchableAgents = [
+      {
+        id: agentDefinition.id,
+        toolPolicy: composeForUnion(agentToolPolicy),
+        planLike: agentIsPlanLike,
+      },
+    ];
   }
 
   return Ok({
     effectiveAgentId,
+    agentToolPolicy,
+    launchBound,
     agentDefinition,
     agentDiscoveryRuntime,
     agentDiscoveryPath,

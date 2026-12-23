@@ -64,6 +64,11 @@ function projectWithNoWorkspaces(path: string): [string, ProjectConfig] {
   return [path, { workspaces: [] }];
 }
 
+/** Git init asks to trust an untrusted project first, so the git init states start trusted. */
+function trustedProjectWithNoWorkspaces(path: string): [string, ProjectConfig] {
+  return [path, { workspaces: [], trusted: true }];
+}
+
 /**
  * Creation view - shown when a project exists but no workspace is selected
  */
@@ -264,7 +269,7 @@ export const NonGitRepositorySuccess: AppStory = {
       setup={() => {
         expandProjects(["/Users/dev/new-project"]);
         return createMockORPCClient({
-          projects: new Map([projectWithNoWorkspaces("/Users/dev/new-project")]),
+          projects: new Map([trustedProjectWithNoWorkspaces("/Users/dev/new-project")]),
           workspaces: [],
           // Always return empty branches so banner stays visible after success
           listBranches: () => Promise.resolve({ branches: [], recommendedTrunk: null }),
@@ -306,6 +311,47 @@ export const NonGitRepositorySuccess: AppStory = {
 };
 
 /**
+ * Non-git repository in an untrusted project - "Run git init" asks to trust the project
+ * first, because the server refuses git init in an untrusted project.
+ */
+export const NonGitRepositoryTrustPrompt: AppStory = {
+  parameters: {
+    pixel: {
+      matrix: { themes: ["dark"], viewports: ["laptop", "phone"] },
+    },
+  },
+  render: () => (
+    <AppWithMocks
+      setup={() => {
+        expandProjects(["/Users/dev/new-project"]);
+        return createMockORPCClient({
+          projects: new Map([projectWithNoWorkspaces("/Users/dev/new-project")]),
+          workspaces: [],
+          listBranches: () => Promise.resolve({ branches: [], recommendedTrunk: null }),
+          runtimeAvailability: {
+            local: { available: true },
+            worktree: { available: false, reason: "Requires git repository" },
+            ssh: { available: false, reason: "Requires git repository" },
+            docker: { available: false, reason: "Requires git repository" },
+            devcontainer: { available: false, reason: "No devcontainer.json found" },
+          },
+        });
+      }}
+    />
+  ),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const storyRoot = document.getElementById("storybook-root") ?? canvasElement;
+    await openFirstProjectCreationView(storyRoot);
+    const canvas = within(storyRoot);
+
+    const button = await canvas.findByTestId("git-init-button", {}, { timeout: 10000 });
+    await userEvent.click(button);
+
+    await within(document.body).findByRole("dialog");
+  },
+};
+
+/**
  * Non-git repository with in-progress state - demonstrates the loading UI
  * while git init is running.
  */
@@ -315,7 +361,7 @@ export const NonGitRepositoryInProgress: AppStory = {
       setup={() => {
         expandProjects(["/Users/dev/new-project"]);
         return createMockORPCClient({
-          projects: new Map([projectWithNoWorkspaces("/Users/dev/new-project")]),
+          projects: new Map([trustedProjectWithNoWorkspaces("/Users/dev/new-project")]),
           workspaces: [],
           listBranches: () => Promise.resolve({ branches: [], recommendedTrunk: null }),
           // Dev container hidden (no config found) rather than disabled
@@ -365,7 +411,7 @@ export const NonGitRepositoryError: AppStory = {
       setup={() => {
         expandProjects(["/Users/dev/new-project"]);
         return createMockORPCClient({
-          projects: new Map([projectWithNoWorkspaces("/Users/dev/new-project")]),
+          projects: new Map([trustedProjectWithNoWorkspaces("/Users/dev/new-project")]),
           workspaces: [],
           listBranches: () => Promise.resolve({ branches: [], recommendedTrunk: null }),
           // Dev container hidden (no config found) rather than disabled

@@ -414,8 +414,14 @@ describe("delegated speed (serviceTier) precedence", () => {
   });
 
   it("ignores configured speed for interactive runs, which keep speed per chat", () => {
+    // The chat speed only seeds the composer; a run it never sees (auto-resume, a resumed
+    // sub-agent) keeps the speed its workspace saved.
     const configured: ResolveAgentAiSettingsInput["agentAiDefaults"] = {
-      worker: { serviceTier: "priority", subagent: { serviceTier: "ultrafast" } },
+      worker: {
+        chatServiceTier: "flex",
+        serviceTier: "priority",
+        subagent: { serviceTier: "ultrafast" },
+      },
     };
     const interactive = resolveAgentAiSettings(base({ agentAiDefaults: configured }));
     expect(interactive.selected.serviceTier).toBeUndefined();
@@ -432,6 +438,18 @@ describe("delegated speed (serviceTier) precedence", () => {
     );
     expect(delegated.selected.serviceTier).toBe("priority");
     expect(delegated.sources.serviceTier).toEqual({ tier: "config", agentId: "worker" });
+  });
+
+  it("never gives a sub-agent its base's chat speed", () => {
+    const result = resolveAgentAiSettings(
+      base({
+        targetAgentId: "explore",
+        profile: "subagent",
+        agentAiDefaults: { exec: { chatServiceTier: "ultrafast" } },
+        ancestors: [{ agentId: "exec" }],
+      })
+    );
+    expect(result.selected.serviceTier).toBeUndefined();
   });
 });
 

@@ -28,7 +28,10 @@ import {
 } from "@/node/runtime/runtimeHelpers";
 import { setSshPromptService as setSSH2SshPromptService } from "@/node/runtime/SSH2ConnectionPool";
 import { setSshPromptService } from "@/node/runtime/sshConnectionPool";
-import { createWorktreeArchiveHook } from "@/node/runtime/worktreeLifecycleHooks";
+import {
+  createKeptWorktreeArchiveCleanupHook,
+  createWorktreeArchiveHook,
+} from "@/node/runtime/worktreeLifecycleHooks";
 import { AgentPluginInstallService } from "@/node/services/agentPlugins/installService";
 import { AgentStatusService } from "@/node/services/agentStatusService";
 import {
@@ -100,6 +103,7 @@ import {
   HistoryIndex,
   History,
   IdleCompaction,
+  IdleCleanup,
   IdleDispatcherTag,
   Instructions,
   MCPConfig,
@@ -107,14 +111,12 @@ import {
   MCPServerManagerTag,
   Memory,
   MemoryConsolidation,
-  MemoryMeta,
   MenuEvent,
   Project,
   Provider,
   ProvidersConfigStoreTag,
   PTY,
   QuickJSRuntimeFactoryTag,
-  Refine,
   SecretsStoreTag,
   Server,
   ServerAuth,
@@ -153,19 +155,14 @@ import {
   createWorkspaceBoardBashRunner,
 } from "@/node/services/goalStatusBoard";
 import { HeartbeatService } from "@/node/services/heartbeatService";
-import {
-  createPromptCacheKeepWarm,
-  isPromptCacheKeepWarmOn,
-  PROMPT_CACHE_KEEP_WARM_ANALYTICS_SOURCE,
-} from "@/node/services/promptCacheKeepWarm/createPromptCacheKeepWarm";
-import { IdleCompactionService } from "@/node/services/idleCompactionService";
+import { wirePromptCacheKeepWarm } from "@/node/services/promptCacheKeepWarm/createPromptCacheKeepWarm";
+import { IdleCleanupService, IdleCompactionService } from "@/node/services/idleCompactionService";
 import { InstructionsService } from "@/node/services/instructionsService";
 import { McpOauthService } from "@/node/services/mcpOauthService";
 import { MenuEventService } from "@/node/services/menuEventService";
 import { ProjectService } from "@/node/services/projectService";
 import { QuickJSRuntimeFactory } from "@/node/services/ptc/quickjsRuntime";
 import { PTYService } from "@/node/services/ptyService";
-import { RefineService } from "@/node/services/refinement/refineService";
 import { ServerAuthService } from "@/node/services/serverAuthService";
 import { ServerService } from "@/node/services/serverService";
 import { SessionTimingService } from "@/node/services/sessionTimingService";
@@ -494,22 +491,19 @@ export const OauthLive: Layer.Layer<
 
 /**
  * Clock-driven workers (through the runtime's `EffectRunner`) and the
- * timeline/refine pair: idle compaction → heartbeat → timeline → refine →
- * agent status. `start()`/`stop()` stay with `ServiceContainer`.
+ * timeline: idle compaction → heartbeat → timeline → agent status.
+ * `start()`/`stop()` stay with `ServiceContainer`.
  */
 export const WorkersLive: Layer.Layer<
   WorkerTags,
   never,
   | ConfigTag
   | EffectRunnerTag
-  | Experiments
   | History
   | ExtensionMetadata
   | Workspace
   | Task
   | IdleDispatcherTag
-  | Memory
-  | MemoryMeta
   | AI
   | SessionUsage
   | Tokenizer
@@ -521,7 +515,6 @@ export const WorkersLive: Layer.Layer<
     // Clock-driven workers run their lifecycle fibers through the runtime's
     // context-bound runner (unsupervised; see di/effectRunner.ts).
     const effectRunner = yield* EffectRunnerTag;
-    const experimentsService = yield* Experiments;
     const historyService = yield* History;
     const extensionMetadata = yield* ExtensionMetadata;
     const workspaceService = yield* Workspace;
@@ -533,6 +526,13 @@ export const WorkersLive: Layer.Layer<
       historyService,
       extensionMetadata,
       (workspaceId) => workspaceService.executeIdleCompaction(workspaceId),
+      effectRunner
+    );
+    // Idle cleanup service - runs archived kept worktrees' .xum/cleanup hooks on an idle timer
+    const idleCleanupService = new IdleCleanupService(
+      config,
+      workspaceService,
+      extensionMetadata,
       effectRunner
     );
     // IdleDispatcher + goal continuation bridge are owned by the core graph
@@ -548,33 +548,6 @@ export const WorkersLive: Layer.Layer<
       effectRunner
     );
     const timelineService = new TimelineService(config, historyService);
-    // /refine trajectory distillation (RLM r11). Chat emission routes through
-    // WorkspaceService so a live session renders the appended summary row
-    // immediately (the row itself is already durable in chat.jsonl).
-    const refineService = new RefineService(
-      config,
-      yield* Memory,
-      yield* MemoryMeta,
-      historyService,
-      aiService,
-      experimentsService,
-      {
-        timelineService,
-        sessionUsageService,
-        emitChatMessage: (workspaceId, message) =>
-          workspaceService.emitChatEvent(workspaceId, { ...message, type: "message" }),
-        // Rows quarantined after a failed pre-stream-rejection stamp are
-        // transcript-only: the side-channel distillation must not read them.
-        getQuarantinedRowIds: (workspaceId) =>
-          workspaceService.getQuarantinedRejectedRowIds(workspaceId),
-        // r40: refine row publication and apply mutations must not interleave
-        // with a concurrent turn's PREPARING snapshot or split its
-        // user/assistant pair — hold the session's turn-admission block while
-        // they land, failing closed when a turn is active.
-        acquireTurnExclusion: (workspaceId) =>
-          workspaceService.acquireIdleTurnExclusion(workspaceId),
-      }
-    );
     // AgentStatusService depends on tokenizer + window focus state; instantiate
     // after both are constructed so the small-model status loop can run with
     // accurate token budgeting and focus-aware cadence.
@@ -645,9 +618,9 @@ export const WorkersLive: Layer.Layer<
     return Context.empty().pipe(
       Context.add(BashAiProxy, bashAiProxy),
       Context.add(IdleCompaction, idleCompactionService),
+      Context.add(IdleCleanup, idleCleanupService),
       Context.add(Heartbeat, heartbeatService),
       Context.add(Timeline, timelineService),
-      Context.add(Refine, refineService),
       Context.add(AgentStatus, agentStatusService)
     );
   })
@@ -688,7 +661,6 @@ export const DesktopWiringLive: Layer.Layer<
     const idleCompactionService = yield* IdleCompaction;
     const heartbeatService = yield* Heartbeat;
     const timelineService = yield* Timeline;
-    const refineService = yield* Refine;
     const mcpOauthService = yield* McpOauth;
     const codexOauthService = yield* CodexOauth;
     const coderOauthService = yield* CoderOauth;
@@ -698,12 +670,15 @@ export const DesktopWiringLive: Layer.Layer<
     const experimentsService = yield* Experiments;
 
     turnRequestBuilderBindings.analyticsService = analyticsService;
+    analyticsService.setHistoryService(yield* History);
     const historyIndexService = yield* HistoryIndex;
     turnRequestBuilderBindings.historyIndexService = historyIndexService;
     // The dream reads the transcripts that memory cites; the index is built after the dream service.
     memoryConsolidationService.setHistoryIndex(historyIndexService);
     const bashAiProxy = yield* BashAiProxy;
     turnRequestBuilderBindings.bashAiProxy = bashAiProxy;
+    workspaceService.setBashAiProxy(bashAiProxy);
+    turnRequestBuilderBindings.watchers = workspaceService.durableWatchers;
 
     projectService.setWorkspaceService(workspaceService);
     projectService.setWorkspaceMetadataRefresher(workspaceService);
@@ -726,10 +701,6 @@ export const DesktopWiringLive: Layer.Layer<
       idleCompactionService.recordOutcome(workspaceId, outcome)
     );
 
-    // Removal must be able to abort + drain a running /refine pass before it
-    // deletes the session directory (post-construction wiring: RefineService
-    // is built after WorkspaceService).
-    workspaceService.setRefinePassCanceller(refineService);
     workspaceService.setTimelineRecorder(timelineService);
     taskService.setTimelineRecorder(timelineService);
     heartbeatService.setTimelineRecorder(timelineService);
@@ -781,40 +752,17 @@ export const DesktopWiringLive: Layer.Layer<
     // Anthropic cache entry shortly before it expires. On unless `cacheKeepWarm` is false under
     // `anthropic` in providers.jsonc: the factory captures no chat wire while it is off, and a
     // refresh that comes due reads the saved setting, so turning it off mid-wait stops it.
-    const providersConfigStore = (yield* Provider).providersConfigStore;
-    const keepWarmUsage = yield* SessionUsage;
-    const promptCacheKeepWarm = createPromptCacheKeepWarm({
-      isEnabled: () => isPromptCacheKeepWarmOn(providersConfigStore.loadProvidersConfig()),
-      isTurnInProgress: (workspaceId) =>
-        workspaceService.getActiveTurnGeneration(workspaceId) !== undefined,
-      hasTaskOwnedWork: (workspaceId) => taskService.hasPendingTaskOwnedWork(workspaceId),
-      armedMonitorCount: (workspaceId) =>
-        backgroundProcessManager.getActiveMonitorCount(workspaceId),
-      msUntilNextHeartbeat: (workspaceId, nowMs) =>
-        heartbeatService.getMsUntilNextHeartbeat(workspaceId, nowMs),
-      heartbeatContextMode: (workspaceId) =>
-        workspaceService.getHeartbeatSettings(workspaceId)?.contextMode ?? undefined,
-      recordUsage: async (workspaceId, modelString, usage, providerMetadata) => {
-        const recorded = await keepWarmUsage.recordHeadlessUsage(
-          workspaceId,
-          modelString,
-          usage,
-          providerMetadata,
-          { analyticsSource: PROMPT_CACHE_KEEP_WARM_ANALYTICS_SOURCE }
-        );
-        workspaceService.emit("analyticsIngest", { workspaceId });
-        if (recorded === undefined) return;
-        workspaceService.emitChatEvent(workspaceId, {
-          type: "session-usage-delta",
-          workspaceId,
-          sourceWorkspaceId: workspaceId,
-          byModelDelta: { [recorded.model]: recorded.usage },
-          timestamp: Date.now(),
-        });
+    wirePromptCacheKeepWarm(
+      {
+        providerService: yield* Provider,
+        workspaceService,
+        taskService,
+        backgroundProcessManager,
+        sessionUsageService: yield* SessionUsage,
+        turnRequestBuilderBindings,
       },
-    });
-    turnRequestBuilderBindings.promptCacheKeepWarm = promptCacheKeepWarm;
-    workspaceService.setPromptCacheKeepWarm(promptCacheKeepWarm);
+      { heartbeats: heartbeatService }
+    );
 
     // Wire terminal service to workspace service for cleanup on removal
     workspaceService.setTerminalService(terminalService);
@@ -851,6 +799,13 @@ export const DesktopWiringLive: Layer.Layer<
       config.loadConfigOrDefault().worktreeArchiveBehavior ?? DEFAULT_WORKTREE_ARCHIVE_BEHAVIOR;
     workspaceLifecycleHooks.registerAfterArchive(
       createWorktreeArchiveHook({ getWorktreeArchiveBehavior })
+    );
+    workspaceLifecycleHooks.registerAfterArchive(
+      createKeptWorktreeArchiveCleanupHook({
+        getWorktreeArchiveBehavior,
+        cleanupForArchivedWorkspace: (workspaceId, metadata) =>
+          workspaceService.cleanupForArchivedWorkspace(workspaceId, metadata),
+      })
     );
     workspaceService.setWorkspaceLifecycleHooks(workspaceLifecycleHooks);
 

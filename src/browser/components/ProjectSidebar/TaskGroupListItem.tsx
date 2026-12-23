@@ -1,6 +1,7 @@
-import { ChevronRight, Layers3, Workflow } from "lucide-react";
+import { Layers3, Workflow } from "lucide-react";
 
 import { StatusDot, type VisualState } from "@/browser/components/AgentListItem/StatusDot";
+import { RowArrowSlot } from "@/browser/components/AgentListItem/SubAgentArrow";
 import { getSidebarItemPaddingLeft } from "@/browser/components/sidebarItemLayout";
 import { cn } from "@/common/lib/utils";
 import {
@@ -13,11 +14,11 @@ interface TaskGroupListItemProps {
   groupId: string;
   title: string;
   kind: SidebarGroupKind;
-  sectionId?: string;
   depth: number;
   totalCount: number;
   visibleCount: number;
-  completedCount: number;
+  /** Null when the group cannot count its finished members (created best-of candidates). */
+  completedCount: number | null;
   /** Workflow run is active between transient worker steps; does not imply a running member. */
   isRunActive?: boolean;
   runningCount: number;
@@ -44,13 +45,8 @@ function getAggregateVisualState(props: TaskGroupListItemProps): VisualState {
   return "idle";
 }
 
-export function TaskGroupListItem(props: TaskGroupListItemProps) {
-  const hasRunningWork = props.isRunActive === true || props.runningCount > 0;
-  const aggregateState = getAggregateVisualState(props);
-  const statusDescriptionId = `task-group-status-${props.groupId}`;
-  const paddingLeft = getSidebarItemPaddingLeft(props.depth);
-  const KindGlyph = props.kind === "workflow" ? Workflow : Layers3;
-  const showProgressFraction = props.kind !== "workflow";
+/** The group's status line: each nonzero member state, and how many of its members show. */
+function buildTaskGroupStatusParts(props: TaskGroupListItemProps): string[] {
   const statusParts: string[] = [];
   if (props.isRunActive === true) {
     statusParts.push("Workflow running");
@@ -61,7 +57,7 @@ export function TaskGroupListItem(props: TaskGroupListItemProps) {
   if (props.queuedCount > 0) {
     statusParts.push(`${props.queuedCount} queued`);
   }
-  if (props.completedCount > 0) {
+  if (props.completedCount != null && props.completedCount > 0) {
     statusParts.push(`${props.completedCount} completed`);
   }
   if (props.interruptedCount > 0) {
@@ -70,6 +66,17 @@ export function TaskGroupListItem(props: TaskGroupListItemProps) {
   if (props.visibleCount !== props.totalCount) {
     statusParts.push(`${props.visibleCount}/${props.totalCount} visible`);
   }
+  return statusParts;
+}
+
+export function TaskGroupListItem(props: TaskGroupListItemProps) {
+  const hasRunningWork = props.isRunActive === true || props.runningCount > 0;
+  const aggregateState = getAggregateVisualState(props);
+  const statusDescriptionId = `task-group-status-${props.groupId}`;
+  const paddingLeft = getSidebarItemPaddingLeft(props.depth);
+  const KindGlyph = props.kind === "workflow" ? Workflow : Layers3;
+  const showProgressFraction = props.kind !== "workflow" && props.completedCount != null;
+  const statusParts = buildTaskGroupStatusParts(props);
 
   return (
     <div
@@ -83,7 +90,6 @@ export function TaskGroupListItem(props: TaskGroupListItemProps) {
       data-aggregate-state={aggregateState}
       className={cn(
         "bg-surface-primary relative flex items-start rounded-l-sm py-2 pr-2 select-none transition-all duration-150 hover:bg-surface-secondary",
-        props.sectionId != null ? "ml-2" : "ml-0",
         // Running state must not reuse the selected background: it made active
         // workflow groups look permanently selected. Activity is conveyed by the
         // status dot, green icon, and status text instead (matches AgentListItem).
@@ -103,22 +109,8 @@ export function TaskGroupListItem(props: TaskGroupListItemProps) {
         }
       }}
     >
-      {/* Leading slot mirrors agent rows: the sub-agent connector elbow lands on
-          the status dot center, so the header reads as part of the tree. */}
+      <RowArrowSlot depth={props.depth} isExpanded={props.isExpanded} testId="task-group-chevron" />
       <StatusDot state={aggregateState} isSubAgent />
-      {/* Expanded member rows keep their shared rail one-and-a-half indent steps
-          in (getTaskGroupMemberDepth), which is exactly this chevron's center -
-          the disclosure control visually anchors the member trunk. */}
-      <span
-        aria-hidden="true"
-        className="text-muted -ml-0.5 inline-flex w-3 shrink-0 items-center justify-center self-center"
-        data-testid="task-group-chevron"
-      >
-        <ChevronRight
-          className="h-3 w-3 transition-transform duration-150"
-          style={{ transform: props.isExpanded ? "rotate(90deg)" : "rotate(0deg)" }}
-        />
-      </span>
       <div className="ml-1.5 flex min-w-0 flex-1 flex-col gap-0.5">
         <div
           className={cn(

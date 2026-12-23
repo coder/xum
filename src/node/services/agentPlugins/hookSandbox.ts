@@ -12,7 +12,7 @@
  *     "request.assemble": (input) => ({ context: "..." }),
  *   })
  *
- * Asyncify constraint (see the docs in src/node/services/ptc/quickjsRuntime.ts):
+ * Asyncify constraint:
  * asyncified bridge functions cannot be called from guest continuations resumed
  * via executePendingJobs (code after `await` on a capability promise) — asyncify
  * replay corrupts results. Hook mounts therefore register NO asyncified bridge
@@ -54,8 +54,8 @@ const HOOK_REGISTRY_GLOBAL = "__muxPluginHooks";
  * names); the request is honored because hook plugins only load from trusted
  * sources (project containers are Project-Trust-gated at discovery, global
  * containers are user-authored). Grants bound which tools the plugin's
- * tool.execute hooks may observe/mutate; they never enable bridge invocation,
- * vars, or host events in v1.
+ * tool.execute hooks may observe/mutate; they never enable bridge invocation
+ * in v1.
  */
 export function resolvePluginHookGrants(manifest: AgentPluginManifest): CapabilityGrants {
   const requested = readRequestedHookTools(manifest.extensions);
@@ -65,8 +65,6 @@ export function resolvePluginHookGrants(manifest: AgentPluginManifest): Capabili
   return {
     version: 1,
     bridgeTools: { allow: requested },
-    vars: false,
-    hostEvents: false,
   };
 }
 
@@ -92,8 +90,7 @@ function readRequestedHookTools(extensions: Record<string, unknown> | undefined)
 /**
  * Build the one-time load script for a plugin mount:
  * 1. installs the `mux` capability namespace as a deny-by-default Proxy whose
- *    errors are catchable guest `Error`s (same "Capability denied" phrasing as
- *    ToolBridge stubs), and
+ *    errors are catchable guest `Error`s ("Capability denied"), and
  * 2. evaluates hooks.js via guest indirect eval (script completion-value
  *    semantics — "the module evaluates to an object"), keeping the hook
  *    functions alive in a guest global registry, and

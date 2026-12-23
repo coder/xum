@@ -822,8 +822,8 @@ function coderBedrockOpenAIWire(
   providersConfig: ProvidersConfigMap | null | undefined
 ): boolean {
   const coderWire =
-    routeProvider === "coder" && modelString.startsWith("coder:")
-      ? resolveCoderWireCanonicalModel(modelString.slice("coder:".length), providersConfig?.coder)
+    routeProvider === "coder"
+      ? resolveOptionsCoderWire(modelString, providersConfig, routeProvider)
       : null;
   return (
     coderWire != null &&
@@ -1017,7 +1017,8 @@ export function buildProviderOptions(
       : (routeProvider ?? origin);
 
   // Fast mode follows the actual route/wire, not capability aliases or thinking.
-  // Ultrafast (and Flex on GPT-6.2) is additionally model-gated; unsupported models drop the tier.
+  // Ultrafast (and Flex on GPT-6.2 and GPT-6.3 Astra) is additionally model-gated;
+  // unsupported models drop the tier.
   const requestedServiceTier = muxProviderOptions?.openai?.serviceTier;
   const serviceTierRouteOptions = {
     providersConfig,

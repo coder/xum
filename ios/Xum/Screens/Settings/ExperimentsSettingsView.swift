@@ -8,6 +8,13 @@ struct ExperimentsSettingsView: View {
     @State private var restarting = false
     @State private var desktopError: String?
 
+    private static let configPages: [String: SettingsSearchSection] = [
+        Experiment.configurableBindURL: .serverAccess,
+        Experiment.memoryConsolidation: .memory,
+        Experiment.artifacts: .sandbox,
+        Experiment.autoModelRouting: .models,
+    ]
+
     var body: some View {
         ServerSettingsPage(title: "Experiments") { s in
             Section {
@@ -38,7 +45,8 @@ struct ExperimentsSettingsView: View {
             // No optimistic state, as on the web: the switch shows the config read after the write.
             await s.send(ExperimentSettings.calls(toggling: exp.id, v))
         }
-        if on, let config = ExperimentSettings.configPages[exp.id] {
+        .settingsAnchor(.experimentRow(exp.id))
+        if on, let config = Self.configPages[exp.id] {
             NavigationLink { config.page.view } label: {
                 Label("Configure in \(config.label)", systemImage: "gearshape").textStyle(.callout).foregroundStyle(XumColor.contentLink)
             }

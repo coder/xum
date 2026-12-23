@@ -8,6 +8,7 @@ import { Writable } from "stream";
 import type {
   Runtime,
   ExecOptions,
+  ExecProcessGroup,
   ExecStream,
   FileStat,
   WorkspaceCreationParams,
@@ -18,6 +19,7 @@ import type {
   WorkspaceForkResult,
   InitLogger,
   EnsureReadyResult,
+  LocalChildProcess,
   ReadFileOptions,
   RuntimeLocation,
 } from "./Runtime";
@@ -59,7 +61,14 @@ import {
   linuxBirth,
   type HolderEvidence,
 } from "@/node/utils/concurrency/processLiveness";
-import { isErrnoWithCode } from "@/node/utils/fs";
+import { isErrnoWithCode, realpathKeepingBackslash } from "@/node/utils/fs";
+import {
+  hasProcessGroups,
+  listProcessGroupMembers,
+  ProcessGroupCheck,
+  watchProcessGroupDrain,
+  type ProcessGroupDrain,
+} from "@/node/utils/processGroup";
 
 /**
  * Acquire a regular file for ReadFileOptions.requireRegularFile.
@@ -222,6 +231,21 @@ export function getLocalProcessEvidence(pid: number | undefined): HolderEvidence
   return { pid, identity: { ...getSelfIdentity(), birth: linuxBirth(pid) } };
 }
 
+/**
+ * The evidence of an exec's child, which records the signal that ended it. Its exit listener is
+ * added before exec's own, so the signal is set when exitCode resolves. A plain field, not a
+ * getter: the evidence outlives the exec, and a closure over the exec would keep it alive.
+ */
+function trackLocalChild(childProcess: ChildProcess): LocalChildProcess | undefined {
+  const evidence: LocalChildProcess | undefined = getLocalProcessEvidence(childProcess.pid);
+  if (evidence != null) {
+    childProcess.once("exit", (_code, signal) => {
+      evidence.exitSignal = signal;
+    });
+  }
+  return evidence;
+}
+
 function throwIfAbortedBeforeExec(signal: AbortSignal | undefined): void {
   if (signal?.aborted) {
     throw new RuntimeErrorClass("Operation aborted before execution", "exec");
@@ -260,6 +284,109 @@ function spawnWithSandbox<T extends ChildProcess>(
   if (input.keepNetwork === undefined) proc.once("exit", sandboxed.dispose);
   else input.keepNetwork(sandboxed.dispose);
   return proc;
+}
+
+/**
+ * How long the process group of an exec lives: until its shell exits, which kills it, or with
+ * ExecOptions.keepProcessGroup (Unix) until its last process exits (ExecStream.processGroup).
+ */
+interface ExecGroupLifetime {
+  /** spawnWithSandbox's keepNetwork: who ends the sandbox's network allow list. */
+  readonly keepNetwork: ((release: () => void) => void) | undefined;
+  /** Runs at the shell's exit. */
+  atShellExit(pid: number): void;
+  /** Kills the group, on an abort or the timeout. */
+  kill(child: ChildProcess, pid: number): void;
+  /**
+   * Starts watching the group of the spawned shell: the ExecStream field that names it, and when
+   * an abort has nothing left to kill.
+   */
+  track(
+    pid: number | undefined,
+    shellExit: Promise<number>
+  ): { field: Pick<ExecStream, "processGroup">; ended: Promise<unknown> };
+}
+
+function execGroupLifetime(options: ExecOptions): ExecGroupLifetime {
+  return options.keepProcessGroup === true && hasProcessGroups()
+    ? new KeptGroupLifetime(options.keepSandboxNetwork)
+    : shellGroupLifetime(options.keepSandboxNetwork);
+}
+
+/** Every exec but a kept one: the shell's exit kills its group. */
+function shellGroupLifetime(keepNetwork: ExecOptions["keepSandboxNetwork"]): ExecGroupLifetime {
+  return {
+    keepNetwork,
+    // Kill the full process tree to prevent hangs when scripts spawn background jobs.
+    //
+    // On Unix we can kill the whole group via process.kill(-pid).
+    // On Windows we must use taskkill to avoid leaking child processes.
+    atShellExit: (pid) => killProcessTree(pid),
+    kill: (_child, pid) => killProcessTree(pid),
+    track: (_pid, shellExit) => ({ field: {}, ended: shellExit.catch(() => undefined) }),
+  };
+}
+
+/** ExecOptions.keepProcessGroup: the group outlives its shell. */
+class KeptGroupLifetime implements ExecGroupLifetime {
+  private releaseNetwork: (() => void) | undefined;
+  readonly keepNetwork: (release: () => void) => void;
+
+  constructor(callerKeepsNetwork: ExecOptions["keepSandboxNetwork"]) {
+    // The network allow list ends with the group, unless the caller ends it.
+    this.keepNetwork = callerKeepsNetwork ?? ((release) => (this.releaseNetwork = release));
+  }
+
+  atShellExit(): void {
+    // The processes the shell started run on.
+  }
+
+  kill(child: ChildProcess, pid: number): void {
+    if (child.exitCode === null && child.signalCode === null) {
+      killProcessTree(pid);
+      return;
+    }
+    // After the shell's exit another process can take its PID: signal only the group.
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {
+      // The group drained.
+    }
+  }
+
+  track(
+    pid: number | undefined,
+    shellExit: Promise<number>
+  ): { field: Pick<ExecStream, "processGroup">; ended: Promise<unknown> } {
+    // A shell that failed to spawn has no group.
+    if (pid === undefined) return { field: {}, ended: shellExit.catch(() => undefined) };
+    const processGroup = keptProcessGroup(new ProcessGroupCheck(pid), shellExit);
+    void processGroup.drained.then(() => this.releaseNetwork?.());
+    return { field: { processGroup }, ended: processGroup.drained };
+  }
+}
+
+/**
+ * The group of a shell run with ExecOptions.keepProcessGroup, watched for its drain from the
+ * shell's exit. A shell that failed to start leaves no group to wait for.
+ */
+function keptProcessGroup(check: ProcessGroupCheck, shellExit: Promise<number>): ExecProcessGroup {
+  let drain: ProcessGroupDrain | undefined;
+  let failedToStart = false;
+  return {
+    pgid: check.pgid,
+    drained: shellExit.then(
+      () => {
+        drain = watchProcessGroupDrain(check);
+        return drain.drained;
+      },
+      () => {
+        failedToStart = true;
+      }
+    ),
+    isDrained: () => failedToStart || drain?.isDrained() === true,
+    members: (limit) => listProcessGroupMembers(check.pgid, limit),
+  };
 }
 
 function sandboxDenialsField(
@@ -318,6 +445,15 @@ async function removeCreatedFolders(created: readonly string[]): Promise<void> {
   for (const folder of created) {
     await fsPromises.rmdir(folder).catch(() => undefined);
   }
+}
+
+/**
+ * The file a write to `canonicalPath` (absolute) replaces: its realpath, so the write keeps every
+ * symlink on the way. Rejects when the path names nothing (the write then creates the path). The
+ * agent sandbox's file gate resolves with the same function, so it judges the file this writes.
+ */
+function writeTarget(canonicalPath: string): Promise<string> {
+  return realpathKeepingBackslash(canonicalPath);
 }
 
 // The PATH of Xum's own commands outside the agent sandbox: macOS System Integrity Protection
@@ -458,7 +594,11 @@ export abstract class LocalBaseRuntime implements Runtime {
     const script = `${agentCgroupEnrollmentLineForProject(this.agentCgroupProjectPath())}${nonInteractivePrelude}\n${pathEnvPrelude}\n${command}`;
 
     const callerEnv = options.env ?? {};
-    const { env: mergedEnv, path: effectivePath } = localExecEnv(callerEnv, options.hostEnv);
+    const { env: mergedEnv, path: effectivePath } = localExecEnv(
+      callerEnv,
+      options.hostEnv,
+      options.unsetHostEnv
+    );
     const childEnv = optOut.env({
       ...mergedEnv,
       ...NON_INTERACTIVE_ENV_VARS,
@@ -480,9 +620,10 @@ export abstract class LocalBaseRuntime implements Runtime {
       env: childEnv,
     });
 
+    const groupLifetime = execGroupLifetime(options);
     const childProcess = spawnWithSandbox(
       sandboxed,
-      { bashPath, script, env: childEnv, keepNetwork: options.keepSandboxNetwork },
+      { bashPath, script, env: childEnv, keepNetwork: groupLifetime.keepNetwork },
       (spawnCommand, spawnArgs, env): ChildProcessWithoutNullStreams =>
         spawn(spawnCommand, spawnArgs, {
           cwd,
@@ -499,7 +640,7 @@ export abstract class LocalBaseRuntime implements Runtime {
         })
     );
 
-    const localProcess = getLocalProcessEvidence(childProcess.pid);
+    const localProcess = trackLocalChild(childProcess);
 
     // Wrap in DisposableProcess for automatic cleanup
     const disposable = new DisposableProcess(childProcess);
@@ -526,15 +667,10 @@ export abstract class LocalBaseRuntime implements Runtime {
       // which causes hangs when users spawn background processes like servers.
       // The 'exit' event fires when the main bash process exits, which is what we want.
       childProcess.on("exit", (code) => {
-        // Clean up any background processes (process group cleanup)
-        // This prevents zombie processes when scripts spawn background tasks
-        if (childProcess.pid !== undefined) {
-          // Kill the full process tree to prevent hangs when scripts spawn background jobs.
-          //
-          // On Unix we can kill the whole group via process.kill(-pid).
-          // On Windows we must use taskkill to avoid leaking child processes.
-          killProcessTree(childProcess.pid);
-        }
+        // Clean up any background processes (process group cleanup), unless the group is kept
+        // (ExecOptions.keepProcessGroup). This prevents zombie processes when scripts spawn
+        // background tasks.
+        if (childProcess.pid !== undefined) groupLifetime.atShellExit(childProcess.pid);
 
         // Check abort first (highest priority)
         if (aborted || options.abortSignal?.aborted) {
@@ -556,6 +692,7 @@ export abstract class LocalBaseRuntime implements Runtime {
     });
 
     const duration = exitCode.then(() => performance.now() - startTime);
+    const group = groupLifetime.track(childProcess.pid, exitCode);
 
     // Avoid unhandled promise rejections in fire-and-forget exec() callsites.
     // Callers that await these promises will still observe the rejection.
@@ -567,8 +704,8 @@ export abstract class LocalBaseRuntime implements Runtime {
     disposable.addCleanup(() => {
       if (childProcess.pid === undefined) return;
 
-      // Kill the full process tree (see comment in exit handler).
-      killProcessTree(childProcess.pid);
+      // Kill the full process tree (see shellGroupLifetime).
+      groupLifetime.kill(childProcess, childProcess.pid);
 
       forceCloseStdio(childProcess);
     });
@@ -579,11 +716,10 @@ export abstract class LocalBaseRuntime implements Runtime {
       disposable[Symbol.dispose](); // Kill process and run cleanup
     };
     options.abortSignal?.addEventListener("abort", onAbort, { once: true });
-    void exitCode
-      .catch(() => undefined)
-      .finally(() => {
-        options.abortSignal?.removeEventListener("abort", onAbort);
-      });
+    // An abort kills a kept group until it drains, after its shell's exit too.
+    void group.ended.finally(() => {
+      options.abortSignal?.removeEventListener("abort", onAbort);
+    });
 
     // Handle timeout
     if (options.timeout !== undefined) {
@@ -592,8 +728,11 @@ export abstract class LocalBaseRuntime implements Runtime {
         disposable[Symbol.dispose](); // Kill process and run cleanup
       }, options.timeout * 1000);
 
-      // Clear timeout if process exits naturally
-      void exitCode.catch(() => undefined).finally(() => clearTimeout(timeoutHandle));
+      // The deadline lasts as long as the command's group: a kept group's (ExecOptions
+      // .keepProcessGroup) processes are still the command after its shell exits. Past the
+      // shell's exit the timer no longer keeps the host process alive.
+      void exitCode.catch(() => undefined).finally(() => timeoutHandle.unref());
+      void group.ended.finally(() => clearTimeout(timeoutHandle));
     }
 
     return {
@@ -604,6 +743,7 @@ export abstract class LocalBaseRuntime implements Runtime {
       duration,
       localProcess,
       ...sandboxDenialsField(sandboxed),
+      ...group.field,
     };
   }
 
@@ -689,7 +829,7 @@ export abstract class LocalBaseRuntime implements Runtime {
     let resolvedPath: string;
     let originalMode: number | undefined;
     // A write that fails leaves no folder of its own: its temp file goes, then the folders it
-    // created (the file-tool path oracle's failed-write law).
+    // created (the failed-write rule of fileToolPath.tear.test.ts).
     let createdFolders: string[] = [];
     const failWrite = async (error: unknown): Promise<never> => {
       await fsPromises.unlink(tempPath).catch(() => undefined);
@@ -701,7 +841,7 @@ export abstract class LocalBaseRuntime implements Runtime {
       async start() {
         // Resolve symlinks to write through them (preserves the symlink)
         try {
-          resolvedPath = await fsPromises.realpath(canonicalPath);
+          resolvedPath = await writeTarget(canonicalPath);
           // Save original permissions to restore after write
           const stat = await fsPromises.stat(resolvedPath);
           originalMode = stat.mode;
@@ -955,7 +1095,7 @@ export abstract class LocalBaseRuntime implements Runtime {
         loggers.stdout.flush();
         loggers.stderr.flush();
 
-        initLogger.logComplete(aborted || abortSignal?.aborted ? EXIT_CODE_ABORTED : (code ?? 0));
+        initLogger.logComplete(aborted || abortSignal?.aborted ? EXIT_CODE_ABORTED : (code ?? -1));
         resolve();
       });
 

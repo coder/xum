@@ -4,6 +4,7 @@ import path from "path";
 import { Err, Ok } from "@/common/types/result";
 import type { HistoryService } from "./historyService";
 import { createTestHistoryService } from "./testHistoryService";
+import { BridgeCallLog } from "./xumToolBridge/bridgeCallLog";
 import { InitStateManager } from "./initStateManager";
 import { createMuxMessage } from "@/common/types/message";
 import { buildStagedAttachmentNotice } from "@/browser/features/ChatInput/stagedAttachments";
@@ -35,6 +36,53 @@ describe("WorkspaceService.getHistoryLoadMore", () => {
       await expect(
         workspaceService.getHistoryLoadMore(workspaceId, { beforeHistorySequence: 0 })
       ).rejects.toThrow(/disk unreadable/);
+    } finally {
+      await cleanup();
+    }
+  });
+});
+
+// Bash-only: a page's bash cards list the `xum tool` calls they made from the side log.
+describe("WorkspaceService.getHistoryLoadMoreWithBridgeCalls", () => {
+  test("a page carries the side-log records of its own rows only", async () => {
+    const { config, historyService, cleanup } = await createTestHistoryService();
+    const workspaceId = "load-more-bridge-calls";
+    try {
+      const rows = [
+        createMuxMessage("u1", "user", "first", { timestamp: 1 }),
+        createMuxMessage("a1", "assistant", "ran bash", { timestamp: 2, toolMode: "bashOnly" }),
+        createMuxMessage("u2", "user", "second", { timestamp: 3 }),
+        createMuxMessage("a2", "assistant", "ran bash", { timestamp: 4, toolMode: "bashOnly" }),
+      ];
+      expect((await historyService.appendManyToHistory(workspaceId, rows)).success).toBe(true);
+      const sideLog = new BridgeCallLog({ sessionsDir: config.sessionsDir });
+      for (const messageId of ["a1", "a2"]) {
+        await sideLog.end(
+          {
+            workspaceId,
+            callId: `xumtool-${messageId}`,
+            messageId,
+            parentToolCallId: "bash-1",
+            toolName: "todo_write",
+          },
+          { input: { todos: [] }, output: { success: true }, ui_only: null, ok: true }
+        );
+      }
+      const workspaceService = createWorkspaceServiceForTest({ config, historyService });
+      const full = await historyService.getHistoryFromLatestBoundary(workspaceId);
+      if (!full.success) throw new Error(full.error);
+      const u2Sequence = full.data[2].metadata?.historySequence;
+      if (typeof u2Sequence !== "number") throw new Error("u2 must be sequenced");
+
+      const page = await workspaceService.getHistoryLoadMoreWithBridgeCalls(workspaceId, {
+        beforeHistorySequence: u2Sequence,
+      });
+
+      expect(page.messages.map((message) => message.type === "message" && message.id)).toEqual([
+        "u1",
+        "a1",
+      ]);
+      expect(page.bridgeCalls?.map((call) => call.callId)).toEqual(["xumtool-a1"]);
     } finally {
       await cleanup();
     }

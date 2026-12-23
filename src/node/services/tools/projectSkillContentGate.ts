@@ -48,25 +48,37 @@ export async function contextProjectSkillContentWithheld(
 }
 
 /**
- * A routed turn's consent gate told that the request's tool descriptions
- * advertise project-scope skills kept under trust: agent_skill_read lists each
- * skill's repository-controlled description, project content the row scan
- * never sees, so it must arm the gate like a snapshot row would.
+ * A routed turn's consent gate told of the project skill content no message of the request shows:
+ * - its tool descriptions advertise project-scope skills kept under trust: agent_skill_read lists
+ *   each skill's repository-controlled description, so they arm the gate like a snapshot row;
+ * - a tool of this stream returned such content (read when the gate runs, before each step).
  */
-export function withToolDescriptionProvenance(
+export function withStreamProvenance(
   gate: PreDispatchConsentGate | undefined,
-  toolDescriptionsCarryProjectSkillContent: boolean
+  provenance: {
+    toolDescriptionsCarryProjectSkillContent: boolean;
+    toolOutputsCarryProjectSkillContent: () => boolean;
+  }
 ): PreDispatchConsentGate | undefined {
-  if (gate === undefined || !toolDescriptionsCarryProjectSkillContent) return gate;
-  return (context) => gate({ ...context, toolDescriptionsCarryProjectSkillContent: true });
+  if (gate === undefined) return gate;
+  return (context) =>
+    gate({
+      ...context,
+      ...(provenance.toolDescriptionsCarryProjectSkillContent
+        ? { toolDescriptionsCarryProjectSkillContent: true }
+        : {}),
+      ...(provenance.toolOutputsCarryProjectSkillContent()
+        ? { toolOutputsCarryProjectSkillContent: true }
+        : {}),
+    });
 }
 
 /**
  * Tools whose outputs are classified the moment they return: a project skill
- * read taints the live per-stream provenance immediately — inside a
- * Programmatic Tool Calling program too, where a later sink of the same
- * evaluation (a memory write, a task spawn, an advisor request) runs before
- * the step settles and onStepMessages could classify the result.
+ * read taints the live per-stream provenance immediately — a bash-only call's
+ * `xum tool` read too, where a later sink of the same script (a memory write, a
+ * task spawn, an advisor request) runs before the step settles and
+ * onStepMessages could classify the result.
  */
 type ToolExecuteOptions = Parameters<NonNullable<Tool["execute"]>>[1];
 

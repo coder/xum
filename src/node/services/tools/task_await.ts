@@ -1,6 +1,10 @@
 import assert from "@/common/utils/assert";
+import { knownFinalMessageRefFields } from "@/common/types/workspaceTurn";
+import { capStructuredResultForModel } from "@/common/utils/workflowRunMessages";
 import { clockOf, nodeClock, type HostClock } from "@/node/utils/hostClock";
 import { tool } from "ai";
+import type { z } from "zod";
+import { bridgedCallOf } from "@/node/services/xumToolBridge/bridgedCall";
 
 import type { ToolConfiguration, ToolFactory } from "@/common/utils/tools/tools";
 import { readSubagentGitPatchArtifact } from "@/node/services/subagentGitPatchArtifacts";
@@ -13,8 +17,10 @@ import {
 import { WorkflowRunRecordSchema } from "@/common/orpc/schemas";
 import {
   COMPLETED_REPORT_REFETCH_NOTE,
+  JobAwaitToolArgsSchema,
   TaskAwaitToolResultSchema,
   TOOL_DEFINITIONS,
+  workspaceTurnSharedTargetNote,
 } from "@/common/utils/tools/toolDefinitions";
 import { formatLateSubagentReportNote } from "@/common/utils/subagentReportEnvelope";
 import { describeFailedWorkflowRunRecovery } from "@/common/utils/workflowRetryEligibility";
@@ -28,7 +34,9 @@ import {
 import { fromBashTaskId, isWorkflowRunTaskId, toBashTaskId } from "./taskId";
 import { pageTaskReportForResult } from "@/common/utils/tools/pageToolText";
 import { formatBashOutputReport } from "./bashTaskReport";
+import { waitsForUserAnswer } from "@/node/services/pendingUserAnswer";
 import {
+  canReadBackgroundJob,
   dedupeStrings,
   parseToolResult,
   requireTaskService,
@@ -44,18 +52,26 @@ import {
 } from "@/node/services/taskHandleStore";
 import { buildWorkflowProgressSummary, formatWorkflowProgressNote } from "./workflowProgress";
 import type { AgentTaskStatus } from "@/node/services/taskWorkspaceSeam";
+import type { TaskService } from "@/node/services/taskService";
 import {
   ForegroundWaitBackgroundedError,
   type AgentTaskStatusLookup,
   type AgentTaskTimestamps,
 } from "@/node/services/taskService";
-import type { WorkspaceTurnSnapshot } from "@/node/services/workspaceTurnManager";
+import type {
+  WorkspaceTurnGroup,
+  WorkspaceTurnManager,
+  WorkspaceTurnSnapshot,
+} from "@/node/services/workspaceTurnManager";
 
 const DEFAULT_TASK_AWAIT_TIMEOUT_MS = 600_000;
 const WORKFLOW_AWAIT_POLL_INTERVAL_MS = 250;
 // Shared fallback used when a workspace-turn record errored without a specific message,
 // so every error-status await result path reports identical text.
 const WORKSPACE_TURN_DEFAULT_ERROR = "Workspace turn failed";
+// Root's wording: a target on the caller's checkout commits straight into it.
+const SHARED_CHECKOUT_TURN_NOTE =
+  "Commits made in this turn are already in your checkout; there is no patch to apply.";
 
 // Status values for which task_await still treats an agent task as live and
 // should surface the live status (plus an `elapsed_ms` field) instead of
@@ -107,8 +123,9 @@ function withElapsedMs(elapsedMs: number | undefined): { elapsed_ms?: number } {
 }
 
 /**
- * A completed workspace turn's note. A late sub-agent report (one its own background monitor
- * started after its final report) names that report's time and says so before the refetch hint.
+ * A completed workspace turn's note. A late sub-agent report (one its own background monitor or
+ * the user's answer to its question started after its final report) names that report's time and
+ * says so before the refetch hint.
  */
 function completedWorkspaceTurnNoteFields(
   lateAfter: string | undefined
@@ -118,6 +135,61 @@ function completedWorkspaceTurnNoteFields(
     lateAfter,
     note: `${formatLateSubagentReportNote(lateAfter)} ${COMPLETED_REPORT_REFETCH_NOTE}`,
   };
+}
+
+/**
+ * What a completed workspace turn hands back besides its report. Its patch, as a sub-agent's, is
+ * in the caller's store, keyed by the turn's target workspace, so it is the turn's own only when
+ * the target had no other turn (workspaceTurnTargetHadOneTurn); else the note names the target,
+ * whose ID applies that patch. The entry can carry no turn ID: an older build would refuse it. A
+ * target on the caller's checkout has none: its commits are already there, and the note says so.
+ */
+async function workspaceTurnHandBack(
+  workspaceTurnManager: Pick<
+    WorkspaceTurnManager,
+    "workspaceTurnTargetSharesOwnerCheckout" | "workspaceTurnTargetHadOneTurn"
+  >,
+  workspaceSessionDir: string | undefined,
+  turn: { targetWorkspaceId: string; ownerWorkspaceId: string; lateAfter: string | undefined }
+) {
+  const noteFields = completedWorkspaceTurnNoteFields(turn.lateAfter);
+  const withNote = (note: string) => ({ ...noteFields, note: `${noteFields.note} ${note}` });
+  const { targetWorkspaceId, ownerWorkspaceId } = turn;
+  if (
+    workspaceTurnManager.workspaceTurnTargetSharesOwnerCheckout(targetWorkspaceId, ownerWorkspaceId)
+  ) {
+    return withNote(SHARED_CHECKOUT_TURN_NOTE);
+  }
+  if (
+    !(await workspaceTurnManager.workspaceTurnTargetHadOneTurn(targetWorkspaceId, ownerWorkspaceId))
+  ) {
+    return withNote(workspaceTurnSharedTargetNote(targetWorkspaceId));
+  }
+  const gitFormatPatch = await readCallerPatch(workspaceSessionDir, targetWorkspaceId);
+  return { ...(gitFormatPatch ? { artifacts: { gitFormatPatch } } : {}), ...noteFields };
+}
+
+/**
+ * What a sub-agent continued through a turn hands back besides its report: its own result shape,
+ * with the patch its report branch returns (the caller's store entry keyed by the child, which
+ * the turn's settlement refreshes), on its own checkout or not.
+ */
+async function continuedAgentHandBack(
+  workspaceSessionDir: string | undefined,
+  childTaskId: string,
+  lateAfter: string | undefined
+) {
+  const gitFormatPatch = await readCallerPatch(workspaceSessionDir, childTaskId);
+  return {
+    ...(gitFormatPatch ? { artifacts: { gitFormatPatch } } : {}),
+    ...completedWorkspaceTurnNoteFields(lateAfter),
+  };
+}
+
+/** The patch the caller's store keeps under `key`, or null (none, or no session dir to read). */
+async function readCallerPatch(workspaceSessionDir: string | undefined, key: string) {
+  if (!workspaceSessionDir) return null;
+  return await readSubagentGitPatchArtifact(workspaceSessionDir, key);
 }
 
 function buildTaskAwaitSequencingError(taskId: string, suggestedTaskIds: string[]) {
@@ -139,23 +211,57 @@ function buildTaskAwaitSequencingError(taskId: string, suggestedTaskIds: string[
  */
 function pageCompletedReport<T extends { status: string; taskId: string }>(
   result: T,
-  offsetChars: number | null | undefined
+  offsetChars: number | null | undefined,
+  jobsOnly: boolean
 ): T {
   if (!isPageableReport(result)) return result;
   const { text, ...paging } = pageTaskReportForResult(
     result.taskId,
     result.reportMarkdown,
-    offsetChars
+    offsetChars,
+    jobsOnly
   );
   const firstPage = (offsetChars ?? 0) === 0;
   // A whole report read from the start keeps its result as is (including the re-fetch note).
-  if (firstPage && text === result.reportMarkdown) return result;
+  if (firstPage && text === result.reportMarkdown) return withCappedStructuredOutput(result);
   const page = { ...result, reportMarkdown: text, ...paging };
-  // structuredOutput has no size bound: only a read from offset 0 carries it, so reading a
-  // report page by page does not repeat it. Decided by the requested offset, not by the text:
-  // an empty report reads back the same empty text at any offset.
+  // Only a read from offset 0 carries structuredOutput, so reading a report page by page does
+  // not repeat it. Decided by the requested offset, not by the text: an empty report reads back
+  // the same empty text at any offset.
   if (!firstPage) Reflect.deleteProperty(page, "structuredOutput");
-  return page;
+  return withCappedStructuredOutput(page);
+}
+
+/** The result with its structuredOutput capped as any structured value a model reads. */
+function withCappedStructuredOutput<T>(result: T): T {
+  const structuredOutput = (result as { structuredOutput?: unknown }).structuredOutput;
+  if (structuredOutput === undefined) return result;
+  const capped = capStructuredResultForModel("structuredOutput", structuredOutput);
+  return capped === structuredOutput ? result : { ...result, structuredOutput: capped };
+}
+
+const WAITING_FOR_USER_NOTE =
+  "It waits for the user's answer to a question or an approval in its own workspace, and goes on once they answer.";
+
+/**
+ * An active agent or workspace-turn result whose workspace waits for its user's answer gets a
+ * note saying so: the wait is not a stall. A bash process or workflow run ID names no workspace.
+ */
+function withUserWaitNote<T extends { status: string; taskId: string }>(result: T): T {
+  if (result.status !== "running" && result.status !== "awaiting_report") return result;
+  if (!waitsForUserAnswer(resultWorkspaceId(result))) return result;
+  const note = "note" in result && typeof result.note === "string" ? result.note : undefined;
+  return {
+    ...result,
+    note: note == null ? WAITING_FOR_USER_NOTE : `${note} ${WAITING_FOR_USER_NOTE}`,
+  };
+}
+
+/** The workspace an await result runs in: a workspace turn names it, an agent task is it. */
+function resultWorkspaceId(result: { taskId: string }): string {
+  return "workspaceId" in result && typeof result.workspaceId === "string"
+    ? result.workspaceId
+    : result.taskId;
 }
 
 /** A completed, non-bash result with a string report: the results report paging applies to. */
@@ -212,7 +318,7 @@ function buildWorkflowFailureState(run: WorkflowRunRecord) {
   };
 }
 
-function buildWorkflowAwaitResult(run: WorkflowRunRecord) {
+function buildWorkflowAwaitResult(run: WorkflowRunRecord, jobsOnly: boolean) {
   // Deliberately omit the full run record (script source, event log, step snapshots):
   // it is huge and model-facing only. In-progress events may never materialize in the final
   // result, so the model only needs the status plus the final report/error.
@@ -234,7 +340,7 @@ function buildWorkflowAwaitResult(run: WorkflowRunRecord) {
           ? { structuredOutput: result.structuredOutput }
           : {}),
         title: run.workflow.name,
-        note: COMPLETED_REPORT_REFETCH_NOTE,
+        note: jobsOnly ? undefined : COMPLETED_REPORT_REFETCH_NOTE,
       };
     }
     case "failed":
@@ -263,7 +369,7 @@ function buildWorkflowAwaitResult(run: WorkflowRunRecord) {
         ...base,
         ...workflowProgressField,
         note: formatWorkflowProgressNote(
-          `Workflow ${run.workflow.name} is backgrounded. Use task_await to monitor progress.`,
+          `Workflow ${run.workflow.name} is backgrounded. Use ${jobsOnly ? "xum tool job_await" : "task_await"} to monitor progress.`,
           run
         ),
       };
@@ -298,12 +404,289 @@ async function waitForDelayOrAbort(
   });
 }
 
+/** A candidate's own result is final once its turn settled; the group's waits for all of them. */
+function isSettledCandidateResult(result: { status: string } | undefined): boolean {
+  return (
+    result?.status === "completed" || result?.status === "interrupted" || result?.status === "error"
+  );
+}
+
+/**
+ * The best-of groups of workspace turns among the awaited IDs (WorkspaceTurnGroup). Awaiting one
+ * candidate awaits its whole group, and a group is one unit toward min_completed, done once every
+ * candidate settled. Until then each settled candidate's result is held, so the group's results
+ * reach the creator together, once.
+ */
+class AwaitedWorkspaceTurnGroups {
+  /** Groups found not whole at refresh: still creating, or with a member not awaited. */
+  private readonly incompleteGroupIds = new Set<string>();
+  /** Candidates whose results this call held back (heldResult). */
+  private readonly heldTaskIds = new Set<string>();
+  /** Whether the user interrupted this call: what it returns then reaches nobody. */
+  private interrupted = false;
+
+  private constructor(
+    /** The awaited IDs; a group's members keep candidate order, at the first one asked for. */
+    readonly taskIds: readonly string[],
+    private readonly groupByTaskId: ReadonlyMap<string, WorkspaceTurnGroup>
+  ) {}
+
+  static async resolve(
+    manager: WorkspaceTurnManager,
+    ownerWorkspaceId: string,
+    requestedTaskIds: readonly string[]
+  ): Promise<AwaitedWorkspaceTurnGroups> {
+    const awaited = new Set<string>();
+    const groupByTaskId = new Map<string, WorkspaceTurnGroup>();
+    for (const taskId of requestedTaskIds) {
+      if (awaited.has(taskId)) continue;
+      const group = isWorkspaceTurnTaskId(taskId)
+        ? await manager.getWorkspaceTurnGroup?.(ownerWorkspaceId, taskId)
+        : null;
+      if (group == null) {
+        awaited.add(taskId);
+        continue;
+      }
+      for (const member of group.members) {
+        awaited.add(member.handleId);
+        groupByTaskId.set(member.handleId, group);
+      }
+    }
+    return new AwaitedWorkspaceTurnGroups([...awaited], groupByTaskId);
+  }
+
+  /**
+   * Holds the awaited turns' wakes while the call runs (holdWorkspaceTurnWakes): a wake would only
+   * repeat a result this call returns, and a candidate's wake is retired only once the call
+   * returned its whole group (retireReturnedCandidates).
+   */
+  holdWakes(manager: WorkspaceTurnManager, ownerWorkspaceId: string) {
+    const hold = manager.holdWorkspaceTurnWakes?.(ownerWorkspaceId);
+    for (const taskId of this.taskIds) {
+      if (isWorkspaceTurnTaskId(taskId)) hold?.add(taskId);
+    }
+    return hold;
+  }
+
+  get unitCount(): number {
+    return new Set(this.taskIds.map((taskId) => this.unitOf(taskId))).size;
+  }
+
+  /** Units whose every member is done: a lone task completed, a group's candidates all settled. */
+  countCompletedUnits(results: ReadonlyMap<string, { status: string }>): number {
+    const open = new Set<string>();
+    for (const taskId of this.taskIds) {
+      const result = results.get(taskId);
+      const done = this.groupByTaskId.has(taskId)
+        ? isSettledCandidateResult(result)
+        : result?.status === "completed";
+      if (!done) open.add(this.unitOf(taskId));
+    }
+    return this.unitCount - open.size;
+  }
+
+  /**
+   * Re-reads the groups once every awaited result is in. A group that still creates a candidate,
+   * or has a member this call did not await (created after it began), returns nothing yet: its
+   * results go out once, with the whole group. So does every group of an interrupted call. Its
+   * waits end as "error", which reads as settled, but its return reaches nobody.
+   */
+  async refresh(
+    manager: WorkspaceTurnManager,
+    ownerWorkspaceId: string,
+    abortSignal: AbortSignal | undefined
+  ): Promise<void> {
+    this.interrupted = abortSignal?.aborted === true;
+    const groups = new Map([...this.groupByTaskId.values()].map((group) => [group.groupId, group]));
+    for (const group of groups.values()) {
+      const current = await manager.getWorkspaceTurnGroup?.(
+        ownerWorkspaceId,
+        group.members[0].handleId
+      );
+      if (
+        current != null &&
+        (current.creating ||
+          current.members.some((member) => !this.groupByTaskId.has(member.handleId)))
+      ) {
+        this.incompleteGroupIds.add(group.groupId);
+      }
+    }
+  }
+
+  /**
+   * The result a candidate shows while its group's results are held: a settled one while another
+   * candidate of its group still runs, and every one after an interrupt. The group's wake brings
+   * them instead (rearmHeldWakes).
+   */
+  heldResult(taskId: string, results: ReadonlyMap<string, { status: string }>) {
+    const group = this.groupByTaskId.get(taskId);
+    if (group == null) return null;
+    if (!this.interrupted && !this.withholds(group, taskId, results)) return null;
+    this.heldTaskIds.add(taskId);
+    return {
+      status: "running" as const,
+      taskId,
+      handleKind: "workspace_turn" as const,
+      workspaceId: group.members.find((member) => member.handleId === taskId)?.workspaceId,
+      note: this.interrupted
+        ? `Interrupted; its result comes with its best-of group's wake (${group.total} candidates).`
+        : `Finished; held until every candidate of its best-of group settles (${group.total} candidates).`,
+    };
+  }
+
+  /** Whether a settled candidate's result waits for another candidate of its group. */
+  private withholds(
+    group: WorkspaceTurnGroup,
+    taskId: string,
+    results: ReadonlyMap<string, { status: string }>
+  ): boolean {
+    if (!isSettledCandidateResult(results.get(taskId))) return false;
+    return (
+      this.incompleteGroupIds.has(group.groupId) ||
+      !group.members.every((member) => isSettledCandidateResult(results.get(member.handleId)))
+    );
+  }
+
+  /**
+   * Owes a wake for each candidate this call held back. One that settled during this call's wait
+   * owed none, because its result went to the wait, so without this its group would wait for that
+   * wake forever. The group sends it with the others once every candidate settled.
+   */
+  async rearmHeldWakes(taskService: TaskService, ownerWorkspaceId: string): Promise<void> {
+    for (const taskId of this.heldTaskIds) {
+      await taskService.markBackgroundWorkNotifyOnTerminal(taskId, ownerWorkspaceId);
+    }
+  }
+
+  /**
+   * Retires the wakes of the candidates this call returned: a candidate's wake goes only with its
+   * whole group (markWorkspaceTurnTerminalAttentionConsumed), so a held group's keep waiting.
+   */
+  async retireReturnedCandidates(
+    manager: WorkspaceTurnManager,
+    workspaceId: string,
+    results: ReadonlyArray<{ status: string; taskId?: unknown }>
+  ): Promise<void> {
+    for (const result of results) {
+      const taskId = typeof result.taskId === "string" ? result.taskId : undefined;
+      if (taskId == null || !this.groupByTaskId.has(taskId)) continue;
+      if (!isSettledCandidateResult(result)) continue;
+      const record = await manager.getWorkspaceTurnRecord(workspaceId, taskId);
+      if (record == null) continue;
+      await manager.markWorkspaceTurnTerminalAttentionConsumed?.({
+        ownerWorkspaceId: workspaceId,
+        consumingWorkspaceId: workspaceId,
+        handleId: taskId,
+        status: record.status,
+        updatedAt: record.updatedAt,
+        returnedWholeGroup: true,
+      });
+    }
+  }
+
+  private unitOf(taskId: string): string {
+    const groupId = this.groupByTaskId.get(taskId)?.groupId;
+    return groupId != null ? `group:${groupId}` : taskId;
+  }
+}
+
+async function listAwaitableBashTasks(
+  config: ToolConfiguration,
+  taskService: TaskService | undefined,
+  workspaceId: string,
+  callerProcesses: ReadonlySet<string> | undefined
+): Promise<string[]> {
+  if (!config.backgroundProcessManager) return [];
+  const ids: string[] = [];
+  for (const proc of await config.backgroundProcessManager.list(
+    taskService ? undefined : workspaceId
+  )) {
+    if (proc.status !== "running" || callerProcesses?.has(proc.id)) continue;
+    if (await canReadBackgroundJob(taskService, workspaceId, proc.workspaceId))
+      ids.push(toBashTaskId(proc.id));
+  }
+  return dedupeStrings(ids);
+}
+
+function awaitToolSpec(jobsOnly: boolean) {
+  const { schema, description } = TOOL_DEFINITIONS.task_await;
+  if (!jobsOnly) return { name: "task_await", inputSchema: schema, description };
+  return {
+    name: "job_await",
+    inputSchema: JobAwaitToolArgsSchema,
+    description:
+      "Read this workspace's background output or wait for workflow runs. Use xum logs for workspace output.",
+  };
+}
+
+function requestedTaskIds(
+  args: z.infer<ReturnType<typeof awaitToolSpec>["inputSchema"]>,
+  jobsOnly: boolean
+) {
+  const ids = "job_ids" in args ? args.job_ids : "task_ids" in args ? args.task_ids : undefined;
+  if (!ids?.length) return null;
+  if (jobsOnly && ids.some((id) => !fromBashTaskId(id) && !isWorkflowRunTaskId(id))) {
+    throw new Error(
+      "job_await only accepts bash process and workflow run IDs. Use xum logs for a workspace."
+    );
+  }
+  return ids;
+}
+
+async function listAwaitableWorkflowRuns(config: ToolConfiguration, workspaceId: string) {
+  if (config.workflowService?.listRuns == null) {
+    return [];
+  }
+
+  const workflowRunIds: string[] = [];
+  const runs = await config.workflowService.listRuns({ workspaceId });
+  for (const rawRun of runs) {
+    const parsed = WorkflowRunRecordSchema.safeParse(rawRun);
+    if (
+      !parsed.success ||
+      !isActiveWorkflowRunStatus(parsed.data.status) ||
+      isNestedWorkflowRun(parsed.data)
+    ) {
+      continue;
+    }
+    workflowRunIds.push(parsed.data.id);
+  }
+  return dedupeStrings(workflowRunIds);
+}
+
+async function listAwaitableWorkspaceTurns(
+  workspaceTurnManager: WorkspaceTurnManager,
+  taskService: TaskService | undefined,
+  workspaceId: string
+) {
+  if (!taskService || workspaceTurnManager.listWorkspaceTurnTasks == null) {
+    return [];
+  }
+  const turns = await workspaceTurnManager.listWorkspaceTurnTasks(workspaceId, {
+    statuses: ["queued", "starting", "running"],
+  });
+  const publicTurnIds: string[] = [];
+  for (const turn of turns) {
+    // Reactivated sub-agents use private workspace-turn executions. The stable child task ID
+    // already represents that work, so enumerating the internal handle would await it twice.
+    if (await taskService.isDescendantAgentTask(workspaceId, turn.workspaceId)) {
+      continue;
+    }
+    publicTurnIds.push(turn.handleId);
+  }
+  return publicTurnIds;
+}
+
 export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
   const clock = clockOf(config);
-  return tool({
-    description: TOOL_DEFINITIONS.task_await.description,
-    inputSchema: TOOL_DEFINITIONS.task_await.schema,
-    execute: async (args, { abortSignal }): Promise<unknown> => {
+  const jobsOnly = config.bashVariant === "bashOnly";
+  const { name, inputSchema, description } = awaitToolSpec(jobsOnly);
+  return tool<z.infer<typeof inputSchema>, unknown, Record<string, unknown>>({
+    description,
+    inputSchema,
+    execute: async (args, options): Promise<unknown> => {
+      const { abortSignal } = options;
+      const callerProcesses = bridgedCallOf(options)?.processIds;
       const workspaceId = requireWorkspaceId(config, "task_await");
       const taskService = requireTaskService(config, "task_await");
       const workspaceTurnManager = requireWorkspaceTurnManager(config, "task_await");
@@ -313,79 +696,20 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
       // (Zod .default() only replaces undefined, not null).
       const timeoutSecsForBash = args.timeout_secs ?? 600;
 
-      const requestedIds: string[] | null =
-        args.task_ids && args.task_ids.length > 0 ? args.task_ids : null;
-
-      const activeDescendantAgentTaskIds = taskService.listActiveDescendantAgentTaskIds(
-        workspaceId,
-        { excludeWorkflowTasks: true }
-      );
+      const requestedIds = requestedTaskIds(args, jobsOnly);
+      const descendants = jobsOnly ? undefined : taskService;
+      const activeDescendantAgentTaskIds =
+        descendants?.listActiveDescendantAgentTaskIds(workspaceId, {
+          excludeWorkflowTasks: true,
+        }) ?? [];
       const isWorkflowOwnedDescendantAgentTask = async (taskId: string): Promise<boolean> =>
         (await taskService.isWorkflowOwnedDescendantAgentTask?.(workspaceId, taskId)) ?? false;
 
-      const listInScopeBackgroundBashTaskIds = async (): Promise<string[]> => {
-        if (!config.backgroundProcessManager) {
-          return [];
-        }
-
-        const bashTaskIds: string[] = [];
-        const processes = await config.backgroundProcessManager.list();
-        for (const proc of processes) {
-          if (proc.status !== "running") continue;
-          const inScope =
-            proc.workspaceId === workspaceId ||
-            (await taskService.isDescendantAgentTask(workspaceId, proc.workspaceId));
-          if (!inScope) continue;
-          if (
-            proc.workspaceId !== workspaceId &&
-            (await isWorkflowOwnedDescendantAgentTask(proc.workspaceId))
-          ) {
-            continue;
-          }
-
-          bashTaskIds.push(toBashTaskId(proc.id));
-        }
-
-        return dedupeStrings(bashTaskIds);
-      };
-      const listInScopeWorkflowRunIds = async (): Promise<string[]> => {
-        if (config.workflowService?.listRuns == null) {
-          return [];
-        }
-
-        const workflowRunIds: string[] = [];
-        const runs = await config.workflowService.listRuns({ workspaceId });
-        for (const rawRun of runs) {
-          const parsed = WorkflowRunRecordSchema.safeParse(rawRun);
-          if (
-            !parsed.success ||
-            !isActiveWorkflowRunStatus(parsed.data.status) ||
-            isNestedWorkflowRun(parsed.data)
-          ) {
-            continue;
-          }
-          workflowRunIds.push(parsed.data.id);
-        }
-        return dedupeStrings(workflowRunIds);
-      };
-      const listInScopeWorkspaceTurnTaskIds = async (): Promise<string[]> => {
-        if (workspaceTurnManager.listWorkspaceTurnTasks == null) {
-          return [];
-        }
-        const turns = await workspaceTurnManager.listWorkspaceTurnTasks(workspaceId, {
-          statuses: ["queued", "starting", "running"],
-        });
-        const publicTurnIds: string[] = [];
-        for (const turn of turns) {
-          // Reactivated sub-agents use private workspace-turn executions. The stable child task ID
-          // already represents that work, so enumerating the internal handle would await it twice.
-          if (await taskService.isDescendantAgentTask(workspaceId, turn.workspaceId)) {
-            continue;
-          }
-          publicTurnIds.push(turn.handleId);
-        }
-        return publicTurnIds;
-      };
+      const listInScopeBackgroundBashTaskIds = () =>
+        listAwaitableBashTasks(config, descendants, workspaceId, callerProcesses);
+      const listInScopeWorkflowRunIds = () => listAwaitableWorkflowRuns(config, workspaceId);
+      const listInScopeWorkspaceTurnTaskIds = () =>
+        listAwaitableWorkspaceTurns(workspaceTurnManager, descendants, workspaceId);
       const listInScopeAwaitableTaskIds = async (): Promise<string[]> => {
         const awaitableTaskIds = [...activeDescendantAgentTaskIds];
         awaitableTaskIds.push(...(await listInScopeWorkspaceTurnTaskIds()));
@@ -403,9 +727,13 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
         suggestionWorkflowRunIdsPromise ??= listInScopeWorkflowRunIds().catch(() => []);
         return await suggestionWorkflowRunIdsPromise;
       };
-      const uniqueTaskIds = requestedIds
-        ? dedupeStrings(requestedIds)
-        : await listInScopeAwaitableTaskIds();
+      const awaitedGroups = await AwaitedWorkspaceTurnGroups.resolve(
+        workspaceTurnManager,
+        workspaceId,
+        requestedIds ? dedupeStrings(requestedIds) : await listInScopeAwaitableTaskIds()
+      );
+      const uniqueTaskIds = awaitedGroups.taskIds;
+      using _wakeHold = awaitedGroups.holdWakes(workspaceTurnManager, workspaceId);
 
       const agentTaskIds = uniqueTaskIds.filter(
         (taskId) =>
@@ -418,10 +746,8 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
       // Read patch artifacts lazily (after waiting) to avoid stale results. Patch generation
       // runs asynchronously (started in `finalizeAgentTaskReport` before waiters resolve), so
       // the artifact may still be "pending" at read time — task_apply_git_patch does a fresh read.
-      const readGitFormatPatchArtifact = async (childTaskId: string) => {
-        if (!config.workspaceSessionDir) return null;
-        return await readSubagentGitPatchArtifact(config.workspaceSessionDir, childTaskId);
-      };
+      const readGitFormatPatchArtifact = (childTaskId: string) =>
+        readCallerPatch(config.workspaceSessionDir, childTaskId);
 
       // Agent task records currently store creation/report timestamps, but not a separate
       // running-start timestamp, so this elapsed value intentionally includes queued time.
@@ -489,7 +815,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
         }
         if (timeoutMs === 0 || isTerminalWorkflowRunStatus(run.status)) {
           await markWorkflowTerminalAttentionConsumed(run);
-          return buildWorkflowAwaitResult(run);
+          return buildWorkflowAwaitResult(run, jobsOnly);
         }
 
         const deadline = clock.nowMs() + (timeoutMs ?? DEFAULT_TASK_AWAIT_TIMEOUT_MS);
@@ -498,7 +824,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
             return { status: "error" as const, taskId: runId, error: "Interrupted" };
           }
           if (taskSignal.aborted || clock.nowMs() >= deadline) {
-            return buildWorkflowAwaitResult(run);
+            return buildWorkflowAwaitResult(run, jobsOnly);
           }
 
           const remainingMs = Math.max(1, deadline - clock.nowMs());
@@ -508,7 +834,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
             taskSignal
           );
           if (taskSignal.aborted) {
-            return buildWorkflowAwaitResult(run);
+            return buildWorkflowAwaitResult(run, jobsOnly);
           }
 
           const nextRun = await getWorkflowRun(runId);
@@ -519,7 +845,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
         }
 
         await markWorkflowTerminalAttentionConsumed(run);
-        return buildWorkflowAwaitResult(run);
+        return buildWorkflowAwaitResult(run, jobsOnly);
       };
 
       // task_await resolves once `min_completed` tasks have completed (default 1 = return on the
@@ -535,6 +861,13 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
         }
 
         if (maybeProcessId) {
+          if (callerProcesses?.has(maybeProcessId)) {
+            return {
+              status: "error" as const,
+              taskId,
+              error: "Cannot await the calling bash process.",
+            };
+          }
           if (!config.backgroundProcessManager) {
             return {
               status: "error" as const,
@@ -548,16 +881,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
             return { status: "not_found" as const, taskId };
           }
 
-          const inScope =
-            proc.workspaceId === workspaceId ||
-            (await taskService.isDescendantAgentTask(workspaceId, proc.workspaceId));
-          if (!inScope) {
-            return { status: "invalid_scope" as const, taskId };
-          }
-          if (
-            proc.workspaceId !== workspaceId &&
-            (await isWorkflowOwnedDescendantAgentTask(proc.workspaceId))
-          ) {
+          if (!(await canReadBackgroundJob(descendants, workspaceId, proc.workspaceId))) {
             return { status: "invalid_scope" as const, taskId };
           }
 
@@ -568,7 +892,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
             timeoutSecsForBash,
             taskSignal,
             workspaceId,
-            "task_await",
+            name,
             config.hasQueuedMessages
           );
 
@@ -591,6 +915,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
             taskId,
             title: proc.displayName ?? proc.id,
             reportMarkdown: formatBashOutputReport({
+              jobsOnly,
               processId: proc.id,
               status: outputResult.status,
               exitCode: outputResult.exitCode,
@@ -656,6 +981,17 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
               updatedAt: record.updatedAt,
             });
           };
+          const completedWorkspaceTurnHandBack = (turn: {
+            workspaceId: string;
+            lateAfter?: string;
+          }) =>
+            isAgentContinuation
+              ? continuedAgentHandBack(config.workspaceSessionDir, taskId, turn.lateAfter)
+              : workspaceTurnHandBack(workspaceTurnManager, config.workspaceSessionDir, {
+                  targetWorkspaceId: turn.workspaceId,
+                  ownerWorkspaceId: workspaceTurnOwnerId,
+                  lateAfter: turn.lateAfter,
+                });
           // task_await returns the terminal "completed" workspace-turn result from
           // several await paths (immediate snapshot, task-signal abort race, timeout
           // race, and generic wait rejection). Build the shared shape once so those
@@ -684,8 +1020,8 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
               await classifyWorkspaceTurnReport(record.workspaceId)
             ),
             messageId: record.messageId,
-            finalMessageRef: record.finalMessageRef,
-            ...completedWorkspaceTurnNoteFields(record.lateAfter),
+            finalMessageRef: knownFinalMessageRefFields(record.finalMessageRef),
+            ...(await completedWorkspaceTurnHandBack(record)),
           });
           // Interrupted handles persist a human-readable reason (e.g. "superseded by
           // new input in the target workspace") that lets the owner distinguish
@@ -747,7 +1083,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
               ),
               messageId: report.messageId,
               finalMessageRef: report.finalMessageRef,
-              ...completedWorkspaceTurnNoteFields(report.lateAfter),
+              ...(await completedWorkspaceTurnHandBack(report)),
             };
           } catch (error: unknown) {
             const message = getErrorMessage(error);
@@ -1013,13 +1349,15 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
       };
 
       const requestedMinCompleted = typeof args.min_completed === "number" ? args.min_completed : 1;
-      // Clamp to [1, number of awaited tasks]; values above the count behave like "wait for all".
+      // Clamp to [1, number of awaited units]; values above the count behave like "wait for all".
+      // A best-of group of workspace turns is one unit (AwaitedWorkspaceTurnGroups).
       // timeout_secs=0 is an explicit non-blocking snapshot of every task, so never early-return
       // there — wait for all per-task results (which all resolve immediately) instead.
+      const unitCount = awaitedGroups.unitCount;
       const wantCount =
         timeoutMs === 0
-          ? Math.max(uniqueTaskIds.length, 1)
-          : Math.min(Math.max(requestedMinCompleted, 1), Math.max(uniqueTaskIds.length, 1));
+          ? Math.max(unitCount, 1)
+          : Math.min(Math.max(requestedMinCompleted, 1), Math.max(unitCount, 1));
 
       const taskControllers = new Map<string, AbortController>();
       for (const taskId of uniqueTaskIds) {
@@ -1055,9 +1393,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
         // given promise.
         void promise.then((res) => {
           resultsByTaskId.set(taskId, res);
-          if (res.status === "completed") {
-            completedCount += 1;
-          }
+          completedCount = awaitedGroups.countCompletedUnits(resultsByTaskId);
         });
         return promise;
       });
@@ -1095,13 +1431,22 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
       // those to land so every awaited task has a result before assembling the ordered array.
       await Promise.all(taskPromises);
 
+      await awaitedGroups.refresh(workspaceTurnManager, workspaceId, abortSignal);
       const results = uniqueTaskIds.map((taskId) => {
         const result = resultsByTaskId.get(taskId);
         assert(result != null, "every awaited task has a result once all promises settled");
-        return pageCompletedReport(result, args.offset_chars);
+        // A candidate whose group still runs is held: its result goes out with the group's.
+        const held = awaitedGroups.heldResult(taskId, resultsByTaskId);
+        if (held != null) return held;
+        return pageCompletedReport(withUserWaitNote(result), args.offset_chars, jobsOnly);
       });
+      await awaitedGroups.retireReturnedCandidates(workspaceTurnManager, workspaceId, results);
+      await awaitedGroups.rearmHeldWakes(taskService, workspaceId);
 
-      return parseToolResult(TaskAwaitToolResultSchema, { results }, "task_await");
+      const parsed = parseToolResult(TaskAwaitToolResultSchema, { results }, "task_await");
+      return jobsOnly
+        ? { results: parsed.results.map(({ taskId, ...row }) => ({ jobId: taskId, ...row })) }
+        : parsed;
     },
   });
 };

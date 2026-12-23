@@ -53,6 +53,7 @@ struct ThinkingPolicyTests {
             "coder:openai/gpt-6.1-sol",
             "openai:gpt-6.2-sol",
             "openai:gpt-6.2-astra",
+            "openai:gpt-6.3-astra",
             "openrouter:openai/gpt-6.2-sol-2026-11-17",
         ] {
             #expect(ThinkingPolicy.allowedLevels(for: id) == fiveNoOff)
@@ -90,7 +91,7 @@ struct ThinkingPolicyTests {
         }
     }
 
-    @Test func mythosClassAndOpus55HaveNoOff() {
+    @Test func alwaysThinkingClaudeModelsHaveNoOff() {
         for id in [
             "anthropic:claude-fable-5",
             "anthropic:claude-fable-5-1",
@@ -98,6 +99,10 @@ struct ThinkingPolicyTests {
             "anthropic:claude-mythos-5-1",
             "anthropic:claude-fable-5-2",
             "anthropic:claude-mythos-5-2",
+            "anthropic:claude-opus-5-6",
+            "anthropic:claude-sonnet-5-6",
+            "coder:anthropic/claude-sonnet-5-6",
+            "bedrock:global.anthropic.claude-opus-5-6",
             "anthropic:claude-opus-5-5",
             "anthropic:claude-opus-5-5-20260922",
         ] {

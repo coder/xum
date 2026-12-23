@@ -699,7 +699,6 @@ export const WorkspaceMenuBar: React.FC<WorkspaceMenuBarProps> = ({
           state={{
             surface: "topbar",
             workspace: workspaceEntry,
-            showsSubAgent: workspaceEntry?.parentWorkspaceId != null,
             isRuntimeRunning,
             isTouchMobileScreen,
             isPhoneHeader,

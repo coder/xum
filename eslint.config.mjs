@@ -1,6 +1,5 @@
 // For more info, see https://github.com/storybookjs/eslint-plugin-storybook#configuration-flat-config-format
 import storybook from "eslint-plugin-storybook";
-import oracles from "@tanstack/eslint-plugin-oracles";
 
 import js from "@eslint/js";
 import { defineConfig } from "eslint/config";
@@ -169,7 +168,7 @@ const FIXED_SLEEP_ALLOW = {
   "src/browser/features/Settings/Sections/HeartbeatSection.test.tsx": 1,
   "src/browser/features/Settings/Sections/SecretsSection.test.tsx": 9,
   "src/browser/features/Settings/Sections/ServerAccessSection.test.tsx": 1,
-  "src/browser/features/Settings/Sections/TasksSection.ui.test.tsx": 7,
+  "src/browser/features/Settings/Sections/TasksSection.ui.test.tsx": 6,
   "src/browser/features/SplashScreens/SplashScreenProviderReconnect.test.tsx": 3,
   "src/browser/features/Tools/AskUserQuestion/AskUserQuestionToolCall.stories.tsx": 1,
   "src/browser/features/desktop/useDesktopConnection.test.tsx": 4,
@@ -214,7 +213,16 @@ const HOST_MODULES = [
   "timers",
   "timers/promises",
   "@/node/utils/writeFileAtomic",
-  { module: "@/node/utils/fs", names: ["ensurePrivateDir", "ensurePrivateDirSync"] },
+  {
+    module: "@/node/utils/fs",
+    names: [
+      "ensurePrivateDir",
+      "ensurePrivateDirSync",
+      // HostFiles and SessionFiles carry realpathKeepingBackslash for agent-loop files.
+      "realpathKeepingBackslash",
+      "realpathKeepingBackslashSync",
+    ],
+  },
   // Concrete runtimes. The Runtime interface (runtime/Runtime.ts) stays allowed.
   ...[
     "CoderSSHRuntime",
@@ -663,6 +671,16 @@ export default defineConfig([
     ],
     rules: {
       "local/require-html-sink-audit": "error",
+    },
+  },
+  {
+    // Under Bun, fs.realpath turns a backslash in the path into a slash on POSIX, so a
+    // containment check or a write could judge another file (local/no-raw-realpath). Only the
+    // helper's own file calls it; tests may.
+    files: ["src/**/*.{ts,tsx}"],
+    ignores: ["**/*.test.ts", "**/*.test.tsx", "**/*.testHarness.ts", "src/node/utils/fs.ts"],
+    rules: {
+      "local/no-raw-realpath": "error",
     },
   },
   {
@@ -1243,9 +1261,4 @@ export default defineConfig([
     },
   },
   ...storybook.configs["flat/recommended"],
-  // Oracle files (tests/oracles/*.oracle.ts, @tanstack/oracles): the rules that report an oracle
-  // that passes without enforcing its law. Inline disables have no effect in oracle files.
-  oracles.configs.recommended,
-  // State probes in production source must keep the one form the production build strips.
-  oracles.configs.production,
 ]);

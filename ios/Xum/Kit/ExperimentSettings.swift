@@ -15,13 +15,9 @@ enum ExperimentSettings {
     /// like the web in a browser, iOS does not know the server's platform, so none applies.
     static let all: [Definition] = [
         Definition(id: "tokenBudget", name: "Token-budget context windows", showInSettings: false,
-                   description: "Start fresh context windows instead of automatic summaries, with session_history for retrieval and a /memories/session/ checkpoint. Requires Agent Memory and session_history; continuous compaction and RLM take precedence."),
+                   description: "Start fresh context windows instead of automatic summaries, with session_history for retrieval and a /memories/session/ checkpoint. Requires Agent Memory and session_history; continuous compaction takes precedence."),
         Definition(id: "continuous-compaction", name: "Continuous Compaction", showInSettings: false,
                    description: "Compact older context between turns while preserving recent messages verbatim"),
-        Definition(id: "programmatic-tool-calling", name: "Programmatic Tool Calling", showInSettings: true,
-                   description: "Replace the standard toolset with a sandboxed code_execution tool; bridged tools are called as xum.<tool>(...) from JS"),
-        Definition(id: "rlm-mode", name: "RLM Mode", showInSettings: true,
-                   description: "Kernel-first exclusive toolset: code_execution becomes the primary tool, backed by a persistent sandbox kernel (vars survive across calls/turns, bulk file loads, result handles, fire-and-forget sub-agents). Requires Programmatic Tool Calling."),
         Definition(id: "configurable-bind-url", name: "Expose API server on LAN/VPN", showInSettings: true,
                    description: "Allow Xum to listen on a non-localhost address so other devices on your LAN/VPN can connect. Anyone on your network with the auth token can access your Xum API. HTTP only; use only on trusted networks (Tailscale recommended)."),
         Definition(id: "multi-project-workspaces", name: "Multi-project workspaces", showInSettings: true,
@@ -52,13 +48,18 @@ enum ExperimentSettings {
                    description: "Record each chat subscription as a JSONL tape under the Xum home (perf/tapes) for local performance replay. Tapes are not masked: they contain the full chat, tool data and metadata, so treat them as sensitive. They stay on the machine running the Xum backend this window is connected to (this machine for the desktop app) and are never uploaded or included in diagnostics. Do not share them. Applies to chats opened after you enable it."),
         Definition(id: "perfFlightRecorder", name: "Performance flight recorder", showInSettings: true,
                    description: "Record event-loop delay, garbage collection, heap and long-frame samples in memory to help diagnose slowness. After a detected stall it also writes a short CPU profile of the activity that follows (not the stall itself) to perf/captures in the Xum home folder (~/.xum by default). Starting a profile pauses the backend for a moment (over a second on a busy machine). Samples and profiles stay on the machine running the Xum backend this window is connected to (this machine for the desktop app); nothing is sent to any other service"),
+        Definition(id: "relaxedSessionDurability", name: "Relaxed session durability", showInSettings: true,
+                   description: "Stop forcing chat history and other session files to disk (fsync) after each write, and leave flushing to the operating system. On a file system with slow fsync (ZFS, network or busy disks) this keeps the backend from pausing on every message you send. If the machine running the Xum backend crashes or loses power, the last few seconds of chat may be lost; quitting Xum normally loses nothing. Applies at once"),
+        Definition(id: "bash-only", name: "Bash-only mode", showInSettings: true,
+                   description: "The model's tools are bash and attach_file, without the provider's web search; every other Xum tool and MCP server is a `xum tool` command it runs from bash. Applies to local and worktree workspaces with the agent sandbox off; other chats keep the full toolset. A Xum server not started as the desktop app or the `xum` command, such as the Docker image, keeps the full toolset in every chat. Plan agents cannot be picked in a bash-only chat."),
+        Definition(id: "work-budget", name: "Work budget", showInSettings: true,
+                   description: "When you state a spending or time limit, such as 'spend about $5 and an hour on this', the agent records it with the set_budget tool and sees what is left on its tool results, so it can pace its work. Sub-agent spend counts too, but not workspaces that a bash-only agent starts with `xum run`. The budget only informs the agent: nothing stops when it is used up. An open chat gets it from its next context window."),
     ]
 
     /// SUB_EXPERIMENT_PARENTS in settingsRegistry.tsx: each renders under its parent while the
     /// parent is on, since it is a no-op while the parent is off.
     static let parents: [String: String] = [
         "memory-consolidation": "memory",
-        "rlm-mode": "programmatic-tool-calling",
         "artifacts-agent-interface": "artifacts",
         "artifacts-status-page-agent": "artifacts",
     ]
@@ -71,14 +72,6 @@ enum ExperimentSettings {
         all.filter { parents[$0.id] == parent }
             .filter { $0.id != "artifacts-status-page-agent" || enabled("artifacts-agent-interface") }
     }
-
-    /// EXPERIMENT_CONFIG_SETTINGS: the page that holds an enabled experiment's options.
-    static let configPages: [String: (page: SettingsPage, label: String)] = [
-        "configurable-bind-url": (.serverAccess, "Server access"),
-        "memory-consolidation": (.memory, "Memory"),
-        "artifacts": (.sandbox, "Sandbox & limits"),
-        "auto-model-routing": (.models, "Models"),
-    ]
 
     /// Turning LAN access off also resets the bind settings, once the toggle is saved.
     static func calls(toggling id: String, _ enabled: Bool) -> [SettingsCall] {

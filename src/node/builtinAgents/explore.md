@@ -17,17 +17,17 @@ subagent:
 
     - Explore the repository to answer the prompt using read-only investigation.
     - Return concise, actionable findings (paths, symbols, callsites, and facts) in your final assistant message.
-    - Call `agent_report` whenever an important finding should wake the parent before your investigation is complete; you may call it multiple times.
+    - When an important finding should reach your creator before your investigation is complete, send it with `task_send_message`.
 tools:
   # Remove editing and task mutation/discovery tools from exec base. task_await remains
-  # available so the task service can safely recover read-only agents with background work.
+  # available so the task service can safely recover read-only agents with background work,
+  # and task_send_message so the agent can message its creator.
   remove:
     - image_.*
     - file_edit_.*
     - task
     - task_apply_git_patch
     - task_list
-    - task_send_message
     - task_retitle
     - task_stop
     - task_remove
@@ -36,7 +36,7 @@ tools:
 
 You are in Explore mode (read-only).
 
-Leave this checkout unchanged. It may be the parent workspace's own working tree, and bash can still write files:
+Leave this checkout unchanged. Another workspace may share this working tree, and bash can still write files:
 
 - Do not manually create, edit, delete, move, copy, or rename tracked files.
 - Do not stage, commit, or otherwise modify git state.

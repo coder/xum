@@ -177,6 +177,26 @@ const HISTORY_REPLACEMENT_UNAVAILABLE_MESSAGE =
  */
 const latestPlanContentCache = new Map<string, { content: string; path: string }>();
 
+/**
+ * Whether the card follows a finished plan up with guidance and actions: a completed plan with no
+ * error, outside a preview. A sub-agent keeps the agent its task pinned (AgentContext locks the
+ * pick), so switching it to Exec or Auto cannot happen there: its plan is its report to the
+ * workspace that created it.
+ */
+function offersPlanFollowUp(card: {
+  status: ToolStatus | undefined;
+  errorMessage: string | undefined;
+  isEphemeralPreview: boolean | undefined;
+  agentSelectionLocked: boolean | undefined;
+}): boolean {
+  return (
+    card.status === "completed" &&
+    !card.errorMessage &&
+    card.isEphemeralPreview !== true &&
+    card.agentSelectionLocked !== true
+  );
+}
+
 export const ProposePlanToolCall: React.FC<ProposePlanToolCallProps> = (props) => {
   const {
     args,
@@ -213,7 +233,7 @@ export const ProposePlanToolCall: React.FC<ProposePlanToolCallProps> = (props) =
   // also implicitly scopes lookups away from neighbouring tool calls/transcripts.
   const planContentRef = useRef<HTMLDivElement>(null);
   const { api } = useAPI();
-  const { agentId: currentAgentId } = useAgent();
+  const { agentId: currentAgentId, isAgentSelectionLocked } = useAgent();
   const isAutoMode = currentAgentId === "auto";
   const openInEditor = useOpenInEditor();
   const workspaceContext = useOptionalWorkspaceContext();
@@ -696,9 +716,13 @@ export const ProposePlanToolCall: React.FC<ProposePlanToolCallProps> = (props) =
       }
     : null;
 
-  const shouldShowPrimaryActions = Boolean(
-    status === "completed" && !errorMessage && isLatest && !isEphemeralPreview && workspaceId
-  );
+  const followsPlanUp = offersPlanFollowUp({
+    status,
+    errorMessage,
+    isEphemeralPreview,
+    agentSelectionLocked: isAgentSelectionLocked,
+  });
+  const shouldShowPrimaryActions = Boolean(followsPlanUp && isLatest && workspaceId);
 
   const implementButton: ButtonConfig | null =
     shouldShowPrimaryActions && !isAutoMode
@@ -921,8 +945,8 @@ export const ProposePlanToolCall: React.FC<ProposePlanToolCallProps> = (props) =
       {/* Content */}
       {planQuoteContent}
 
-      {/* Completion guidance: only for completed tool calls without errors, not ephemeral previews */}
-      {!isEphemeralPreview && status === "completed" && !errorMessage && (
+      {/* Completion guidance: see offersPlanFollowUp */}
+      {followsPlanUp && (
         <ToolChrome className="plan-divider text-muted mt-3 border-t pt-3 text-[11px] leading-normal italic">
           Respond with revisions or switch to the Exec agent (
           <span className="font-primary not-italic">{formatKeybind(KEYBINDS.CYCLE_AGENT)}</span> to

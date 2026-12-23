@@ -4,12 +4,15 @@ import UIKit
 import UniformTypeIdentifiers
 
 /// The chat composer (docs/02 §5): the field, then compact controls: agent menu, one model chip
-/// with the thinking level (its popover sets both), context ring, attach, Stop and Send. One row
-/// on regular width.
+/// with the thinking level, context ring, attach, Stop and Send.
 struct Composer: View {
+    static let enterSendsKey = "xum.composer.enterSends"
+    @AppStorage(Self.enterSendsKey) private var enterSends = false
+    @State private var editor = ComposerEditor()
     @Binding var text: String
+    var focused: FocusState<Bool>.Binding
     /// The caret, for the inline `$skill` and `@file` menus.
-    var selection: Binding<TextSelection?>?
+    @Binding var selection: TextSelection?
     @Binding var agent: String
     @Binding var modelId: String
     @Binding var thinking: ThinkingLevel
@@ -52,34 +55,44 @@ struct Composer: View {
     var focusRequester: ComposerFocusRequester?
     /// The context ring opens the workspace's Stats.
     var onContext: (() -> Void)?
-    /// Nil hides the model popover's speed rows (this model's route has no Fast mode).
+    /// Nil hides the model picker's speed rows (this model's route has no Fast mode).
     var onPickSpeed: ((String) -> Void)? = nil
     var ultrafast = false
     var shownTier: String? = nil
-    /// Nil hides the model popover's Pro row (this model's route cannot send Pro).
+    /// Nil hides the model picker's Pro row (this model's route cannot send Pro).
     var onPickPro: (() -> Void)? = nil
     var proActive = false
     /// A deliberate thinking tap (picker slider or segments) marks the chat's thinking pick;
     /// the clamp a model row applies is not a pick (issue #8502 item 4).
-    var onPickThinking: (() -> Void)? = nil
+    var onPickThinking: ((ThinkingLevel) -> Void)? = nil
 
     @Environment(AppModel.self) private var app
-    @Environment(\.horizontalSizeClass) private var sizeClass
-    @FocusState private var focused: Bool
+    @State private var rowWidth: CGFloat?
+    @ScaledMetric(relativeTo: .subheadline) private var chipSpace: CGFloat = 150
+    @ScaledMetric(relativeTo: .body) private var roundButton = ComposerMetrics.roundButton
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var showModels = false
     @State private var showPhotos = false
     @State private var showFiles = false
     @State private var photoItems: [PhotosPickerItem] = []
 
+    // Send and Stop draw inside a larger tap target. Match that visible inset on the agent side.
+    private var buttonInset: CGFloat { max(0, (XumMetrics.touchTarget - roundButton) / 2) }
+
     private var canSend: Bool {
         ready && hasContent && processingAttachments == 0 && !sending
+    }
+
+    private var sendAfterTurn: (() -> Void)? {
+        canSend && onCancelEdit == nil ? onSendAfterTurn : nil
     }
 
     private var hasContent: Bool {
         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty || !reviews.isEmpty
     }
 
-    private var regular: Bool { sizeClass == .regular }
+    private var showsSend: Bool { !isStreaming || hasContent || sending }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -92,41 +105,33 @@ struct Composer: View {
             }
             if oneRow {
                 HStack(alignment: .bottom, spacing: ComposerMetrics.spacing) {
-                    field
-                    actionButtons
-                }
-            } else if regular {
-                HStack(alignment: .center, spacing: ComposerMetrics.spacing) {
-                    agentChip
-                    field.padding(.horizontal, 6)
-                    // The field gives up width first: the chip keeps the whole model name.
-                    modelChip(full: true)
-                    contextRing
-                    attachButton
+                    field.padding(.leading, buttonInset)
                     actionButtons
                 }
             } else {
-                field
-                // One bar for roomy rows (full model name), one tight fallback: the thinking level
-                // always stays (the web ThinkingSelector keeps the label visible at every width)
-                // while the name truncates first (the web ModelSelector truncates the model label
-                // before the level, #8502). ViewThatFits measures candidates at their ideal
-                // widths, so a truncating-name rung cannot win by measuring smaller; when no rung
-                // fits, the last child renders under the real proposal and its compressible name
-                // truncates while the fixedSize level survives.
-                ViewThatFits(in: .horizontal) {
-                    controlBar(fullModelName: true, tight: false)
-                    controlBar(fullModelName: false, tight: true)
+                field.padding(.horizontal, 8)
+                let buttons: CGFloat = isStreaming && showsSend ? 4 : 3
+                let wrap = (rowWidth ?? .infinity) < buttonInset + chipSpace + buttons * XumMetrics.touchTarget
+                let layout = wrap ? AnyLayout(VStackLayout(alignment: .trailing, spacing: 0))
+                                  : AnyLayout(HStackLayout(spacing: 0))
+                layout {
+                    HStack(spacing: ComposerMetrics.spacing) {
+                        agentChip
+                        modelChip
+                        Spacer(minLength: 0)
+                    }
+                    actions
                 }
-                // The control bar reaches 8 pt into the composer's leading padding (the package's
-                // `.k-c2-bar { margin-left: -8px }`), which keeps "Opus 5.5" whole at 393 pt.
-                .padding(.leading, -8)
+                .environment(\.composerChipsTight, true)
             }
         }
-        .padding(.init(top: 12, leading: 14, bottom: 8, trailing: 10))
-        .glassRect(26)
+        .frame(minWidth: 0, maxWidth: .infinity)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { rowWidth = $0 }
+        .padding(.init(top: 8, leading: 6, bottom: 4, trailing: 6))
+        // A Menu lifts its glass ancestor along with the paperclip when the field is empty.
+        .background { Color.clear.glassRect(26).allowsHitTesting(false) }
         .onChange(of: focusRequester?.requests ?? ComposerFocusRequests()) { old, new in
-            if let focus = ComposerFocusRequests.resolve(from: old, to: new) { focused = focus }
+            if let focus = ComposerFocusRequests.resolve(from: old, to: new) { focused.wrappedValue = focus }
         }
         .photosPicker(isPresented: $showPhotos, selection: $photoItems, maxSelectionCount: 10, matching: .images)
         .onChange(of: photoItems) { _, items in
@@ -157,23 +162,41 @@ struct Composer: View {
     }
 
     private var field: some View {
-        textField
+        // A vertical TextField ends editing on hardware Return even when the key is handled.
+        // Let TextEditor insert newlines natively and size its viewport to the visible lines.
+        Text(text.isEmpty ? placeholder : text)
+            .foregroundStyle(Color(uiColor: .placeholderText))
+            .opacity(text.isEmpty ? 1 : 0)
+            .lineLimit(text.isEmpty ? 1 : maxLines)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityHidden(true)
+            .overlay {
+                TextEditor(text: $text, selection: $selection)
+                    .scrollContentBackground(.hidden)
+                    .foregroundStyle(XumColor.contentPrimary)
+                    .accessibilityLabel(placeholder)
+                    .writingToolsBehavior(.disabled)
+                    .focused(focused)
+                    .modifier(PasteImages(enabled: onPick != nil, attach: attach))
+                    .background(ComposerTextView(plain: text.hasPrefix("/"), focused: focused.wrappedValue, editor: editor))
+                    .onKeyPress(.return, phases: .down, action: handleReturn)
+            }
             .textStyle(.body)
-            .foregroundStyle(XumColor.contentPrimary)
-            .lineLimit(1...max(1, maxLines))
             .padding(.horizontal, 2)
-            .focused($focused)
             .frame(minHeight: oneRow ? ComposerMetrics.roundButton : nil)
-            .modifier(PasteImages(enabled: onPick != nil, attach: attach))
-            .background(PlainPunctuation(plain: text.hasPrefix("/")))
     }
 
-    @ViewBuilder private var textField: some View {
-        if let selection {
-            TextField(placeholder, text: $text, selection: selection, axis: .vertical)
+    private func handleReturn(_ press: KeyPress) -> KeyPress.Result {
+        guard let field = editor.field, field.isFirstResponder, field.markedTextRange == nil else { return .ignored }
+        let modifiers = press.modifiers.subtracting(.capsLock)
+        if modifiers == .command || (modifiers.isEmpty && enterSends) {
+            if canSend { onSend() }
+        } else if modifiers == .control {
+            sendAfterTurn?()
         } else {
-            TextField(placeholder, text: $text, axis: .vertical)
+            return .ignored
         }
+        return .handled
     }
 
     private static func load(_ items: [PhotosPickerItem]) async -> [PickedFile] {
@@ -212,41 +235,53 @@ struct Composer: View {
     }
 
     private var agentChip: some View {
-        AgentMenu(agent: $agent, agents: agents) {
+        let descriptor = agents?.first { $0.id == agent }
+        let name = descriptor?.name ?? AgentOption.label(agent)
+        return AgentMenu(agent: $agent, agents: agents) {
             HStack(spacing: 6) {
-                StatusDot(color: AgentOption.color(agent, descriptor: agents?.first { $0.id == agent }), size: 8)
-                Text(agents?.first { $0.id == agent }?.name ?? AgentOption.label(agent))
+                StatusDot(color: AgentOption.color(agent, descriptor: descriptor), size: 8)
+                Text(name).truncationMode(.tail)
             }
-            .fixedSize()
             .composerChip()
+            .frame(minWidth: XumMetrics.touchTarget, alignment: .leading)
         }
-        .accessibilityLabel("Agent: \(agents?.first { $0.id == agent }?.name ?? AgentOption.label(agent))")
+        .padding(.leading, buttonInset)
+        .accessibilityLabel("Agent: \(name)")
     }
 
-    /// `tight` narrows the gaps and chip padding first, so the model name truncates last.
-    private func controlBar(fullModelName: Bool, tight: Bool) -> some View {
-        HStack(spacing: tight ? ComposerMetrics.spacing - 2 : ComposerMetrics.spacing) {
-            agentChip
-            modelChip(full: fullModelName)
-            Spacer(minLength: 0)
+    private var actions: some View {
+        HStack(spacing: 0) {
             contextRing
             attachButton
             actionButtons
         }
-        .environment(\.composerChipsTight, tight)
+        .fixedSize()
     }
 
-    /// One chip for the model and its thinking level, as in the Coder app.
-    private func modelChip(full: Bool) -> some View {
+    private var usesModelSheet: Bool { horizontalSizeClass == .compact || verticalSizeClass == .compact }
+
+    @ViewBuilder private var modelChip: some View {
         let level = ThinkingPolicy.clamp(thinking, for: modelId)
         let label = autoRouting && autoActive ? "Auto" : ModelName.display(modelId)
         let speed = shownTier == "priority" ? "fast mode" : ultrafast && shownTier == "ultrafast" ? "ultrafast mode" : nil
-        return Button { showModels = true } label: {
+        let chip = Button {
+            if usesModelSheet { focused.wrappedValue = false }
+            showModels = true
+        } label: {
             HStack(spacing: 5) {
-                Text(label).lineLimit(1).truncationMode(.tail)
-                    .fixedSize(horizontal: full, vertical: false)
-                EffortBars(fraction: EffortBars.fraction(of: level))
-                Text(level.shortLabel).fixedSize()
+                let bars = EffortBars(fraction: EffortBars.fraction(of: level))
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 5) {
+                        Text(label)
+                        bars
+                        Text(level.shortLabel)
+                    }
+                    .fixedSize()
+                    HStack(spacing: 5) {
+                        Text(label).truncationMode(.tail)
+                        bars.fixedSize()
+                    }
+                }
                 if proActive {
                     // The web chip's data-thinking-pro-status badge.
                     Text("PRO")
@@ -267,25 +302,32 @@ struct Composer: View {
         .buttonStyle(.plain)
         .frame(minWidth: 64)
         .accessibilityLabel("Model: \(label), thinking \(level.label)\(proActive ? ", pro mode" : "")\(speed.map { ", \($0)" } ?? "")")
-        .popover(isPresented: $showModels, arrowEdge: .bottom) {
-            ModelPicker(modelId: $modelId, thinking: $thinking, catalog: app.composerModels, hidden: app.composerHiddenModels,
-                        defaultModel: app.defaultModel, autoRouting: autoRouting, autoActive: autoActive,
-                        onPickAuto: {
-                            onPickAuto?()
-                            showModels = false
-                        },
-                        onPickModel: { showModels = false },
-                        onPickSpeed: onPickSpeed, ultrafast: ultrafast, shownTier: shownTier,
-                        onPickPro: onPickPro, proActive: proActive, onPickThinking: onPickThinking)
-                .presentationCompactAdaptation(.popover)
+        if usesModelSheet {
+            chip.sheet(isPresented: $showModels) {
+                modelPicker
+                    .presentationDragIndicator(.visible)
+                    .xumPresentationTheme()
+            }
+        } else {
+            chip.popover(isPresented: $showModels, arrowEdge: .bottom) {
+                modelPicker.presentationCompactAdaptation(.popover)
+            }
         }
+    }
+
+    private var modelPicker: some View {
+        ModelPicker(modelId: $modelId, thinking: $thinking, catalog: app.composerModels, hidden: app.composerHiddenModels,
+                    defaultModel: app.defaultModel, autoRouting: autoRouting, autoActive: autoActive,
+                    onPickAuto: onPickAuto, isSheet: usesModelSheet, dismissPicker: { showModels = false },
+                    onPickSpeed: onPickSpeed, ultrafast: ultrafast, shownTier: shownTier,
+                    onPickPro: onPickPro, proActive: proActive, onPickThinking: onPickThinking)
     }
 
     private var contextRing: some View {
         Button { onContext?() } label: {
             ContextRing(fraction: contextFraction ?? 0, color: ContextRing.color(contextFraction ?? 0))
-                .frame(width: ComposerMetrics.ring, height: ComposerMetrics.roundButton)
-                .contentShape(ComposerHitShape(outset: 11))
+                .frame(width: XumMetrics.touchTarget, height: XumMetrics.touchTarget)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(onContext == nil)
@@ -314,14 +356,13 @@ struct Composer: View {
         if isStreaming {
             Button(action: onStop) {
                 Image(systemName: "stop.fill")
-                    .font(.system(size: hasContent ? 10 : 12, weight: .bold))
+                    .font(.system(size: 12, weight: .bold))
                     .composerRoundButton(prominent: !hasContent)
-                    .scaleEffect(hasContent ? 0.82 : 1)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Stop the agent")
         }
-        if !isStreaming || hasContent || sending {
+        if showsSend {
             Button(action: onSend) {
                 Group {
                     if sending { ProgressView().tint(XumColor.contentInvert).controlSize(.small) } else { Image(systemName: "arrow.up") }
@@ -331,11 +372,11 @@ struct Composer: View {
             .buttonStyle(.plain)
             .disabled(!canSend)
             .opacity(canSend || sending ? 1 : 0.32)
-            .keyboardShortcut(.return, modifiers: .command)
+            .keyboardShortcut(focused.wrappedValue ? nil : KeyboardShortcut(.return, modifiers: .command))
             .contextMenu {
-                if canSend, onCancelEdit == nil, let onSendAfterTurn {
+                if let sendAfterTurn {
                     Button(QueuedMessage.DispatchMode.toolEnd.menuLabel, action: onSend)
-                    Button(QueuedMessage.DispatchMode.turnEnd.menuLabel, action: onSendAfterTurn)
+                    Button(QueuedMessage.DispatchMode.turnEnd.menuLabel, action: sendAfterTurn)
                 }
             }
             .accessibilityLabel(sending ? "Sending" : "Send")
@@ -343,11 +384,16 @@ struct Composer: View {
     }
 }
 
-/// Smart Punctuation off while the text is a slash command, so `--turns` and `"quoted"` stay as
-/// typed. SwiftUI has no modifier for it: this finds the field's UITextView, the nearest one
-/// above the marker.
-private struct PlainPunctuation: UIViewRepresentable {
+@MainActor private final class ComposerEditor {
+    weak var field: UITextView?
+}
+
+/// SwiftUI exposes neither the editor's text insets nor Smart Punctuation. Configure the
+/// nearest text view so the lines match the sizing text and slash arguments stay literal.
+private struct ComposerTextView: UIViewRepresentable {
     var plain: Bool
+    var focused: Bool
+    let editor: ComposerEditor
 
     func makeUIView(context: Context) -> UIView {
         let view = UIView()
@@ -361,7 +407,12 @@ private struct PlainPunctuation: UIViewRepresentable {
         DispatchQueue.main.async {
             var ancestor = view.superview
             while let current = ancestor {
-                if let field = Self.textView(in: current) {
+                if let field = textView(in: current, behind: view) {
+                    if editor.field !== field {
+                        editor.field = field
+                        field.textContainerInset = .zero
+                        field.textContainer.lineFragmentPadding = 0
+                    }
                     let dashes: UITextSmartDashesType = plain ? .no : .default
                     let quotes: UITextSmartQuotesType = plain ? .no : .default
                     guard field.smartDashesType != dashes || field.smartQuotesType != quotes else { return }
@@ -376,9 +427,16 @@ private struct PlainPunctuation: UIViewRepresentable {
         }
     }
 
-    private static func textView(in view: UIView) -> UITextView? {
-        if let field = view as? UITextView { return field }
-        for child in view.subviews { if let field = textView(in: child) { return field } }
+    private func textView(in view: UIView, behind marker: UIView) -> UITextView? {
+        // The question card's answer field can share this ancestor with the composer.
+        if let field = view as? UITextView {
+            if focused { return field.isFirstResponder ? field : nil }
+            let center = CGPoint(x: marker.bounds.midX, y: marker.bounds.midY)
+            return field.bounds.contains(marker.convert(center, to: field)) ? field : nil
+        }
+        for child in view.subviews {
+            if let field = textView(in: child, behind: marker) { return field }
+        }
         return nil
     }
 }

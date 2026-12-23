@@ -1,4 +1,7 @@
-import { resolveCoderCanonicalRouteInstance } from "@/common/constants/coderOAuth";
+import {
+  bedrockOpenAIModelId,
+  resolveCoderCanonicalRouteInstance,
+} from "@/common/constants/coderOAuth";
 import { isValidProvider, PROVIDER_DEFINITIONS } from "@/common/constants/providers";
 import type { ProviderModelEntry } from "@/common/orpc/types";
 import type { GatewayModelIdResolver } from "@/common/routing/types";
@@ -157,7 +160,12 @@ function resolveCoderGatewayModelId(
   originModelId: string
 ): string | null {
   const instance = resolveCoderCanonicalRouteInstance(origin, coderConfig);
-  return instance == null ? null : `${instance}/${originModelId}`;
+  if (!instance) return null;
+  const modelId =
+    instance.type === "bedrock" && bedrockOpenAIModelId(originModelId) == null
+      ? `openai.${originModelId}`
+      : originModelId;
+  return `${instance.name}/${modelId}`;
 }
 
 /**

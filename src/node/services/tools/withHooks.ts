@@ -21,10 +21,13 @@
 import assert from "node:assert";
 import { clockOf, type HostClock } from "@/node/utils/hostClock";
 import { randomUUID } from "node:crypto";
-import { asSchema, type FlexibleSchema, type Tool } from "ai";
+import type { Tool } from "ai";
 import type { ToolConfiguration } from "@/common/utils/tools/tools";
 import { cloneToolPreservingDescriptors } from "@/common/utils/tools/cloneToolPreservingDescriptors";
-import { extractToolJsonSchema } from "@/common/utils/tools/extractToolJsonSchema";
+import {
+  extractToolJsonSchema,
+  toolInputValidationSchema,
+} from "@/common/utils/tools/extractToolJsonSchema";
 import { pageToolText } from "@/common/utils/tools/pageToolText";
 import { readMcpToolOrigin } from "@/node/services/agentPlugins/codexToolNames";
 import { unsanitizedTool } from "@/common/utils/tools/schemaSanitizer";
@@ -168,11 +171,7 @@ export function withHooks<TParameters, TResult>(
 function toolInputParser(
   rawTool: unknown
 ): ((value: unknown) => Promise<ToolInputParseResult>) | undefined {
-  const raw =
-    rawTool !== null && typeof rawTool === "object"
-      ? (rawTool as { inputSchema?: unknown }).inputSchema
-      : undefined;
-  const schema = parserSchemaOf(raw);
+  const schema = toolInputValidationSchema(rawTool);
   const validate = schema?.validate;
   if (typeof validate !== "function") return undefined;
   return async (value) => {
@@ -188,18 +187,6 @@ function toolInputParser(
       return { success: false };
     }
   };
-}
-
-/**
- * The schema whose `validate` the AI SDK runs: asSchema converts a standard schema (Zod) and a
- * lazy schema (a function, Codex PRRT_kwDOPxxmWM6s5MCg). A plain object would make asSchema call
- * the object as a lazy schema (see extractToolJsonSchema), so only jsonSchema() wrappers pass
- * through as-is.
- */
-function parserSchemaOf(raw: unknown): { validate?: unknown } | undefined {
-  if (typeof raw === "function") return asSchema(raw as FlexibleSchema<unknown>);
-  if (raw === null || typeof raw !== "object") return undefined;
-  return "~standard" in raw ? asSchema(raw as FlexibleSchema<unknown>) : raw;
 }
 
 function readToolOption(options: unknown, key: "abortSignal" | "toolCallId"): unknown {

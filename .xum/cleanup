@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root="$(git rev-parse --show-toplevel)"
+cd -P "$root"
+if [[ ! -f .git || -L .git || "$PWD" == "${XUM_SCRATCH_DIR:-}" ||
+  ! "${BASH_SOURCE[0]}" -ef .xum/cleanup ]]; then
+  echo "xum-cleanup: refusing to clean outside this linked worktree" >&2
+  exit 1
+fi
+git_dir="$(git rev-parse --absolute-git-dir)"
+common_dir="$(git rev-parse --path-format=absolute --git-common-dir)"
+if [[ "${git_dir%/*}" != "$common_dir/worktrees" || ! -f "$git_dir/gitdir" ]]; then
+  echo "xum-cleanup: not a linked worktree" >&2
+  exit 1
+fi
+
+# Pin the parent as cwd so replacing vscode with a link between the checks and
+# removal cannot redirect rm. Only ignored directories with no tracked files qualify.
+clean_modules() (
+  local parent="$1" status tracked
+  if [[ -L "$parent" || ! -d "$parent" ]]; then return 0; fi
+  cd -P "$parent"
+  if [[ "$PWD" != "$root${parent#\.}" || -L node_modules || ! -d node_modules ]]; then return 0; fi
+  git check-ignore -q -- node_modules || {
+    status=$?
+    if [[ "$status" == 1 ]]; then return 0; fi
+    return "$status"
+  }
+  tracked="$(git ls-files -- node_modules)"
+  if [[ -n "$tracked" ]]; then return 0; fi
+  echo "xum-cleanup: removing $parent/node_modules"
+  rm -rf -- node_modules
+)
+
+clean_modules .
+clean_modules ./vscode

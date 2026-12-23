@@ -2,6 +2,7 @@ import React from "react";
 import { Check, Circle, Loader2 } from "lucide-react";
 import { cn } from "@/common/lib/utils";
 import type { TodoItem } from "@/common/types/tools";
+import { todoItemWaitingOn } from "@/common/utils/todoList";
 
 const statusBgColors: Record<TodoItem["status"], string> = {
   completed: "color-mix(in srgb, var(--color-success), transparent 92%)",
@@ -95,6 +96,16 @@ function getStatusIcon(status: TodoItem["status"]): React.ReactNode {
   }
 }
 
+function WaitingOnLine(props: { todo: TodoItem; opacity: number }) {
+  const waitingOn = props.todo.status === "completed" ? null : todoItemWaitingOn(props.todo);
+  if (waitingOn === null) return null;
+  return (
+    <div data-todo-waiting-on className="text-muted truncate" style={{ opacity: props.opacity }}>
+      Waiting on {waitingOn}
+    </div>
+  );
+}
+
 /**
  * Shared TODO list component used by:
  * - TodoToolCall (in expanded tool history)
@@ -164,6 +175,8 @@ export const TodoList: React.FC<TodoListProps> = ({ todos, layout = "vertical" }
               >
                 {todo.content}
               </div>
+              {/* The horizontal chips stay one line tall. */}
+              {!isHorizontal && <WaitingOnLine todo={todo} opacity={textOpacity} />}
             </div>
           </div>
         );

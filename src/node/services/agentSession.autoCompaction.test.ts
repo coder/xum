@@ -363,67 +363,6 @@ describe("AgentSession on-send auto-compaction snapshot deferral", () => {
     await session.dispose();
   });
 
-  test("stamps on-send auto-compaction requests with the RLM keep-recent tail only when RLM is on", async () => {
-    const runCase = async (args: { workspaceId: string; enabled?: ExperimentId[] }) => {
-      stubOverThreshold({ usagePercentage: 99, thresholdPercentage: 85 });
-      const { session, historyService, aiService } = await createSessionHarness({
-        workspaceId: args.workspaceId,
-      });
-      spyOn(aiService, "isExperimentEnabled").mockImplementation(
-        (id) => args.enabled?.includes(id) === true
-      );
-
-      // Seed a prior turn so the keep-recent selector has a safe user boundary
-      // (u1 @ seq 2) with a provider-eligible head (u0, a0) before it.
-      for (const message of [
-        createMuxMessage("u0", "user", "old question"),
-        createMuxMessage("a0", "assistant", "old answer"),
-        createMuxMessage("u1", "user", "recent question"),
-        createMuxMessage("a1", "assistant", "recent answer"),
-      ]) {
-        const seedResult = await historyService.appendToHistory(args.workspaceId, message);
-        if (!seedResult.success) throw new Error(seedResult.error);
-      }
-
-      const result = await session.sendMessage("next question", {
-        model: "openai:gpt-4o",
-        agentId: "exec",
-      });
-      expect(result.success).toBe(true);
-
-      const historyResult = await historyService.getHistoryFromLatestBoundary(args.workspaceId);
-      if (!historyResult.success) throw new Error(String(historyResult.error));
-      const request = historyResult.data.find(
-        (message) => message.metadata?.muxMetadata?.type === "compaction-request"
-      );
-      expect(request).toBeDefined();
-
-      await session.dispose();
-      const muxMetadata = request?.metadata?.muxMetadata;
-      return muxMetadata?.type === "compaction-request" ? muxMetadata.keepRecentTail : undefined;
-    };
-
-    // RLM on (sub-experiment of PTC): stamped with u1's historySequence.
-    const stamped = await runCase({
-      workspaceId: "ws-auto-compaction-rlm-stamp-on",
-      enabled: [EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING, EXPERIMENT_IDS.RLM],
-    });
-    expect(stamped).toEqual({ startHistorySequence: 2 });
-    await historyCleanup?.();
-
-    // RLM flag without a PTC parent flag stays inert.
-    const inert = await runCase({
-      workspaceId: "ws-auto-compaction-rlm-stamp-inert",
-      enabled: [EXPERIMENT_IDS.RLM],
-    });
-    expect(inert).toBeUndefined();
-    await historyCleanup?.();
-
-    // RLM off: byte-identical request metadata (no stamp).
-    const unstamped = await runCase({ workspaceId: "ws-auto-compaction-rlm-stamp-off" });
-    expect(unstamped).toBeUndefined();
-  });
-
   test("preserves goal kind and goal identity on auto-compaction follow-up requests", () => {
     // The builder is a pure shared helper now; no session fixture is needed to reach it.
     const followUp = buildAutoCompactionFollowUp({

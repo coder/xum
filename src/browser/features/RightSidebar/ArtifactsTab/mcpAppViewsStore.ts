@@ -195,7 +195,7 @@ export function transcriptViews(
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i];
     if (message.type !== "tool") continue;
-    // MCP tools called from code_execution render as nested cards with their own views.
+    // MCP tools a bash row called through its `xum tool` bridge have their own views too.
     const nested = message.nestedCalls ?? [];
     for (let j = nested.length - 1; j >= 0; j--) {
       const call = nested[j];
@@ -203,7 +203,7 @@ export function transcriptViews(
         toolCallId: call.toolCallId,
         toolName: call.toolName,
         args: call.input,
-        // The status its nested card shows (NestedToolsContainer).
+        // A nested call has no card of its own, so its status comes from the call record.
         status: getNestedToolStatus(
           call.state,
           call.output,

@@ -9,9 +9,10 @@ export interface SubagentReportEnvelope {
   title: string;
   reportMarkdown: string;
   /**
-   * ISO time of the child's final report (its first reportedAt), set only on a report from a turn
-   * the child's own background monitor started after that report. The parent never asked for such
-   * a report; its presence is what marks the report late.
+   * ISO time of the child's final report for the parent's latest assignment, set only on a report
+   * from a turn that started after that report without the parent: the child's own background
+   * monitor woke it, or the user answered its question. The parent never asked for such a report;
+   * its presence is what marks the report late.
    */
   lateAfter?: string;
   executionVersion?: string;
@@ -23,12 +24,9 @@ export interface SubagentReportEnvelope {
 
 export const SUBAGENT_FAILURE_ENVELOPE_TAG = "<mux_subagent_failure>";
 
-// Fallback titles for untitled reports; the matcher lives here so consumers (timeline dedupe) can
-// treat them as absent titles without drifting from the builders.
-export function subagentUpdateFallbackTitle(agentType: string): string {
-  return `Subagent (${agentType}) update`;
-}
-
+// Fallback title for untitled reports; the matcher lives here so consumers (timeline dedupe) can
+// treat it as an absent title without drifting from the builder. It also matches the "update"
+// title of legacy in_progress rows, which old histories still hold.
 export function subagentReportFallbackTitle(agentType: string): string {
   return `Subagent (${agentType}) report`;
 }
@@ -58,7 +56,7 @@ function isThinkingLevel(value: unknown): value is ThinkingLevel {
 
 /** What the parent (model and task_await caller) is told about a late report. */
 export function formatLateSubagentReportNote(lateAfter: string): string {
-  return `Late report: the sub-agent's own background monitor woke it after its final report at ${lateAfter}. You did not ask for it. Its final report stands unless this one changes it.`;
+  return `Late report: after its final report at ${lateAfter}, the sub-agent's own background monitor woke it or the user answered its question. You did not ask for it. Its final report stands unless this one changes it.`;
 }
 
 /**

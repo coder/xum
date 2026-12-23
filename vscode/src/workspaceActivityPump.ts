@@ -4,7 +4,10 @@ import type { WorkspaceActivitySnapshot } from "xum/common/types/workspace";
 import type { UiWorkspaceActivity } from "./webview/protocol";
 
 type ActivityFields = Partial<
-  Pick<WorkspaceActivitySnapshot, "activeBashMonitorCount" | "streaming" | "activeWorkflowRunIds">
+  Pick<
+    WorkspaceActivitySnapshot,
+    "activeBashMonitorCount" | "activeBashExitWakeCount" | "streaming" | "activeWorkflowRunIds"
+  >
 > & { transientGoalOnly?: boolean };
 
 /** The slice of the oRPC client the pump uses; ApiClient satisfies it structurally. */
@@ -29,6 +32,7 @@ export interface WorkspaceActivityPumpClient {
 function toUiActivity(activity: ActivityFields | null | undefined): UiWorkspaceActivity {
   return {
     activeBashMonitorCount: activity?.activeBashMonitorCount ?? 0,
+    activeBashExitWakeCount: activity?.activeBashExitWakeCount ?? 0,
     streaming: activity?.streaming ?? false,
     activeWorkflowRunIds: activity?.activeWorkflowRunIds ?? [],
   };

@@ -76,12 +76,12 @@ describe("reclaimExcessRefinementInverseBlobs", () => {
     const journal = new DurableEventJournal(tmp.path);
     await reclaimExcessRefinementInverseBlobs(journal, []);
 
-    // Identical content stored by a result-handle event: content addressing
+    // Identical content stored by a hook-context event: content addressing
     // shares one blob across kinds, so refinement eviction must skip it.
-    const { ref: sharedRef } = await journal.publishWithBlob("shared-bytes", (blobHash, size) => ({
+    const { ref: sharedRef } = await journal.publishWithBlob("shared-bytes", (blobHash) => ({
       workspaceId: "ws-refine",
-      kind: "result-handle",
-      data: { handle: "vars.__h1", preview: "p", blobHash, size },
+      kind: "hook-context",
+      data: { hookId: "hook-1", placement: "system-prompt", blobHash },
     }));
     const { ref } = await publishInverseRow(journal, "shared-bytes");
     expect(ref).toBe(sharedRef);

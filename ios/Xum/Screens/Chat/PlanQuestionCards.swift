@@ -244,6 +244,9 @@ struct QuestionCard: View {
     var busy = false
     /// The docked card's room in the chat, which the keyboard shrinks.
     var maxHeight: CGFloat?
+    /// Whether the card shows its form; collapsed it is one bar above the composer.
+    var expanded = true
+    var onToggle: () -> Void = {}
     var onSubmit: (QuestionAnswers) -> Void = { _ in }
 
     @State private var windowHeight: CGFloat = 0
@@ -258,8 +261,16 @@ struct QuestionCard: View {
     static let maxWindowFraction: CGFloat = 0.55
 
     var body: some View {
+        if expanded {
+            expandedBody
+        } else {
+            collapsedBar
+        }
+    }
+
+    private var expandedBody: some View {
         VStack(alignment: .leading, spacing: 0) {
-            header
+            headerButton
                 .padding(.bottom, 10)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { chromeHeight = $0 + buttonsHeight }
             ScrollViewReader { proxy in
@@ -286,7 +297,7 @@ struct QuestionCard: View {
         }
         .padding(.init(top: 16, leading: 16, bottom: 10, trailing: 16))
         .modifier(QuestionChrome(panel: panel))
-        .background { WindowHeightReader { windowHeight = $0 } }
+        .background { WindowMetricReader(metric: .height) { windowHeight = $0 } }
         .onChange(of: index) { otherFocused = false }
     }
 
@@ -330,22 +341,65 @@ struct QuestionCard: View {
 
     private var header: some View {
         HStack(spacing: 8) {
-            if !q.header.isEmpty {
-                Text(q.header)
-                    .textStyle(.label)
-                    .foregroundStyle(XumColor.warning)
-                    .lineLimit(1)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(XumColor.warning.opacity(0.14), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-            } else {
-                Text("Question").textStyle(.label).foregroundStyle(XumColor.warning)
-            }
+            topicChip(q.header)
             Spacer(minLength: 8)
             Text("\(index + 1) of \(question.questions.count)")
                 .textStyle(.meta)
                 .monospacedDigit()
                 .foregroundStyle(XumColor.contentSecondary)
+            Image(systemName: "chevron.down")
+                .textStyle(.meta)
+                .foregroundStyle(XumColor.contentSecondary)
+        }
+    }
+
+    private var headerButton: some View {
+        Button(action: onToggle) { header }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Question card")
+            .accessibilityValue("Expanded")
+            .accessibilityHint("Collapses the question card")
+    }
+
+    /// The card collapsed to one bar: topic, the first question, "1 of N" and the chevron.
+    private var collapsedBar: some View {
+        Button(action: onToggle) {
+            HStack(spacing: 8) {
+                topicChip(q.header)
+                Text(q.question)
+                    .textStyle(.callout, size: 15)
+                    .foregroundStyle(XumColor.contentPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 8)
+                Text("\(index + 1) of \(question.questions.count)")
+                    .textStyle(.meta)
+                    .monospacedDigit()
+                    .foregroundStyle(XumColor.contentSecondary)
+                Image(systemName: "chevron.up")
+                    .textStyle(.meta)
+                    .foregroundStyle(XumColor.contentSecondary)
+            }
+        }
+        .buttonStyle(.plain)
+        .padding(.init(top: 16, leading: 16, bottom: 10, trailing: 16))
+        .modifier(QuestionChrome(panel: panel))
+        .accessibilityLabel("Question card")
+        .accessibilityValue("Collapsed")
+        .accessibilityHint("Expands the question card")
+    }
+
+    @ViewBuilder private func topicChip(_ header: String) -> some View {
+        if !header.isEmpty {
+            Text(header)
+                .textStyle(.label)
+                .foregroundStyle(XumColor.warning)
+                .lineLimit(1)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(XumColor.warning.opacity(0.14), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        } else {
+            Text("Question").textStyle(.label).foregroundStyle(XumColor.warning)
         }
     }
 
@@ -461,144 +515,6 @@ struct QuestionOptionLabel: View {
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
             .strokeBorder(selected ? XumColor.contentSecondary : XumColor.borderSecondary))
         .contentShape(Rectangle())
-    }
-}
-
-/// The question card's choices across pages; nothing is chosen until the user picks.
-struct QuestionForm: Equatable {
-    var index = 0
-    var chosen: [Int: Set<Int>] = [:]
-    var otherText: [Int: String] = [:]
-    var skipped: Set<Int> = []
-
-    func isChosen(_ q: Int, _ option: Int) -> Bool { chosen[q]?.contains(option) == true }
-
-    private func typed(_ q: Int) -> String { (otherText[q] ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
-
-    func hasAnswer(_ q: Int) -> Bool { !(chosen[q] ?? []).isEmpty || !typed(q).isEmpty }
-    func canAdvance(_ q: Int) -> Bool { hasAnswer(q) || skipped.contains(q) }
-
-    mutating func toggle(_ q: Int, option: Int, multi: Bool) {
-        skipped.remove(q)
-        if multi {
-            var set = chosen[q] ?? []
-            if set.contains(option) { set.remove(option) } else { set.insert(option) }
-            chosen[q] = set
-        } else {
-            chosen[q] = [option]
-            otherText[q] = nil
-        }
-    }
-
-    /// In a single-select question the typed answer replaces the picked option, as on the web.
-    mutating func setOther(_ q: Int, _ text: String, multi: Bool) {
-        otherText[q] = text
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        skipped.remove(q)
-        if !multi { chosen[q] = [] }
-    }
-
-    mutating func skip(_ q: Int) {
-        chosen[q] = []
-        otherText[q] = nil
-        skipped.insert(q)
-    }
-
-    /// The answers in the web's shape: chosen labels joined with ", ", then the typed text; a
-    /// skipped question answers "".
-    func answers(_ questions: [PendingQuestion.Question]) -> QuestionAnswers {
-        var out = QuestionAnswers()
-        for (i, q) in questions.enumerated() {
-            let picked = (chosen[i] ?? []).sorted().filter(q.options.indices.contains)
-            let typedText = typed(i)
-            var parts = picked.map { q.options[$0].label }
-            if !typedText.isEmpty { parts.append(typedText) }
-            out.answers[q.question] = parts.joined(separator: ", ")
-            out.selections.append(.init(optionNumbers: picked.map { $0 + 1 }, otherText: typedText))
-        }
-        return out
-    }
-
-    static func isRecommended(_ label: String) -> Bool { label.contains("(Recommended)") }
-
-    /// `(Recommended)` is a marker, not copy for the answer.
-    static func displayLabel(_ label: String) -> String {
-        label
-            .replacingOccurrences(of: " (Recommended)", with: "")
-            .replacingOccurrences(of: "(Recommended)", with: "")
-            .trimmingCharacters(in: .whitespaces)
-    }
-}
-
-/// Reports the hosting window's height, which the docked question card sizes itself against.
-struct WindowHeightReader: UIViewRepresentable {
-    var onChange: (CGFloat) -> Void
-
-    func makeUIView(context: Context) -> ReaderView {
-        let v = ReaderView()
-        v.isUserInteractionEnabled = false
-        v.onChange = onChange
-        return v
-    }
-
-    func updateUIView(_ uiView: ReaderView, context: Context) { uiView.onChange = onChange }
-
-    final class ReaderView: UIView {
-        var onChange: ((CGFloat) -> Void)?
-        private var last: CGFloat = 0
-
-        override func layoutSubviews() {
-            super.layoutSubviews()
-            report()
-        }
-
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            report()
-        }
-
-        private func report() {
-            guard let h = window?.bounds.height, h != last else { return }
-            last = h
-            let callback = onChange
-            DispatchQueue.main.async { callback?(h) }
-        }
-    }
-}
-
-/// A submitted question card: the answers by question text (the tool result and metadata), and
-/// per question the picked 1-based option numbers plus the user's own text, which a
-/// message-delivered answer is built from (the web's buildAnswerSelections).
-struct QuestionAnswers: Hashable, Sendable {
-    struct Selection: Hashable, Sendable {
-        var optionNumbers: [Int]
-        var otherText: String
-    }
-    var answers: [String: String] = [:]
-    var selections: [Selection] = []
-
-    /// The web's buildAskUserQuestionAnswerMessage. SECURITY: question text and option labels are
-    /// model-authored, so they never go into the user message: it names questions and options by
-    /// number and carries only the text the user typed.
-    func message(toolCallId: String) -> String {
-        let lines = selections.enumerated().map { i, s -> String in
-            var parts: [String] = []
-            if !s.optionNumbers.isEmpty {
-                parts.append("\(s.optionNumbers.count > 1 ? "options" : "option") \(s.optionNumbers.map(String.init).joined(separator: ", "))")
-            }
-            let other = s.otherText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !other.isEmpty { parts.append("other: \(Self.jsonString(other))") }
-            return "- Question \(i + 1): \(parts.isEmpty ? "skipped" : parts.joined(separator: "; "))"
-        }
-        return (["The user answered your ask_user_question (tool call \(toolCallId)). Questions and options are numbered as in that call:"]
-                + lines + ["Revisit any work that assumed differently."]).joined(separator: "\n")
-    }
-
-    /// JSON.stringify of a string.
-    static func jsonString(_ s: String) -> String {
-        let enc = JSONEncoder()
-        enc.outputFormatting = [.withoutEscapingSlashes]
-        return (try? enc.encode(s)).map { String(decoding: $0, as: UTF8.self) } ?? "\"\(s)\""
     }
 }
 

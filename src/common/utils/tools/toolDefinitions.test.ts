@@ -131,15 +131,31 @@ describe("TOOL_DEFINITIONS", () => {
     }
   });
 
-  it("rejects workspace task fanout until workspace handles support it", () => {
+  it("accepts a best-of of new workspaces, and refuses one that would share a workspace or branch", () => {
+    const fanout = {
+      kind: "workspace",
+      prompt: "Summarize this repository",
+      title: "Repository summary",
+      n: 2,
+    };
+    expect(TaskToolArgsSchema.safeParse(fanout).success).toBe(true);
     expect(
       TaskToolArgsSchema.safeParse({
-        kind: "workspace",
-        prompt: "Summarize this repository",
-        title: "Repository summary",
-        n: 2,
+        ...fanout,
+        workspace: { mode: "existing", workspaceId: "created-workspace" },
       }).success
     ).toBe(false);
+    expect(
+      TaskToolArgsSchema.safeParse({ ...fanout, workspace: { branchName: "one-branch" } }).success
+    ).toBe(false);
+    // A disposable candidate's cleanup would remove its row, the only record of its group, while
+    // its siblings still run.
+    expect(
+      TaskToolArgsSchema.safeParse({ ...fanout, workspace: { disposable: true } }).success
+    ).toBe(false);
+    expect(
+      TaskToolArgsSchema.safeParse({ ...fanout, n: 1, workspace: { disposable: true } }).success
+    ).toBe(true);
   });
 
   it("validates task workspace lifecycle targets and optional nulls", () => {
@@ -182,7 +198,7 @@ describe("TOOL_DEFINITIONS", () => {
     ).toBe(false);
   });
 
-  it("restricts live task_workspace_lifecycle input to reversible actions", () => {
+  it("restricts live task_workspace_lifecycle input to archive and unarchive", () => {
     expect(
       TaskWorkspaceLifecycleToolInputSchema.safeParse({
         action: "archive",
@@ -198,8 +214,8 @@ describe("TOOL_DEFINITIONS", () => {
       }).success
     ).toBe(true);
 
-    // Irreversible verbs and their escape hatch must not be model-invocable through
-    // this tool; task_remove is the only irreversible verb.
+    // The verbs that delete a worktree or a workspace record must not be model-invocable
+    // through this tool; task_remove is the only verb that removes a workspace record.
     expect(
       TaskWorkspaceLifecycleToolInputSchema.safeParse({
         action: "delete_worktree",
@@ -214,11 +230,29 @@ describe("TOOL_DEFINITIONS", () => {
       }).success
     ).toBe(false);
 
+    // force is a boolean flag on archive; a model-supplied path list is still rejected.
+    for (const force of [true, false, null]) {
+      expect(
+        TaskWorkspaceLifecycleToolInputSchema.safeParse({
+          action: "archive",
+          targets: [{ workspaceId: "child-workspace" }],
+          force,
+        }).success
+      ).toBe(true);
+    }
+    expect(
+      TaskWorkspaceLifecycleToolInputSchema.safeParse({
+        action: "archive",
+        targets: [{ workspaceId: "child-workspace" }],
+        force: "yes",
+      }).success
+    ).toBe(false);
     expect(
       TaskWorkspaceLifecycleToolInputSchema.safeParse({
         action: "archive",
         targets: [{ workspaceId: "child-workspace" }],
         force: true,
+        acknowledged_untracked_paths: { "child-workspace": ["scratch.txt"] },
       }).success
     ).toBe(false);
   });
@@ -241,6 +275,24 @@ describe("TOOL_DEFINITIONS", () => {
         workspace: { mode: "existing", workspaceId: "child-workspace" },
       }).success
     ).toBe(true);
+  });
+
+  it("refuses a durable watcher that expires after more than a year, naming the limit", () => {
+    const parse = (hours: number) =>
+      TOOL_DEFINITIONS.bash.schema.safeParse({
+        script: "true",
+        timeout_secs: 60,
+        run_in_background: true,
+        display_name: "ci",
+        monitor: { filter: "FAIL", durable: { expires_in_hours: hours } },
+      });
+
+    expect(parse(8760).success).toBe(true);
+    const refused = parse(8761);
+    expect(refused.success).toBe(false);
+    expect(refused.error?.issues.map((issue) => issue.message)).toEqual([
+      "expires_in_hours is at most 8760 (1 year)",
+    ]);
   });
 
   it("accepts bash tool calls using command (alias for script)", () => {
@@ -851,11 +903,10 @@ describe("TOOL_DEFINITIONS", () => {
     expect(enabledTools).toContain("review_pane_update");
     expect(enabledTools).toContain("review_pane_get");
 
-    // Sub-agents pass enableReviewPane: false so they can't pin code to the
-    // user-facing parent Review pane.
-    const subAgentTools = getAvailableTools("openai:gpt-4o", { enableReviewPane: false });
-    expect(subAgentTools).not.toContain("review_pane_update");
-    expect(subAgentTools).not.toContain("review_pane_get");
+    // Scratch chats pass enableReviewPane: false: they have no repository to review.
+    const scratchTools = getAvailableTools("openai:gpt-4o", { enableReviewPane: false });
+    expect(scratchTools).not.toContain("review_pane_update");
+    expect(scratchTools).not.toContain("review_pane_get");
   });
 
   it("only includes mcp_prompt_get when enableMcpPromptGet is set", () => {

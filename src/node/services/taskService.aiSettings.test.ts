@@ -27,6 +27,7 @@ import type { ProvidersConfigMap } from "@/common/orpc/types";
 import type { WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
 import { InitStateManager as RealInitStateManager } from "@/node/services/initStateManager";
 import assert from "node:assert";
+import { findAgentReportArgsInParts } from "@/node/services/agentReportParts";
 import {
   createAIServiceMocks,
   createTestConfig,
@@ -2391,40 +2392,6 @@ describe("TaskService", () => {
       );
       expect(report).toMatchObject({ model: MODEL_B, thinkingLevel: "xhigh" });
     }, 20_000);
-
-    test("sibling-family reactivation keeps the frozen settings and reads no definitions", async () => {
-      const { config, taskService, parentId, childId, sendMessage, initStateManager } =
-        await spawnReportedChild();
-      const sibling = await createAgentTask(taskService, parentId, "sibling", {
-        agentType: "exec",
-      });
-      assert(sibling.success, sibling.success ? "" : sibling.error);
-      await initStateManager.waitForInit(sibling.data.taskId);
-      await setDelegatedExec(config, { modelString: MODEL_B });
-      sendMessage.mockClear();
-      const loader = spyOn(resolveNodeAgentAiSettingsModule, "loadAgentDefinitionAiLayers");
-      try {
-        const result = await taskService.sendMessageToSiblingAgentTask(
-          sibling.data.taskId,
-          childId,
-          "the fixture moved",
-          "tool-end"
-        );
-        expect(result).toMatchObject({ success: true, data: { delivery: "reactivated" } });
-        const childSends = sendMessage.mock.calls.filter((call) => call[0] === childId);
-        expect(childSends).toHaveLength(1);
-        const options = childSends[0][2] as Record<string, unknown>;
-        expect(options.model).toBe(SPAWN_MODEL);
-        expect(options.skipAiSettingsPersistence).toBeUndefined();
-        expect(loader).not.toHaveBeenCalled();
-        const child = findWorkspaceInConfig(config, childId);
-        expect(child?.taskModelString).toBe(SPAWN_MODEL);
-        // The normal reactivation lifecycle still ran.
-        expect(child?.taskExecutionStatus).toBe("running");
-      } finally {
-        loader.mockRestore();
-      }
-    }, 20_000);
   });
 
   test("nested Exec delegation inherits the immediate child rather than the root chat", async () => {
@@ -2819,18 +2786,8 @@ describe("TaskService", () => {
     });
   });
 
-  test("TaskService extracts persisted agent_report payloads from tool output", async () => {
-    const config = await createTestConfig(rootDir);
-    const { taskService } = createTaskServiceHarness(config);
-    const reportReader = taskService as unknown as {
-      findAgentReportArgsInParts(parts: readonly unknown[]): {
-        reportMarkdown: string;
-        title?: string;
-        structuredOutput?: unknown;
-      } | null;
-    };
-
-    const report = reportReader.findAgentReportArgsInParts([
+  test("TaskService extracts persisted agent_report payloads from tool output", () => {
+    const report = findAgentReportArgsInParts([
       {
         type: "dynamic-tool",
         toolName: "agent_report",
@@ -2854,22 +2811,9 @@ describe("TaskService", () => {
     });
   });
 
-  test("TaskService preserves schema-shaped workflow agent_report args verbatim", async () => {
-    const config = await createTestConfig(rootDir);
-    const { taskService } = createTaskServiceHarness(config);
-    const reportReader = taskService as unknown as {
-      findAgentReportArgsInParts(
-        parts: readonly unknown[],
-        options?: { acceptSchemaShapedWorkflowReport?: boolean }
-      ): {
-        reportMarkdown: string;
-        title?: string;
-        structuredOutput?: unknown;
-      } | null;
-    };
-
+  test("TaskService preserves schema-shaped workflow agent_report args verbatim", () => {
     const schemaOutput = { reportMarkdown: "# Done", structuredOutput: null, title: null };
-    const report = reportReader.findAgentReportArgsInParts(
+    const report = findAgentReportArgsInParts(
       [
         {
           type: "dynamic-tool",

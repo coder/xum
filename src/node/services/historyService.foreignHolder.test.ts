@@ -15,10 +15,9 @@ import {
 import { SessionLocksNode } from "./sessionLocks/nodeSessionLocks";
 import { createTestHistoryService } from "./testHistoryService";
 import { historyWriteLockPath } from "./workspaceRemoval";
+import { HISTORY_WRITE_LOCK_TIMEOUT_MS } from "@/constants/historyWriteLock";
 
 const WORKSPACE_ID = "ws-foreign-writer";
-/** HISTORY_WRITE_LOCK_TIMEOUT_MS in historyService.ts: the timeout the refusal names. */
-const HISTORY_WRITE_LOCK_TIMEOUT_MS = 10_000;
 
 test("a live foreign writer refuses at once with today's text, a dead one is reclaimed", async () => {
   const holders = makeForeignHolders();
@@ -40,13 +39,15 @@ test("a live foreign writer refuses at once with today's text, a dead one is rec
         liveBlocker(foreignPid())
       )
     );
+    // A read waits for a live writer too (it reads chat.jsonl and the archive as one pair), so
+    // check that the refused append wrote nothing once the holder lets go.
+    holders.release(lockPath);
     expect(await historyService.getLastMessages(WORKSPACE_ID, 10)).toEqual({
       success: true,
       data: [],
     });
 
     // The holder's process died: the next write reclaims the lock and goes on.
-    holders.release(lockPath);
     holders.hold(lockPath, "dead");
     const appended = await historyService.appendToHistory(
       WORKSPACE_ID,

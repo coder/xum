@@ -1216,24 +1216,6 @@ describe("TaskService", () => {
     expect(await terminalAttentionStore.listPending(parentId)).toHaveLength(1);
   });
 
-  test("workspace-turn stream-end with non-stop finish marks the handle error", async () => {
-    const { parentId, taskService } = await startWorkspaceTurnForTest(rootDir);
-
-    await streamEnd(
-      taskService,
-      workspaceTurnStreamEndEvent(parentId, "msg_truncated", "Partial", { finishReason: "length" })
-    );
-
-    const snapshot = await workspaceTurnSnapshot(taskService, parentId);
-    expect(snapshot).toMatchObject({
-      status: "error",
-      workspaceId: "childworkspace",
-      messageId: "msg_truncated",
-      error: "Workspace turn ended before completion (finishReason: length)",
-    });
-    expect(snapshot?.reportMarkdown).toBeUndefined();
-  });
-
   test("workspace-turn tool-calls stream-end defers to a queued wake continuation", async () => {
     // A queued bash-monitor wake cuts the correlated stream at a tool boundary
     // (finishReason "tool-calls") while the child seamlessly continues the
@@ -1284,253 +1266,6 @@ describe("TaskService", () => {
       status: "completed",
       messageId: "msg_continuation_final",
       reportMarkdown: "Final review report",
-    });
-  });
-
-  test("nested agent progress preserves workspace-turn correlation", async () => {
-    const hasPendingWorkspaceTurnContinuation = mock(
-      (
-        workspaceId: string,
-        metadata: { taskHandleId: string; ownerWorkspaceId: string; turnId: string }
-      ) =>
-        workspaceId === "childworkspace" &&
-        metadata.taskHandleId === "wst_handle" &&
-        metadata.turnId === "turn"
-    );
-    const { config, parentId, taskService, workspaceMocks } = await startWorkspaceTurnForTest(
-      rootDir,
-      {
-        hasPendingWorkspaceTurnContinuation,
-      }
-    );
-    const correlation = workspaceTurnMuxMetadata(parentId);
-
-    await config.editConfig((cfg) => {
-      const project = cfg.projects.get(path.join(rootDir, "repo"));
-      assert(project, "test project must exist");
-      project.workspaces.push({
-        path: path.join(rootDir, "repo", "nested-agent"),
-        id: "nested-agent",
-        name: "nested-agent",
-        createdAt: "2026-06-19T00:00:00.000Z",
-        runtimeConfig: { type: "local" },
-        parentWorkspaceId: "childworkspace",
-        taskStatus: "running",
-        agentType: "explore",
-        taskModelString: "anthropic:claude-opus-4-6",
-      });
-      return cfg;
-    });
-
-    await taskService.reportAgentProgress("nested-agent", "progress-call", {
-      reportMarkdown: "The nested agent found the issue.",
-    });
-    expect(workspaceMocks.sendMessage).toHaveBeenCalledTimes(2);
-    expect(workspaceMocks.sendMessage.mock.calls[1]?.[2]).toMatchObject({
-      muxMetadata: correlation,
-    });
-
-    await streamEnd(taskService, {
-      type: "stream-end",
-      workspaceId: "childworkspace",
-      messageId: "msg_nested_report_cut",
-      metadata: {
-        model: "anthropic:claude-opus-4-6",
-        agentId: "exec",
-        finishReason: "tool-calls",
-        muxMetadata: correlation,
-      },
-      parts: [{ type: "text", text: "Nested report interrupted the turn" }],
-    });
-
-    expect(await workspaceTurnSnapshot(taskService, parentId)).toMatchObject({
-      status: "running",
-    });
-
-    await config.editConfig((cfg) => {
-      const project = cfg.projects.get(path.join(rootDir, "repo"));
-      assert(project, "test project must exist");
-      const nestedAgent = project.workspaces.find((workspace) => workspace.id === "nested-agent");
-      assert(nestedAgent, "nested agent must exist");
-      nestedAgent.taskStatus = "reported";
-      nestedAgent.reportedAt = "2026-06-19T00:00:01.000Z";
-      return cfg;
-    });
-
-    hasPendingWorkspaceTurnContinuation.mockReturnValue(false);
-    await streamEnd(taskService, {
-      type: "stream-end",
-      workspaceId: "childworkspace",
-      messageId: "msg_nested_report_final",
-      metadata: {
-        model: "anthropic:claude-opus-4-6",
-        agentId: "exec",
-        finishReason: "stop",
-        muxMetadata: correlation,
-      },
-      parts: [{ type: "text", text: "Nested report continuation completed" }],
-    });
-
-    expect(await workspaceTurnSnapshot(taskService, parentId)).toMatchObject({
-      status: "completed",
-      reportMarkdown: "Nested report continuation completed",
-    });
-  });
-
-  test("failed nested agent progress settles the correlated workspace turn", async () => {
-    let sendCount = 0;
-    const sendMessage = mock(
-      async (...args: unknown[]): Promise<Result<void, SendMessageError>> => {
-        sendCount += 1;
-        if (sendCount === 2) {
-          const internal = args[3] as
-            | { onAcceptedPreStreamFailure?: (error: SendMessageError) => Promise<void> | void }
-            | undefined;
-          await internal?.onAcceptedPreStreamFailure?.({
-            type: "unknown",
-            raw: "Progress wake failed",
-          });
-        }
-        return Ok(undefined);
-      }
-    );
-    const { config, parentId, taskService } = await startWorkspaceTurnForTest(rootDir, {
-      sendMessage,
-    });
-
-    await config.editConfig((cfg) => {
-      const project = cfg.projects.get(path.join(rootDir, "repo"));
-      assert(project, "test project must exist");
-      project.workspaces.push({
-        path: path.join(rootDir, "repo", "nested-progress-failure"),
-        id: "nested-progress-failure",
-        name: "nested-progress-failure",
-        createdAt: "2026-06-19T00:00:00.000Z",
-        runtimeConfig: { type: "local" },
-        parentWorkspaceId: "childworkspace",
-        taskStatus: "running",
-        agentType: "explore",
-      });
-      return cfg;
-    });
-
-    await taskService.reportAgentProgress("nested-progress-failure", "progress-call", {
-      reportMarkdown: "The progress wake cannot start.",
-    });
-
-    expect(await workspaceTurnSnapshot(taskService, parentId)).toMatchObject({
-      status: "error",
-      error: "Progress wake failed",
-    });
-  });
-
-  test("canceled nested agent progress interrupts the correlated workspace turn", async () => {
-    let sendCount = 0;
-    const sendMessage = mock(
-      async (...args: unknown[]): Promise<Result<void, SendMessageError>> => {
-        sendCount += 1;
-        if (sendCount === 2) {
-          const internal = args[3] as
-            | { onCanceled?: (reason: string) => Promise<void> | void }
-            | undefined;
-          await internal?.onCanceled?.("Progress wake was canceled");
-        }
-        return Ok(undefined);
-      }
-    );
-    const { config, parentId, taskService } = await startWorkspaceTurnForTest(rootDir, {
-      sendMessage,
-    });
-
-    await config.editConfig((cfg) => {
-      const project = cfg.projects.get(path.join(rootDir, "repo"));
-      assert(project, "test project must exist");
-      project.workspaces.push({
-        path: path.join(rootDir, "repo", "nested-progress-canceled"),
-        id: "nested-progress-canceled",
-        name: "nested-progress-canceled",
-        createdAt: "2026-06-19T00:00:00.000Z",
-        runtimeConfig: { type: "local" },
-        parentWorkspaceId: "childworkspace",
-        taskStatus: "running",
-        agentType: "explore",
-      });
-      return cfg;
-    });
-
-    await taskService.reportAgentProgress("nested-progress-canceled", "progress-call", {
-      reportMarkdown: "The progress wake was canceled.",
-    });
-
-    expect(await workspaceTurnSnapshot(taskService, parentId)).toMatchObject({
-      status: "interrupted",
-      error: "Progress wake was canceled",
-    });
-  });
-
-  test("superseded nested agent progress is refused without settling the correlated workspace turn", async () => {
-    let progressInternal:
-      | {
-          admissionStale?: () => boolean;
-          onCanceled?: (reason: string) => Promise<void> | void;
-          onAcceptedPreStreamFailure?: (error: SendMessageError) => Promise<void> | void;
-        }
-      | undefined;
-    let sendCount = 0;
-    const sendMessage = mock((...args: unknown[]): Promise<Result<void, SendMessageError>> => {
-      sendCount += 1;
-      if (sendCount === 2) {
-        // Queued behind the busy parent: the session re-checks the probe at dispatch.
-        progressInternal = args[3] as typeof progressInternal;
-      }
-      return Promise.resolve(Ok(undefined));
-    });
-    const { config, parentId, taskService } = await startWorkspaceTurnForTest(rootDir, {
-      sendMessage,
-    });
-
-    await config.editConfig((cfg) => {
-      const project = cfg.projects.get(path.join(rootDir, "repo"));
-      assert(project, "test project must exist");
-      project.workspaces.push({
-        path: path.join(rootDir, "repo", "nested-progress-superseded"),
-        id: "nested-progress-superseded",
-        name: "nested-progress-superseded",
-        createdAt: "2026-06-19T00:00:00.000Z",
-        runtimeConfig: { type: "local" },
-        parentWorkspaceId: "childworkspace",
-        taskStatus: "running",
-        agentType: "explore",
-      });
-      return cfg;
-    });
-
-    await taskService.reportAgentProgress("nested-progress-superseded", "progress-call", {
-      reportMarkdown: "Partial findings.",
-    });
-    assert(progressInternal?.admissionStale, "progress sends must carry a supersession probe");
-    expect(progressInternal.admissionStale()).toBe(false);
-
-    // The grandchild's terminal report lands (handleAgentReport persists `reported` first).
-    await config.editConfig((cfg) => {
-      const project = cfg.projects.get(path.join(rootDir, "repo"));
-      assert(project, "test project must exist");
-      const nested = project.workspaces.find(
-        (workspace) => workspace.id === "nested-progress-superseded"
-      );
-      assert(nested, "nested agent must exist");
-      nested.taskStatus = "reported";
-      nested.reportedAt = "2026-06-19T00:00:01.000Z";
-      return cfg;
-    });
-    expect(progressInternal.admissionStale()).toBe(true);
-
-    // The session refuses the stale entry through these hooks; the parent's live delegated turn
-    // must survive because the terminal delivery is its next wake.
-    await progressInternal.onCanceled?.("Send refused: the caller's admission became stale");
-    await progressInternal.onAcceptedPreStreamFailure?.({ type: "unknown", raw: "stale" });
-    expect(await workspaceTurnSnapshot(taskService, parentId)).toMatchObject({
-      status: "running",
     });
   });
 
@@ -2059,12 +1794,14 @@ describe("TaskService", () => {
       attentionPolicy: "notify_on_terminal",
     });
 
-    // Length-truncated correlated final settles the handle as error and arms a wake.
-    const truncated = workspaceTurnStreamEndEvent(parentId, "msg_truncated_error", "Truncated", {
-      finishReason: "length",
+    // A correlated stream that hit the step limit with no continuation settles the handle as
+    // error and arms a wake.
+    const stepLimited = workspaceTurnStreamEndEvent(parentId, "msg_step_limit_error", "Cut off", {
+      finishReason: "tool-calls",
     });
-    truncated.metadata.historySequence = 1;
-    await streamEnd(taskService, truncated);
+    stepLimited.metadata.stopCause = { kind: "step-limit" };
+    stepLimited.metadata.historySequence = 1;
+    await streamEnd(taskService, stepLimited);
     await flushTerminalAttentionDrains(taskService);
     const errored = await taskHandleStore.getWorkspaceTurn(parentId, "wst_handle");
     assert(errored, "errored handle must exist");
@@ -2139,12 +1876,15 @@ describe("TaskService", () => {
       ...running,
       attentionPolicy: "notify_on_terminal",
     });
-    await streamEnd(
-      taskService,
-      workspaceTurnStreamEndEvent(parentId, "msg_truncated_before_quiet", "Truncated", {
-        finishReason: "length",
-      })
+    // A correlated stream that hit the step limit with no continuation settles the handle as error.
+    const stepLimited = workspaceTurnStreamEndEvent(
+      parentId,
+      "msg_step_limit_before_quiet",
+      "Cut off",
+      { finishReason: "tool-calls" }
     );
+    stepLimited.metadata.stopCause = { kind: "step-limit" };
+    await streamEnd(taskService, stepLimited);
     await flushTerminalAttentionDrains(taskService);
     const errored = await taskHandleStore.getWorkspaceTurn(parentId, "wst_handle");
     assert(errored, "errored handle must exist");
@@ -2310,16 +2050,16 @@ describe("TaskService", () => {
       return cfg;
     });
     const taskHandleStore = new TaskHandleStore(config);
-    const truncated = workspaceTurnStreamEndEvent(
+    // A correlated stream that hit the step limit with no continuation settles the handle as error.
+    const stepLimited = workspaceTurnStreamEndEvent(
       parentId,
-      "msg_truncated_direct_parent",
-      "Truncated",
-      {
-        finishReason: "length",
-      }
+      "msg_step_limit_direct_parent",
+      "Cut off",
+      { finishReason: "tool-calls" }
     );
-    truncated.metadata.historySequence = 1;
-    await streamEnd(taskService, truncated);
+    stepLimited.metadata.stopCause = { kind: "step-limit" };
+    stepLimited.metadata.historySequence = 1;
+    await streamEnd(taskService, stepLimited);
     const errored = await taskHandleStore.getWorkspaceTurn(parentId, "wst_handle");
     assert(errored, "errored handle must exist");
     expect(errored.status).toBe("error");
@@ -2341,7 +2081,7 @@ describe("TaskService", () => {
       ownerFollowUpCutter(parentId, "wst_successor")
     );
     const successor = ownerFollowUpCutEvent(parentId, "msg_quiet_direct_parent_cut");
-    // Durable ordering proves this cut follows the truncated response.
+    // Durable ordering proves this cut follows the step-limited response.
     successor.metadata.historySequence = 2;
     await streamEnd(taskService, successor);
 
@@ -2636,7 +2376,7 @@ describe("TaskService", () => {
       reportMarkdown: "Recovered final text",
     });
     expect(repaired?.error).toBeUndefined();
-    expect(workspaceMocks.remove).toHaveBeenCalledWith("childworkspace", true);
+    expect(workspaceMocks.remove).toHaveBeenCalledWith("childworkspace", true, expect.anything());
   });
 
   test("correlated stream-end corrects a stale error settlement after self-healed retry", async () => {
@@ -3382,7 +3122,7 @@ describe("TaskService", () => {
       completed.taskService,
       workspaceTurnStreamEndEvent(completed.parentId, "msg_completed", "Done")
     );
-    expect(completedRemove).toHaveBeenCalledWith("childworkspace", true);
+    expect(completedRemove).toHaveBeenCalledWith("childworkspace", true, expect.anything());
 
     const errorRemove = mock((): Promise<Result<void>> => Promise.resolve(Ok(undefined)));
     const failed = await startWorkspaceTurnForTest(rootDir, {
@@ -3396,7 +3136,7 @@ describe("TaskService", () => {
       error: "Provider failed",
       errorType: "authentication",
     });
-    expect(errorRemove).toHaveBeenCalledWith("childworkspace", true);
+    expect(errorRemove).toHaveBeenCalledWith("childworkspace", true, expect.anything());
 
     const interruptedRemove = mock((): Promise<Result<void>> => Promise.resolve(Ok(undefined)));
     const interrupted = await startWorkspaceTurnForTest(rootDir, {
@@ -3408,7 +3148,7 @@ describe("TaskService", () => {
       interrupted.taskService
     ).interruptWorkspaceTurn(interrupted.parentId, "wst_handle");
     expect(interruptResult.success).toBe(true);
-    expect(interruptedRemove).toHaveBeenCalledWith("childworkspace", true);
+    expect(interruptedRemove).toHaveBeenCalledWith("childworkspace", true, expect.anything());
   });
 
   test("markBackgroundWorkNotifyOnTerminal wakes for terminal workspace-turn records", async () => {

@@ -335,6 +335,7 @@ export const CoderModelRouting: Story = {
                 { name: "anthropic", type: "anthropic" },
                 { name: "anthropic-bedrock", type: "anthropic" },
                 { name: "openai", type: "openai" },
+                { name: "bedrock-mantle-us-west-2", type: "bedrock" },
               ],
               canonicalRoutes: { anthropic: "anthropic-bedrock", openai: "openai-removed" },
             },
@@ -350,6 +351,10 @@ export const CoderModelRouting: Story = {
     await userEvent.click(await canvas.findByRole("button", { name: /^Coder/ }));
     await canvas.findByText("Model routing");
     await canvas.findByText(/openai-removed is not a known OpenAI provider/);
+    await userEvent.click(canvas.getByRole("combobox", { name: "OpenAI Coder provider" }));
+    await within(canvasElement.ownerDocument.body).findByRole("option", {
+      name: "bedrock-mantle-us-west-2",
+    });
   },
 };
 

@@ -131,6 +131,18 @@ describe("WorkspaceService archive lifecycle hooks", () => {
     await harness.cleanup();
   });
 
+  test("archive and restore stay ordered if the clock moves backwards", async () => {
+    const previous = "2099-01-01T00:00:00.000Z";
+    await editEntry((entry) => {
+      entry.unarchivedAt = previous;
+    });
+    expect(await workspaceService.archive(workspaceId)).toEqual(Ok({ kind: "archived" }));
+    const archivedAt = Date.parse(readEntry()?.archivedAt ?? "");
+    expect(archivedAt).toBeGreaterThan(Date.parse(previous));
+    expect(await workspaceService.unarchive(workspaceId)).toEqual(Ok(undefined));
+    expect(Date.parse(readEntry()?.unarchivedAt ?? "")).toBeGreaterThan(archivedAt);
+  });
+
   test("archive refuses to hide a parent while descendant sub-agents remain active", async () => {
     const entryBefore = readEntry();
     const hasActiveDescendantAgentTasksForWorkspace = mock(() => true);
@@ -1769,6 +1781,49 @@ describe("WorkspaceService archive snapshots", () => {
     expect(stopServers).not.toHaveBeenCalled();
   });
 
+  // A sub-agent that shares its parent's checkout (isolation "none") owns no checkout: a snapshot
+  // would capture the parent's, and its unarchive would try to restore into the parent's path.
+  test("archive() of a sub-agent sharing its parent's checkout snapshots nothing, and its unarchive succeeds", async () => {
+    await saveWorkspaces(
+      harness.config,
+      projectPath,
+      [
+        {
+          ...workspaceEntry,
+          id: "ws-parent",
+          name: "ws-parent",
+        },
+        {
+          ...workspaceEntry,
+          parentWorkspaceId: "ws-parent",
+          taskIsolation: "none" as const,
+          taskStatus: "reported" as const,
+        },
+      ],
+      { worktreeArchiveBehavior: "snapshot" }
+    );
+    const snapshotService = {
+      preflightSnapshotForArchive: mock(() => Promise.resolve(Ok(undefined))),
+      captureSnapshotForArchive: mock(() => Promise.resolve(Err("should not run"))),
+      // As the real service answers a row with no snapshot.
+      restoreSnapshotAfterUnarchive: mock(() => Promise.resolve(Ok("skipped" as const))),
+      getUnsupportedUntrackedPaths: mock(() => Promise.resolve(Ok(["parent-only.txt"]))),
+    };
+    workspaceService.setWorktreeArchiveSnapshotService(snapshotService);
+
+    expect(await workspaceService.archive(workspaceId)).toEqual(Ok({ kind: "archived" }));
+    const archived = harness.config
+      .loadConfigOrDefault()
+      .projects.get(projectPath)
+      ?.workspaces.find((w) => w.id === workspaceId);
+    expect(archived?.archivedAt).toBeTruthy();
+    expect(archived?.worktreeArchiveSnapshot).toBeUndefined();
+    expect(await workspaceService.unarchive(workspaceId)).toEqual(Ok(undefined));
+
+    expect(snapshotService.getUnsupportedUntrackedPaths).not.toHaveBeenCalled();
+    expect(snapshotService.captureSnapshotForArchive).not.toHaveBeenCalled();
+  });
+
   test("archive() skips snapshot capture for multi-project workspaces", async () => {
     const captureSnapshotForArchive = mock(() => Promise.resolve(Err("should not run")));
     workspaceService.setWorktreeArchiveSnapshotService({
@@ -2193,7 +2248,14 @@ describe("WorkspaceService unarchive snapshot restore", () => {
   });
 
   test("unarchive() returns Err when snapshot restore fails", async () => {
-    const restoreSnapshotAfterUnarchive = mock(() => Promise.resolve(Err("restore failed")));
+    const generation = () =>
+      harness.config.loadConfigOrDefault().projects.get(projectPath)?.workspaces[0]
+        ?.workspaceCliGeneration;
+    let duringRestore: string | null | undefined;
+    const restoreSnapshotAfterUnarchive = mock(() => {
+      duringRestore = generation();
+      return Promise.resolve(Err("restore failed"));
+    });
     workspaceService.setWorktreeArchiveSnapshotService({
       preflightSnapshotForArchive: mock(() => Promise.resolve(Ok(undefined))),
       captureSnapshotForArchive: mock(() => Promise.resolve(Err("unused"))),
@@ -2204,6 +2266,8 @@ describe("WorkspaceService unarchive snapshot restore", () => {
     const result = await workspaceService.unarchive(workspaceId);
 
     expect(result).toEqual(Err("restore failed"));
+    expect(duringRestore).toBeString();
+    expect(generation()).toBeNull();
   });
 
   test("unarchive() keeps the restore error when the rollback write also fails (#4748)", async () => {

@@ -1,4 +1,7 @@
-import type { Dirent, Stats } from "node:fs";
+import { shellQuote } from "@/common/utils/shell";
+import { createHash, randomUUID } from "node:crypto";
+import { constants, existsSync, type Dirent, type Stats } from "node:fs";
+import { execFile } from "node:child_process";
 import * as fsPromises from "node:fs/promises";
 import * as nodePath from "node:path";
 import type {
@@ -15,12 +18,17 @@ import {
   quotePathForShell,
   BG_META_FILENAME,
   BG_EXIT_CODE_FILENAME,
+  BG_PROCESS_GROUP_FILENAME,
   BG_OUTPUT_SUBDIR,
+  backgroundOutputLogPath,
 } from "./backgroundProcessExecutor";
+import { openRecordFile, readRecordFile } from "./backgroundRecordFiles";
 import { execBuffered } from "@/node/utils/runtime/helpers";
+import { KILL_GROUP_GRACE_MS } from "@/node/runtime/backgroundCommands";
 import { Ok, Err, type Result } from "@/common/types/result";
 import assert from "@/common/utils/assert";
 import { getErrorMessage } from "@/common/utils/errors";
+import { isPlainObject } from "@/common/utils/isPlainObject";
 import { log } from "./log";
 import { AsyncMutex } from "@/node/utils/concurrency/asyncMutex";
 import { BASH_MAX_LINE_BYTES, BASH_MAX_TOTAL_BYTES } from "@/common/constants/toolLimits";
@@ -30,22 +38,31 @@ import type { BashMonitorFailedOperation } from "@/common/types/message";
 import {
   boundBashMonitorRegistryScript,
   type BashMonitorTerminalSummary,
+  type DurableWatcherSpec,
 } from "./bashMonitorRegistryStore";
-import type { BashMonitorProcessSnapshot } from "./bashMonitorWakeReconciler";
-import { isErrnoWithCode } from "@/node/utils/fs";
+import type { BashMonitorExitWake, BashMonitorProcessSnapshot } from "./bashMonitorWakeReconciler";
+import { isErrnoWithCode, realpathKeepingBackslash } from "@/node/utils/fs";
+import { processGroupGone } from "@/node/utils/processGroup";
 import { acquireProcessFileLock } from "@/node/utils/concurrency/fileLock";
 import { nodeClock, type HostClock } from "@/node/utils/hostClock";
 import type { WorkspaceBackgroundProcessBlocker } from "@/common/types/workspace";
 import {
   judgeHolder,
   parseProcessIdentity,
+  pidGone,
+  sharesPidDomain,
+  type HolderEvidence,
   type ProcessIdentity,
 } from "@/node/utils/concurrency/processLiveness";
+import { checkProcessGroup } from "@/node/utils/processGroup";
+import type { WorkspaceSessionLocator } from "@/node/config/sessionLocator";
+import { delegatedWorkField, workspaceTurnHandleField } from "@/node/config/delegatedWork";
 
 interface SpawnRecordMeta {
   pid: number;
   status: string;
   identity?: ProcessIdentity;
+  startTime?: number;
 }
 
 const DEFAULT_BACKGROUND_BASH_TAIL_BYTES = 64_000;
@@ -53,13 +70,17 @@ const MAX_BACKGROUND_BASH_TAIL_BYTES = 1_000_000;
 // Host file lock serializing background spawns per workspace across backends (#4873).
 // A regular file inside the workspace records root: record scanners only read directories.
 export const SPAWN_NAME_LOCK_FILENAME = ".spawn-name.lock";
+// The SIGTERM grace of buildKillGroupCommand, so an orphan's stop waits as a record's does.
+const ORPHAN_KILL_GRACE_MS = KILL_GROUP_GRACE_MS;
+// `ps -o etime=` has whole seconds, and a record's startTime is taken just after the spawn.
+const ORPHAN_START_TOLERANCE_MS = 5_000;
 // Held from the name probe until the new record's meta.json is written (one local spawn).
 const SPAWN_NAME_LOCK_TIMEOUT_MS = 30_000;
 // Candidate names one non-host claim exec tries in order (#5485): a name used in k earlier
 // sessions costs ceil((k + 1) / batch) exec round-trips instead of k + 1.
 const RUNTIME_SPAWN_NAME_CLAIM_BATCH = 8;
 // Empty file whose exclusive create inside a non-host record directory decides the name claim
-// (claimRuntimeSpawnDir). Record readers only look for meta.json and exit_code, so it is inert.
+// (claimRuntimeSpawnDir). Record readers only look for meta.json, exit_code and process_group, so it is inert.
 const RUNTIME_SPAWN_CLAIM_MARKER_FILENAME = ".spawn-claim";
 // Upper bound on a fail-closed cleanup() (archive, removal) waiting for pending spawns and
 // migrations, shared by both of its drains (#5477). Each wait is normally bounded by its own
@@ -67,7 +88,7 @@ const RUNTIME_SPAWN_CLAIM_MARKER_FILENAME = ".spawn-claim";
 // is not; archive and removal must then fail closed and keep the checkout instead of waiting as
 // long as that call hangs.
 const PENDING_ADMISSION_DRAIN_TIMEOUT_MS = 60_000;
-const SPAWN_REFUSED_WHILE_SEALED_ERROR =
+export const SPAWN_REFUSED_WHILE_SEALED_ERROR =
   "This workspace's background processes are being stopped (archive, removal or session cleanup); the process was not started.";
 const MONITOR_POLL_INTERVAL_MS_LOCAL = 100;
 const MONITOR_POLL_INTERVAL_MS_REMOTE = 1_000;
@@ -98,6 +119,12 @@ function parseSpawnRecordIdentity(record: unknown): Pick<SpawnRecordMeta, "ident
   return { identity: parseProcessIdentity(Object.fromEntries(Object.entries(record.identity))) };
 }
 
+function parseSpawnRecordStartTime(record: unknown): Pick<SpawnRecordMeta, "startTime"> {
+  if (typeof record !== "object" || record === null || !("startTime" in record)) return {};
+  const { startTime } = record;
+  return typeof startTime === "number" && Number.isFinite(startTime) ? { startTime } : {};
+}
+
 /**
  * Narrow a persisted meta.json spawn record to the fields the crash-orphan probe needs.
  * Records are written by this app but can be truncated by a crash mid-write; anything
@@ -110,12 +137,68 @@ export function parseSpawnRecordMeta(raw: string): SpawnRecordMeta | null {
   } catch {
     return null;
   }
+  return narrowSpawnRecordMeta(parsed);
+}
+
+function narrowSpawnRecordMeta(parsed: unknown): SpawnRecordMeta | null {
   if (typeof parsed !== "object" || parsed === null) return null;
   if (!("pid" in parsed) || !("status" in parsed)) return null;
   const { pid, status } = parsed;
   if (typeof pid !== "number" || !Number.isInteger(pid)) return null;
   if (typeof status !== "string") return null;
-  return { pid, status, ...parseSpawnRecordIdentity(parsed) };
+  return { pid, status, ...parseSpawnRecordStartTime(parsed), ...parseSpawnRecordIdentity(parsed) };
+}
+
+/** Extra fields needed to reconstruct the two historical writes, not just to probe a PID. */
+function parseMigrationExit(raw: string, id: string) {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!isPlainObject(parsed)) return null;
+  const { script, exitCode, exitTime } = parsed;
+  if (parsed.id !== id || typeof script !== "string") return null;
+  if (typeof exitCode !== "number" || typeof exitTime !== "number") return null;
+  return { script, exitCode, exitTime, meta: narrowSpawnRecordMeta(parsed) };
+}
+
+/** Only the exact output of the old exit writer can identify a damaged record's process. */
+function migrationProcess(exited: string, id: string) {
+  const record = parseMigrationExit(exited, id);
+  if (record == null) return null;
+  const { meta, script, exitCode, exitTime } = record;
+  if (meta?.status !== "exited" || meta.pid <= 1 || !meta.identity || meta.startTime == null) {
+    return null;
+  }
+  const { pid, identity, startTime } = meta;
+  const common = { id, pid, identity, script, startTime };
+  const expected = JSON.stringify({ ...common, status: "exited", exitCode, exitTime }, null, 2);
+  return expected === exited ? common : null;
+}
+
+/**
+ * Older migrations could open meta.json twice with O_TRUNC before either write. The shorter
+ * exit record then left the tail of the initial running record. Recover only that exact byte
+ * overlap, and only for a liveness probe: never trust damaged metadata for pruning or killing.
+ */
+function overlappingMigration(raw: string, id: string): HolderEvidence | null {
+  // JSON.stringify(..., null, 2) puts only the outer closing brace at column zero.
+  const end = raw.indexOf("\n}");
+  if (end < 0) return null;
+  const exited = raw.slice(0, end + 2);
+  const common = migrationProcess(exited, id);
+  if (!common) return null;
+
+  // A duplicate display name acquired a numeric suffix in the directory and id only.
+  const offset = Buffer.byteLength(exited);
+  for (const displayName of new Set([id, id.replace(/ \(\d+\)$/, "")])) {
+    const running = JSON.stringify({ ...common, status: "running", displayName }, null, 2);
+    const tail = Buffer.from(running).subarray(offset);
+    if (tail.length > 0 && tail.toString() === raw.slice(exited.length)) return common;
+  }
+  return null;
 }
 
 /**
@@ -140,6 +223,41 @@ async function recordDirIsFree(recordDir: string): Promise<boolean> {
     throw error;
   }
   return stat.isDirectory() && (await pruneOldSettledRecord(recordDir));
+}
+
+/**
+ * The name lock never reuses a host record directory in place. Bind an observed exit to
+ * that directory's lifetime, not just its reusable path or inode. Leave no receipt when
+ * the filesystem cannot identify the generation. Hash the path so no command names go
+ * into the session's append-only list and a newline in a name cannot add another entry.
+ */
+async function recordGeneration(recordPath: string): Promise<string | undefined> {
+  const stat = await fsPromises.lstat(recordPath, { bigint: true }).catch(() => undefined);
+  if (!stat?.isDirectory() || stat.ino <= 0n || stat.birthtimeNs <= 0n) return;
+  return createHash("sha256")
+    .update(`${stat.dev}:${stat.ino}:${stat.birthtimeNs}:${nodePath.normalize(recordPath)}`)
+    .digest("hex");
+}
+
+/** Whether `name` exists in a record directory, as any file type. */
+async function recordFileExists(recordPath: string, name: string): Promise<boolean> {
+  try {
+    await fsPromises.access(nodePath.join(recordPath, name));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether the process group a record's leader started (its ID is the leader's PID) still has a
+ * live process, given whether judgeHolder found the leader dead. The ID stays reserved while the
+ * group exists, so a dead leader whose PID another process now holds, or whose PID domain retired,
+ * proves the group drained.
+ */
+async function groupRuns(leader: HolderEvidence, leaderDead: boolean): Promise<boolean> {
+  if (leaderDead && (!sharesPidDomain(leader) || !pidGone(leader.pid))) return false;
+  return (await checkProcessGroup(leader.pid)?.hasLiveProcess()) === true;
 }
 
 // A settled record is pruned only once its exit marker is at least this old (#4893).
@@ -206,9 +324,13 @@ export interface BackgroundProcessMeta {
   displayName?: string;
 }
 
+/** What a caller keeps of a spawn to authorize killing its crash orphan (killOrphanRecord). */
+export type SpawnedProcess = Pick<BackgroundProcess, "pid" | "identity" | "startTime">;
+
 export interface BackgroundProcessMonitorConfig {
   filter: string;
-  pattern: RegExp;
+  /** A durable watcher's filter is an RE2 matcher (see compileWatcherFilter). */
+  pattern: RegExp | { test(line: string): boolean };
   exclude: boolean;
   maxEvents?: number;
   cooldownMs: number;
@@ -218,6 +340,7 @@ export interface BackgroundProcessMonitorConfig {
    * because after that the condition can never occur". Defaults to true when omitted.
    */
   wakeOnExit?: boolean;
+  durable?: DurableWatcherSpec;
 }
 
 export interface BackgroundProcessMonitorSnapshot {
@@ -310,6 +433,33 @@ export interface MonitorArmedPayload {
   filterExclude: boolean;
   script: string;
   createdAt: string;
+  /**
+   * Set on a bash-only exit wake (see BashMonitorExitWake), whose filter is empty. An exit wake
+   * is never armed in the registry: a restart terminates its process, and a Xum termination never
+   * wakes.
+   */
+  exitWake?: BashMonitorExitWake;
+  durable?: DurableWatcherSpec;
+  /** BackgroundProcess.delegatedWork, which the monitor's wake runs as. */
+  delegatedWork?: boolean;
+}
+
+/** A background process that wakes its workspace when it exits (see listRunningExitWakeProcesses). */
+/**
+ * Which of a workspace's exit-wake processes a caller counts: only those a stream of this
+ * delegated workspace turn spawned (BackgroundProcess.workspaceTurnHandleId). A root target is
+ * also the user's workspace, so its user's own processes are never a delegated turn's.
+ */
+export interface ExitWakeScope {
+  readonly workspaceTurnHandleId: string;
+}
+
+export interface RunningExitWakeProcess {
+  processId: string;
+  /** Process group ID; absent when Xum has none (see BashMonitorExitWake). */
+  pid?: number;
+  logPath: string;
+  startTimeMs: number;
 }
 
 /** Matched output that must survive failed monitor retirement. */
@@ -382,12 +532,76 @@ export interface BackgroundProcessMonitorState extends BackgroundProcessMonitorC
    * `stopped`, which the settlement helper re-checks after every await.
    */
   settled: boolean;
+  /**
+   * A host-local spawn's record, which its detached wrapper writes: the wrapper's process group
+   * and the exit_code file it writes before it exits. The listing reads both (pendingExitWake).
+   * An SSH or devcontainer PID names no host group, and a command moved from the foreground has
+   * its exit recorded by the exec itself, whatever ended it.
+   */
+  hostSpawnRecord?: { readonly processGroup: number; readonly exitCodePath: string };
 }
 
 /** Exclusive right to emit the single combined settlement wake for one monitor. */
 interface MonitorSettlementReservation {
   proc: BackgroundProcess;
   monitor: BackgroundProcessMonitorState;
+}
+
+/** False for an exit wake: it scans no output, so its filter and pattern are never consulted. */
+function watchesOutput(monitor: BackgroundProcessMonitorState): boolean {
+  return monitor.armMetadata.exitWake == null;
+}
+
+/**
+ * The exit wake of a process that can still wake its owner: it runs until Xum records its exit,
+ * and after that the settlement that records whether its exit wakes is still in flight (the
+ * monitor stops once it lands). None once canceled or settled.
+ */
+function pendingExitWake(proc: BackgroundProcess): BashMonitorExitWake | undefined {
+  const monitor = proc.monitor;
+  if (monitor == null || monitor.stopped) return undefined;
+  const record = monitor.hostSpawnRecord;
+  if (proc.status === "running" && record != null && wrapperDiedWithGroup(record)) return undefined;
+  return monitor.armMetadata.exitWake;
+}
+
+/**
+ * Whether a SIGKILL of a spawn's whole group also killed the wrapper that writes its exit, so
+ * its record reads running for good. The wrapper writes exit_code before it exits, and it is in
+ * its group, so a drained group left that file if the wrapper exited on its own. The group is read
+ * first: a wrapper that writes and exits between the two reads is then seen to have written.
+ */
+function wrapperDiedWithGroup(
+  record: NonNullable<BackgroundProcessMonitorState["hostSpawnRecord"]>
+) {
+  return processGroupGone(record.processGroup) && !existsSync(record.exitCodePath);
+}
+
+/** The line config of an exit wake; nothing reads it (see watchesOutput). */
+const EXIT_WAKE_MONITOR_CONFIG: BackgroundProcessMonitorConfig = {
+  filter: "",
+  pattern: /(?!)/,
+  exclude: false,
+  cooldownMs: 0,
+};
+
+/**
+ * Whether a settlement is an exit of the process's own, the only one an exit wake reports. A
+ * negative code is Xum's abort or timeout of a migrated command, "killed" is a Xum terminate, and
+ * the handle holds the signal evidence. No code range stands in for that evidence: a script can
+ * exit 200 on its own, and ssh exits 255 for an ordinary failure. A missed wake leaves the model
+ * waiting forever, so only evidence of a signal withholds one.
+ */
+async function exitedOnItsOwn(
+  terminal: MonitorTerminalStatus,
+  handle: BackgroundHandle
+): Promise<boolean> {
+  return (
+    terminal.status === "exited" &&
+    terminal.exitCode != null &&
+    terminal.exitCode >= 0 &&
+    !(await handle.exitedBySignal())
+  );
 }
 
 /**
@@ -401,6 +615,7 @@ export interface BackgroundProcess {
   identity?: ProcessIdentity;
   workspaceId: string; // Owning workspace
   outputDir: string; // Directory containing stdout.log, stderr.log, meta.json
+  recordGeneration?: string;
   script: string; // Original command
   startTime: number; // Timestamp when started
   exitCode?: number; // Undefined if still running
@@ -410,6 +625,19 @@ export interface BackgroundProcess {
   displayName?: string; // Human-readable name (e.g., "Dev Server")
   /** True if this process is being waited on (foreground mode) */
   isForeground: boolean;
+  /**
+   * Whether the stream that spawned it ran delegated work (ToolConfiguration.delegatedWork); its
+   * wakes run as that stream did. Absent when the caller did not say: its wakes then run as the
+   * workspace's row says.
+   */
+  delegatedWork?: boolean;
+  /**
+   * The delegated workspace turn whose stream spawned it (ToolConfiguration.workspaceTurnHandleId).
+   * In memory only, like the rest of this record: only a live hold of that turn reads it.
+   */
+  workspaceTurnHandleId?: string;
+  /** Its monitor reached max_events: a durable watcher ends once the last match's wake is accepted. */
+  eventLimitReached?: true;
   /** Tracks read position for incremental output retrieval */
   outputBytesRead: number;
   /**
@@ -499,6 +727,7 @@ export interface BackgroundProcessManagerEvents {
   "output:shown": [workspaceId: string, payload: OutputShownPayload];
   "monitor:match": [workspaceId: string, payload: MonitorMatchPayload];
   "monitor:armed": [workspaceId: string, payload: MonitorArmedPayload];
+  "monitor:progress": [arm: MonitorArmedPayload, matches: number, pendingOffset?: number];
   "monitor:stopped": [workspaceId: string, payload: MonitorStoppedPayload];
 }
 
@@ -664,9 +893,11 @@ function formatCappedReadNote(
 ): string {
   const filterArgs = formatFilterArgs(filter, filterExclude);
   const call =
-    toolName === "task_await"
-      ? `task_await(task_ids: ["bash:${processId}"], timeout_secs: 0${filterArgs})`
-      : `${toolName}(process_id: "${processId}", timeout_secs: 0${filterArgs})`;
+    toolName === "job_await"
+      ? `xum tool job_await --json ${shellQuote(JSON.stringify({ job_ids: [`bash:${processId}`], timeout_secs: 0, filter, filter_exclude: filterExclude }))}`
+      : toolName === "task_await"
+        ? `task_await(task_ids: ["bash:${processId}"], timeout_secs: 0${filterArgs})`
+        : `${toolName}(process_id: "${processId}", timeout_secs: 0${filterArgs})`;
   // Says how the parts join, so line-oriented output (JSONL) can be rebuilt exactly.
   const join = continuesLine ? "continues the current line" : "starts a new line";
   return (
@@ -700,6 +931,86 @@ const OUTPUT_POLL_INTERVAL_MS = 100;
 
 function sleepMs(clock: HostClock, ms: number): Promise<void> {
   return new Promise((resolve) => clock.setTimer(resolve, ms));
+}
+
+/** Seconds since `pid` started, from `ps -o etime=` ([[dd-]hh:]mm:ss); null when unreadable. */
+function processElapsedSecs(pid: number): Promise<number | null> {
+  return new Promise((resolve) => {
+    execFile("ps", ["-o", "etime=", "-p", String(pid)], { timeout: 5_000 }, (error, stdout) => {
+      const match =
+        error == null ? /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/.exec(stdout.trim()) : null;
+      if (match == null) {
+        resolve(null);
+        return;
+      }
+      const [days, hours, minutes, seconds] = match.slice(1).map((part) => Number(part ?? 0));
+      resolve(((days * 24 + hours) * 60 + minutes) * 60 + seconds);
+    });
+  });
+}
+
+/**
+ * True when the record's pid is still the process it recorded. A Linux birth was already
+ * compared by judgeHolder; without one (macOS), the pid's own start time must match the
+ * record's, or a pid reused by an unrelated process would be signaled.
+ */
+async function recordStillNamesItsProcess(meta: SpawnRecordMeta): Promise<boolean> {
+  if (meta.identity?.birth != null) return true;
+  if (meta.startTime == null) return false;
+  const elapsedSecs = await processElapsedSecs(meta.pid);
+  if (elapsedSecs == null) return false;
+  const startedAt = nodeClock.nowMs() - elapsedSecs * 1000;
+  return Math.abs(startedAt - meta.startTime) <= ORPHAN_START_TOLERANCE_MS;
+}
+
+function pendingMatchOffset(
+  monitor: BackgroundProcessMonitorState,
+  shownThroughOffset: number
+): number | undefined {
+  const lastMatch = monitor.retainedMatches[monitor.retainedMatches.length - 1];
+  // An inline read can suppress the cooldown flush. Keep its offset visible for consumption
+  // until retirement, even if persisting the read failed and there is no retained batch.
+  const shownMatch =
+    monitor.armMetadata.durable != null &&
+    monitor.matchedThroughOffset > 0 &&
+    shownThroughOffset >= monitor.matchedThroughOffset;
+  return shownMatch ? monitor.matchedThroughOffset : lastMatch?.matchedThroughOffset;
+}
+
+function reachedMaxEvents(
+  monitor: Pick<BackgroundProcessMonitorState, "maxEvents" | "matchesCount">
+): boolean {
+  return monitor.maxEvents !== undefined && monitor.matchesCount >= monitor.maxEvents;
+}
+
+/** "gone" only on ESRCH: EPERM and other errors leave the group possibly alive. */
+function signalProcessGroup(pid: number, signal: NodeJS.Signals | 0): "sent" | "gone" | "denied" {
+  try {
+    process.kill(-pid, signal);
+    return "sent";
+  } catch (error) {
+    return (error as NodeJS.ErrnoException | null)?.code === "ESRCH" ? "gone" : "denied";
+  }
+}
+
+/**
+ * SIGTERM, then SIGKILL after the grace, like buildKillGroupCommand. The wrapper runs under
+ * `set -m`, so the PID is also the process group. "settled" when the group was already gone,
+ * "unknown" when a signal was refused.
+ */
+async function killProcessGroupWithGrace(
+  pid: number,
+  clock: HostClock
+): Promise<"killed" | "settled" | "unknown"> {
+  const term = signalProcessGroup(pid, "SIGTERM");
+  if (term !== "sent") return term === "gone" ? "settled" : "unknown";
+  for (let waitedMs = 0; waitedMs < ORPHAN_KILL_GRACE_MS; waitedMs += 100) {
+    await sleepMs(clock, 100);
+    const probe = signalProcessGroup(pid, 0);
+    if (probe === "gone") return "killed";
+    if (probe === "denied") return "unknown";
+  }
+  return signalProcessGroup(pid, "SIGKILL") === "denied" ? "unknown" : "killed";
 }
 
 /** What getOutput's read collected: see readOutputWindow. */
@@ -1039,6 +1350,16 @@ function formatPollingNote(
   );
 }
 
+/** Whether `proc` is one of the workspace's processes in `scope` (ExitWakeScope); all without one. */
+function inExitWakeScope(
+  proc: BackgroundProcess,
+  workspaceId: string,
+  scope: ExitWakeScope | undefined
+): boolean {
+  if (proc.workspaceId !== workspaceId) return false;
+  return scope == null || proc.workspaceTurnHandleId === scope.workspaceTurnHandleId;
+}
+
 export class BackgroundProcessManager extends EventEmitter<BackgroundProcessManagerEvents> {
   // NOTE: This map is in-memory only. Background processes use nohup/setsid so they
   // could survive app restarts, but we kill all tracked processes on shutdown via
@@ -1093,7 +1414,8 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
   // drive it with a TestClock. The default is today's Date.now() and setTimeout().
   constructor(
     bgOutputDir: string,
-    private readonly hostClock: HostClock = nodeClock
+    private readonly hostClock: HostClock = nodeClock,
+    private readonly sessions?: WorkspaceSessionLocator
   ) {
     super();
     // Background bash status can have many concurrent subscribers (e.g. multiple workspaces).
@@ -1122,14 +1444,17 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     config: BackgroundProcessMonitorConfig,
     options: { pollIntervalMs: number; armMetadata: MonitorArmedPayload }
   ): BackgroundProcessMonitorState {
-    assert(config.filter.length > 0, "BackgroundProcessMonitorConfig requires a filter");
+    assert(
+      config.filter.length > 0 || options.armMetadata.exitWake != null,
+      "BackgroundProcessMonitorConfig requires a filter"
+    );
     assert(config.cooldownMs >= 0, "BackgroundProcessMonitorConfig cooldown must be non-negative");
     assert(options.pollIntervalMs > 0, "monitor poll interval must be positive");
     return {
       ...config,
       armMetadata: options.armMetadata,
       wakeOnExit: config.wakeOnExit ?? true,
-      matchesCount: 0,
+      matchesCount: config.durable?.matches ?? 0,
       pendingLines: [],
       droppedLines: 0,
       totalDroppedLines: 0,
@@ -1147,7 +1472,8 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
 
   getMonitorSnapshot(proc: BackgroundProcess): BackgroundProcessMonitorSnapshot | undefined {
     const monitor = proc.monitor;
-    if (!monitor) return undefined;
+    // An exit wake has no filter to show; it is not a monitor the agent armed.
+    if (!monitor || monitor.armMetadata.exitWake != null) return undefined;
 
     return {
       filter: monitor.filter,
@@ -1161,25 +1487,74 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     };
   }
 
+  // Exit wakes alone should not trigger cache warming: even a bash-only dev server
+  // can have one without an explicit monitor.
+  getActiveMonitorCount(
+    workspaceId: string,
+    purpose: "activity" | "keep-warm" = "activity"
+  ): number {
+    return this.countArmedWakes(workspaceId, purpose);
+  }
+
   /**
-   * Count running background processes whose wake-on-match monitor is still armed.
-   * Surfaced through workspace activity so the sidebar can show that a workspace is
-   * still waiting on a monitor even though no stream is active.
+   * Count running background processes whose bash-only exit wake is still armed. Only the
+   * sidebar's waiting dot reads it: Xum will wake the workspace when one exits.
    */
-  getActiveMonitorCount(workspaceId: string): number {
-    assert(workspaceId.length > 0, "getActiveMonitorCount requires a workspaceId");
+  getArmedExitWakeCount(workspaceId: string): number {
+    return this.countArmedWakes(workspaceId, "exit");
+  }
+
+  private countArmedWakes(workspaceId: string, purpose: "activity" | "keep-warm" | "exit"): number {
+    assert(workspaceId.length > 0, "countArmedWakes requires a workspaceId");
     let count = 0;
     for (const proc of this.processes.values()) {
       if (
         proc.workspaceId === workspaceId &&
         proc.status === "running" &&
         proc.monitor !== undefined &&
-        !proc.monitor.stopped
+        !proc.monitor.stopped &&
+        (proc.monitor.armMetadata.exitWake != null) === (purpose === "exit") &&
+        (purpose !== "keep-warm" || proc.monitor.armMetadata.durable?.context !== "reset")
       ) {
         count++;
       }
     }
     return count;
+  }
+
+  /**
+   * The workspace's background processes that still run with an armed exit wake: each will wake
+   * the workspace when it exits. One that exited is listed until its settlement lands, since
+   * until then nothing records whether, and with which code, it wakes. A canceled wake (a Stop)
+   * or a settled one is not listed.
+   */
+  listRunningExitWakeProcesses(
+    workspaceId: string,
+    scope?: ExitWakeScope
+  ): RunningExitWakeProcess[] {
+    const running: RunningExitWakeProcess[] = [];
+    for (const proc of this.processes.values()) {
+      const exitWake = inExitWakeScope(proc, workspaceId, scope)
+        ? pendingExitWake(proc)
+        : undefined;
+      if (exitWake == null) continue;
+      running.push({
+        processId: proc.id,
+        ...(exitWake.pid != null ? { pid: exitWake.pid } : {}),
+        logPath: exitWake.logPath,
+        startTimeMs: proc.startTime,
+      });
+    }
+    return running;
+  }
+
+  /** The IDs of the workspace's processes in `scope`, exited ones whose record remains included. */
+  listExitWakeScopeProcessIds(workspaceId: string, scope: ExitWakeScope): Set<string> {
+    const ids = new Set<string>();
+    for (const proc of this.processes.values()) {
+      if (inExitWakeScope(proc, workspaceId, scope)) ids.add(proc.id);
+    }
+    return ids;
   }
 
   private emitMonitorMatch(proc: BackgroundProcess, monitor: BackgroundProcessMonitorState): void {
@@ -1465,28 +1840,16 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     await sleepMs(this.hostClock, monitor.pollIntervalMs);
     if (monitor.stopped || this.shuttingDown) return;
 
-    // Final monitor scan: matches printed after the last poll (or sitting in the chunk the tail
-    // loop read but deliberately did not process before claiming) accumulate under settlement
-    // mode. Scan failure must not drop the wake.
-    try {
-      const finalChunkStartOffset = monitor.lastReadOffset;
-      const finalRead = await proc.handle.readOutput(finalChunkStartOffset);
-      if (monitor.stopped || this.shuttingDown) return;
-      if (finalRead.newOffset >= finalChunkStartOffset) {
-        monitor.lastReadOffset = finalRead.newOffset;
-        this.processMonitorContent(proc, finalRead.content, {
-          chunkStartOffset: finalChunkStartOffset,
-          includeIncompleteLine: true,
-        });
-      }
-    } catch (error) {
-      log.debug(
-        `BackgroundProcessManager: settlement scan for ${proc.id} failed: ${getErrorMessage(error)}`
-      );
-    }
-    // A rejected scan read skips the success-path guard above, and the wake_on_exit=false branch
-    // below has no later guard of its own — recheck here so cancellation or a mid-scan
-    // beginShutdown can never leak a pending-match emit past this point.
+    await this.scanSettlementOutput(proc, monitor);
+    // The one decision that differs for an exit wake: it owes a wake only for an exit of the
+    // process's own, so a signal or a Xum termination settles it silently. Its evidence read is
+    // the last await, so the guard below covers it too.
+    const wakeOnExit = watchesOutput(monitor)
+      ? monitor.wakeOnExit
+      : await exitedOnItsOwn(terminal, proc.handle);
+    // A rejected scan read skips scanSettlementOutput's success-path guard, and the
+    // wake_on_exit=false branch below has no later guard of its own — recheck here so cancellation
+    // or a mid-scan beginShutdown can never leak a pending-match emit past this point.
     if (monitor.stopped || this.shuttingDown) return;
 
     const pendingLines = monitor.pendingLines;
@@ -1509,14 +1872,14 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       ...(terminal.exitCode !== undefined ? { exitCode: terminal.exitCode } : {}),
       // Record time: wall clock until #7282 moves its consumers to HostClock.
       settledAt: new Date(nodeClock.nowMs()).toISOString(),
-      wakeOnExit: monitor.wakeOnExit,
+      wakeOnExit,
       terminalStatusShown: proc.terminalStatusShownToAgent,
       ...(retainedMatchedThroughOffset != null
         ? { matchedThroughOffset: retainedMatchedThroughOffset }
         : {}),
     };
 
-    if (!monitor.wakeOnExit) {
+    if (!wakeOnExit) {
       // wake_on_exit=false degrades to the legacy exit flush: matched lines only, no terminal
       // metadata.
       if (includeMatched) {
@@ -1539,6 +1902,35 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     // deleted. emitMonitorMatch no-ops under the settled latch, so flushPending=true cannot
     // produce a second, split emit here.
     this.stopMonitor(proc, true);
+  }
+
+  /**
+   * The settlement's final monitor scan: matches printed after the last poll (or sitting in the
+   * chunk the tail loop read but deliberately did not process before claiming) accumulate under
+   * settlement mode. Scan failure must not drop the wake, so it is logged, not thrown. An exit
+   * wake scans nothing.
+   */
+  private async scanSettlementOutput(
+    proc: BackgroundProcess,
+    monitor: BackgroundProcessMonitorState
+  ): Promise<void> {
+    if (!watchesOutput(monitor)) return;
+    try {
+      const finalChunkStartOffset = monitor.lastReadOffset;
+      const finalRead = await proc.handle.readOutput(finalChunkStartOffset);
+      if (monitor.stopped || this.shuttingDown) return;
+      if (finalRead.newOffset >= finalChunkStartOffset) {
+        monitor.lastReadOffset = finalRead.newOffset;
+        this.processMonitorContent(proc, finalRead.content, {
+          chunkStartOffset: finalChunkStartOffset,
+          includeIncompleteLine: true,
+        });
+      }
+    } catch (error) {
+      log.debug(
+        `BackgroundProcessManager: settlement scan for ${proc.id} failed: ${getErrorMessage(error)}`
+      );
+    }
   }
 
   private scheduleMonitorFlush(
@@ -1618,16 +2010,11 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     // so final-chunk matches beyond it must not swell the combined settlement payload or report
     // totalMatches above the configured limit (the non-settled path can never exceed the cap
     // because retirement below fires exactly at it).
-    if (
-      monitor.settled &&
-      monitor.maxEvents !== undefined &&
-      monitor.matchesCount >= monitor.maxEvents
-    ) {
-      return;
-    }
+    if (monitor.settled && reachedMaxEvents(monitor)) return;
 
     const boundedLine = this.truncateMonitorLine(line);
     monitor.matchesCount++;
+    if (reachedMaxEvents(monitor)) proc.eventLimitReached = true;
     monitor.pendingLines.push(boundedLine);
     monitor.lastLines.push(boundedLine);
     // Offsets only grow, so this advances to the end of the latest matched line. Set before any
@@ -1652,7 +2039,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
 
     this.scheduleMonitorFlush(proc, monitor);
 
-    if (monitor.maxEvents !== undefined && monitor.matchesCount >= monitor.maxEvents) {
+    if (reachedMaxEvents(monitor)) {
       // The monitor is intentionally a wake-up mechanism, not process lifecycle control.
       // max_events silences future wakes while leaving the underlying background command alive.
       this.stopMonitor(proc, true);
@@ -1660,7 +2047,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
   }
 
   private monitorMatchesLine(monitor: BackgroundProcessMonitorState, line: string): boolean {
-    monitor.pattern.lastIndex = 0;
+    if (monitor.pattern instanceof RegExp) monitor.pattern.lastIndex = 0;
     const matched = monitor.pattern.test(line);
     return monitor.exclude ? !matched : matched;
   }
@@ -1708,6 +2095,16 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       );
     }
 
+    this.scanCompleteLines(proc, monitor, completeLines, lineEndOffsets);
+  }
+
+  private scanCompleteLines(
+    proc: BackgroundProcess,
+    monitor: BackgroundProcessMonitorState,
+    completeLines: string[],
+    lineEndOffsets: number[]
+  ): void {
+    const previousMatches = monitor.matchesCount;
     for (let i = 0; i < completeLines.length; i++) {
       if (monitor.stopped) break;
       const line = this.sanitizeMonitorLine(completeLines[i]);
@@ -1715,6 +2112,28 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
         this.recordMonitorMatch(proc, line, lineEndOffsets[i]);
       }
     }
+    // One checkpoint per scan, even if a cooldown defers the wake or a read already showed it.
+    if (monitor.matchesCount !== previousMatches) this.checkpointWatcher(proc);
+  }
+
+  private checkpointShownMatch(proc: BackgroundProcess, before: number): void {
+    const matchEnd = proc.monitor?.matchedThroughOffset;
+    if (matchEnd != null && before < matchEnd && proc.shownThroughOffset >= matchEnd) {
+      this.checkpointWatcher(proc);
+    }
+  }
+
+  checkpointWatcher(proc: BackgroundProcess): void {
+    const monitor = proc.monitor;
+    if (monitor?.armMetadata.durable == null) return;
+    this.emit(
+      "monitor:progress",
+      monitor.armMetadata,
+      monitor.matchesCount,
+      proc.shownThroughOffset < monitor.matchedThroughOffset
+        ? monitor.matchedThroughOffset
+        : undefined
+    );
   }
 
   private recordMonitorProbeSuccess(
@@ -1780,6 +2199,9 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     monitor: BackgroundProcessMonitorState,
     offset: number
   ): Promise<{ content: string; newOffset: number }> {
+    // An exit wake polls only the exit: reading the output too would copy all of it over a
+    // remote runtime's transport for no match.
+    if (!watchesOutput(monitor)) return Promise.resolve({ content: "", newOffset: offset });
     const probe = proc.handle.readOutputForMonitor?.bind(proc.handle);
     return this.runMonitorProbe(
       monitor,
@@ -1846,6 +2268,25 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     });
   }
 
+  /** The tail of the legacy exit flush: the final scan (none for an exit wake), then retirement. */
+  private async flushUnclaimedExit(
+    proc: BackgroundProcess,
+    monitor: BackgroundProcessMonitorState
+  ): Promise<void> {
+    if (watchesOutput(monitor)) {
+      // stdout/stderr redirection can lag exit-code observation by a tick.
+      await sleepMs(this.hostClock, monitor.pollIntervalMs);
+      const finalChunkStartOffset = monitor.lastReadOffset;
+      const finalRead = await proc.handle.readOutput(finalChunkStartOffset);
+      monitor.lastReadOffset = finalRead.newOffset;
+      this.processMonitorContent(proc, finalRead.content, {
+        chunkStartOffset: finalChunkStartOffset,
+        includeIncompleteLine: true,
+      });
+    }
+    this.stopMonitor(proc, true);
+  }
+
   private async monitorTailLoop(processId: string): Promise<void> {
     while (true) {
       const proc = this.processes.get(processId);
@@ -1906,16 +2347,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
           // still persist (mergeable with the restart monitor-lost notice); no terminal payload.
           monitor.lastReadOffset = read.newOffset;
           this.processMonitorContent(proc, read.content, { chunkStartOffset });
-          // stdout/stderr redirection can lag exit-code observation by a tick.
-          await sleepMs(this.hostClock, monitor.pollIntervalMs);
-          const finalChunkStartOffset = monitor.lastReadOffset;
-          const finalRead = await proc.handle.readOutput(finalChunkStartOffset);
-          monitor.lastReadOffset = finalRead.newOffset;
-          this.processMonitorContent(proc, finalRead.content, {
-            chunkStartOffset: finalChunkStartOffset,
-            includeIncompleteLine: true,
-          });
-          this.stopMonitor(proc, true);
+          await this.flushUnclaimedExit(proc, monitor);
           return;
         }
 
@@ -2094,12 +2526,15 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
 
     let processId = baseId;
     let suffix = 1;
-    while (this.processes.has(processId) || this.reservedProcessIds.has(processId)) {
+    while (this.idInUse(processId)) {
       processId = `${baseId} (${suffix})`;
       suffix++;
     }
-
     return processId;
+  }
+
+  private idInUse(processId: string): boolean {
+    return this.processes.has(processId) || this.reservedProcessIds.has(processId);
   }
 
   /**
@@ -2152,7 +2587,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
         do {
           processId = `${displayName} (${suffix})`;
           suffix++;
-        } while (this.processes.has(processId) || this.reservedProcessIds.has(processId));
+        } while (this.idInUse(processId));
         this.reservedProcessIds.add(processId);
       }
     } catch (error) {
@@ -2207,10 +2642,20 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       isForeground?: boolean;
       /** Optional write-time monitor for background output. */
       monitor?: BackgroundProcessMonitorConfig;
+      /** Wake the owner when the process exits on its own (bash-only calls). */
+      exitWake?: boolean;
+      /** BackgroundProcess.delegatedWork. */
+      delegatedWork?: boolean;
+      /** BackgroundProcess.workspaceTurnHandleId. */
+      workspaceTurnHandleId?: string;
       /** Auto-terminate after this many seconds (background processes only) */
       timeoutSecs?: number;
       /** "off" only for a bash call the user approved to run outside the macOS agent sandbox. */
       sandbox?: "off";
+      sandboxReadPaths?: string[];
+      unsetHostEnv?: readonly string[];
+      /** The process exits with its process group (SpawnOptions.waitForProcessGroup). */
+      waitForProcessGroup?: boolean;
     }
   ): Promise<
     | { success: true; processId: string; outputDir: string; pid: number }
@@ -2224,7 +2669,10 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     using admission = this.admitSpawn(workspaceId);
     if (admission === null) return { success: false, error: SPAWN_REFUSED_WHILE_SEALED_ERROR };
 
-    let processId = this.generateUniqueProcessId(config.displayName);
+    // Watcher wakes put the run ID in a user-role prompt. Never derive it from agent-written text.
+    const watcher = config.monitor?.durable != null;
+    const baseId = watcher ? randomUUID() : config.displayName;
+    let processId = this.generateUniqueProcessId(baseId);
     // Reserved synchronously in the same tick each candidate is chosen (see
     // reservedProcessIds): the awaits below would otherwise let a concurrent same-name spawn
     // allocate the same directory. Released when this spawn registers or returns — the
@@ -2277,9 +2725,9 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
         ) {
           this.reservedProcessIds.delete(processId);
           do {
-            processId = `${config.displayName} (${suffix})`;
+            processId = `${baseId} (${suffix})`;
             suffix++;
-          } while (this.processes.has(processId) || this.reservedProcessIds.has(processId));
+          } while (this.idInUse(processId));
           this.reservedProcessIds.add(processId);
         }
       } catch (error) {
@@ -2300,9 +2748,9 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
         while (candidates.length < RUNTIME_SPAWN_NAME_CLAIM_BATCH) {
           let candidate: string;
           do {
-            candidate = `${config.displayName} (${suffix})`;
+            candidate = `${baseId} (${suffix})`;
             suffix++;
-          } while (this.processes.has(candidate) || this.reservedProcessIds.has(candidate));
+          } while (this.idInUse(candidate));
           this.reservedProcessIds.add(candidate);
           candidates.push(candidate);
         }
@@ -2324,9 +2772,9 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
         }
         this.reservedProcessIds.delete(processId);
         do {
-          processId = `${config.displayName} (${suffix})`;
+          processId = `${baseId} (${suffix})`;
           suffix++;
-        } while (this.processes.has(processId) || this.reservedProcessIds.has(processId));
+        } while (this.idInUse(processId));
         this.reservedProcessIds.add(processId);
       }
     }
@@ -2353,6 +2801,9 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       pathEnv: config.pathEnv,
       recordDirClaimed: !spawnRecordsAreHostLocal(runtime),
       sandbox: config.sandbox,
+      sandboxReadPaths: config.sandboxReadPaths,
+      unsetHostEnv: config.unsetHostEnv,
+      waitForProcessGroup: watcher || config.waitForProcessGroup,
     });
 
     if (!result.success) {
@@ -2384,6 +2835,8 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       handle,
       displayName: config.displayName,
       isForeground: config.isForeground ?? false,
+      ...delegatedWorkField(config.delegatedWork),
+      ...workspaceTurnHandleField(config.workspaceTurnHandleId),
       outputBytesRead: 0,
       shownThroughOffset: 0,
       terminalStatusShownToAgent: false,
@@ -2392,18 +2845,8 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       incompleteLineBuffer: "",
     };
 
-    // Write meta.json with process info
-    const meta: BackgroundProcessMeta = {
-      id: processId,
-      pid,
-      identity: proc.identity,
-      script,
-      startTime,
-      status: "running",
-      displayName: config.displayName,
-    };
     try {
-      await handle.writeMeta(JSON.stringify(meta, null, 2));
+      await this.writeInitialMeta(proc, spawnRecordsAreHostLocal(runtime));
     } catch (error) {
       // The durable spawn record is what lets crash-orphan archive gating see this process
       // after an unclean restart — a process that cannot be recorded must not run (fail
@@ -2422,7 +2865,6 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       };
     }
 
-    // Store process in map
     this.processes.set(processId, proc);
 
     this.armSpawnMonitor(proc, config, runtime);
@@ -2507,14 +2949,20 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
    * @param outputDir Directory containing output files
    * @param displayName Optional human-readable name
    */
-  registerMigratedProcess(
+  async registerMigratedProcess(
     handle: BackgroundHandle,
     processId: string,
     workspaceId: string,
     script: string,
     outputDir: string,
-    displayName?: string
-  ): void {
+    displayName?: string,
+    /**
+     * exitWake: wake the owner when the process exits on its own (bash-only calls).
+     * delegatedWork: BackgroundProcess.delegatedWork.
+     * workspaceTurnHandleId: BackgroundProcess.workspaceTurnHandleId.
+     */
+    options?: { exitWake?: boolean; delegatedWork?: boolean; workspaceTurnHandleId?: string }
+  ): Promise<void> {
     // Process start time: stored in meta.json, shown and compared with wake origins (#7282).
     const startTime = nodeClock.nowMs();
 
@@ -2530,6 +2978,8 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       handle,
       displayName,
       isForeground: false, // Now in background
+      ...delegatedWorkField(options?.delegatedWork),
+      ...workspaceTurnHandleField(options?.workspaceTurnHandleId),
       outputBytesRead: 0,
       shownThroughOffset: 0,
       terminalStatusShownToAgent: false,
@@ -2538,20 +2988,15 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       incompleteLineBuffer: "",
     };
 
-    // Store process in map
+    await this.writeInitialMeta(proc, true);
     this.processes.set(processId, proc);
 
-    // Write meta.json
-    const meta: BackgroundProcessMeta = {
-      id: processId,
-      pid: proc.pid,
-      identity: proc.identity,
-      script,
-      startTime,
-      status: "running",
-      displayName,
-    };
-    void handle.writeMeta(JSON.stringify(meta, null, 2));
+    // A migrated handle reads host-local files and an in-memory exit code, so it polls at the
+    // local cadence whatever the runtime. Its exec records the exit, a SIGKILL of the whole
+    // group included, so it needs no check of the group.
+    if (options?.exitWake === true) {
+      this.armExitWake(proc, MONITOR_POLL_INTERVAL_MS_LOCAL, { hostSpawn: false });
+    }
 
     log.debug(`Migrated process ${processId} registered for workspace ${workspaceId}`);
     this.emitChange(workspaceId);
@@ -2597,6 +3042,22 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     return ids;
   }
 
+  // Publish to the processes map only after this write. A refresh observing an immediate
+  // exit could otherwise overwrite just the start of the longer running record.
+  private async writeInitialMeta(proc: BackgroundProcess, hostLocal: boolean): Promise<void> {
+    const meta: BackgroundProcessMeta = {
+      id: proc.id,
+      pid: proc.pid,
+      identity: proc.identity,
+      script: proc.script,
+      startTime: proc.startTime,
+      status: "running",
+      displayName: proc.displayName,
+    };
+    await proc.handle.writeMeta(JSON.stringify(meta, null, 2));
+    if (this.sessions && hostLocal) proc.recordGeneration = await recordGeneration(proc.outputDir);
+  }
+
   /**
    * Write/update meta.json for a process
    */
@@ -2614,6 +3075,36 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     const metaJson = JSON.stringify(meta, null, 2);
 
     await proc.handle.writeMeta(metaJson);
+    // Keep live evidence in the shared temp root for older backends. Only an observed
+    // exit (including group drain), never a best-effort kill, earns a durable receipt.
+    // Do not recreate a removed session. A failed write just leaves review necessary.
+    if (this.sessions && proc.recordGeneration && meta.status === "exited") {
+      try {
+        const path = await this.exitReceiptsPath(proc.workspaceId);
+        await using file = await openRecordFile(
+          path,
+          constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT
+        );
+        await file.write(`${proc.recordGeneration}\n`);
+      } catch (error) {
+        log.debug(`Could not retain background exit receipt: ${getErrorMessage(error)}`);
+      }
+    }
+  }
+
+  private async exitReceiptsPath(workspaceId: string): Promise<string> {
+    assert(this.sessions, "Exit receipts need a workspace session");
+    const dir = await realpathKeepingBackslash(this.sessions.getSessionDir(workspaceId));
+    return nodePath.join(dir, "background-exits");
+  }
+
+  private async readExitReceipts(workspaceId: string): Promise<Set<string>> {
+    try {
+      const raw = await readRecordFile(await this.exitReceiptsPath(workspaceId));
+      return new Set(raw.split("\n"));
+    } catch {
+      return new Set();
+    }
   }
 
   /** Return the in-memory process without probing its runtime handle. */
@@ -2662,7 +3153,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     filter: string | undefined,
     noteToolName: string | undefined
   ): Disposable {
-    if (filter && noteToolName !== "task_await") {
+    if (filter && noteToolName !== "task_await" && noteToolName !== "job_await") {
       return { [Symbol.dispose]: () => undefined };
     }
     let resolve!: () => void;
@@ -2695,7 +3186,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       const monitor = proc.monitor;
       if (proc.workspaceId !== ownerWorkspaceId || monitor == null) continue;
       // Offsets only: the wake prompt carries no process output (see bashMonitorWakeReconciler).
-      const lastMatch = monitor.retainedMatches[monitor.retainedMatches.length - 1];
+      const throughOffset = pendingMatchOffset(monitor, proc.shownThroughOffset);
       snapshots.push({
         processId: proc.id,
         taskId: monitor.armMetadata.taskId,
@@ -2705,7 +3196,11 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
         filterExclude: monitor.exclude,
         script: boundBashMonitorRegistryScript(proc.script),
         createdAt: monitor.armMetadata.createdAt,
-        ...(lastMatch != null ? { match: { throughOffset: lastMatch.matchedThroughOffset } } : {}),
+        ...(monitor.armMetadata.exitWake != null ? { exitWake: monitor.armMetadata.exitWake } : {}),
+        ...delegatedWorkField(monitor.armMetadata.delegatedWork),
+        // From the process, never the registry row: a restarted process has none.
+        ...workspaceTurnHandleField(proc.workspaceTurnHandleId),
+        ...(throughOffset != null ? { match: { throughOffset } } : {}),
         ...(monitor.settlementDisposition != null
           ? {
               terminal: {
@@ -2723,6 +3218,8 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
             }
           : {}),
         retired: monitor.stopped,
+        durable: monitor.armMetadata.durable,
+        matchesCount: monitor.matchesCount,
       });
     }
     return snapshots;
@@ -2971,6 +3468,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       const shownThrough =
         proc.outputBytesRead - Buffer.byteLength(proc.incompleteLineBuffer, "utf8");
       proc.shownThroughOffset = Math.max(proc.shownThroughOffset, shownThrough);
+      this.checkpointShownMatch(proc, shownThroughOffsetBeforeRead);
     }
 
     log.debug(
@@ -3176,7 +3674,9 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
    * snapshot archive could remove the checkout while the surviving process still writes to it.
    * The spawn layout persists per-process meta.json plus an exit_code file written by the
    * wrapper's exit trap even when the app is gone, so orphans stay detectable: a record still
-   * marked running with no exit_code file and a live PID fails the gate closed.
+   * marked running with no exit_code file and a live PID fails the gate closed. A record with
+   * the process_group marker (BG_PROCESS_GROUP_FILENAME) also fails it while its group has a
+   * live process, with or without exit_code.
    *
    * Host filesystem only: remote (SSH/Docker) spawn records live on the remote host, and the
    * checkout-deletion hazard this guards is limited to local managed worktrees. Devcontainer
@@ -3184,7 +3684,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
    * workspace bind mount — so callers pass that root via extraRecordDirs; its PIDs are
    * container-namespace and cannot be probed from the host, so markerless records remain unknown.
    * Qualified host identity detects retired processes and PID reuse. Legacy live PIDs still block deletion.
-   * Unknown records also block automatic mutation. Only explicit removal consent can bypass that uncertainty.
+   * Unknown records also block automatic mutation. Only explicit user consent can bypass that uncertainty.
    */
   async hasOrphanedRunningBackgroundProcesses(
     workspaceId: string,
@@ -3233,7 +3733,9 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     const seen = new Set<string>();
     const blockers: WorkspaceBackgroundProcessBlocker[] = [];
     for (const root of candidates) {
-      const identity = await fsPromises.realpath(root.dir).catch(() => nodePath.resolve(root.dir));
+      const identity = await realpathKeepingBackslash(root.dir).catch(() =>
+        nodePath.resolve(root.dir)
+      );
       if (seen.has(identity)) continue;
       seen.add(identity);
       blockers.push(
@@ -3250,16 +3752,21 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
 
   private armSpawnMonitor(
     proc: BackgroundProcess,
-    config: { displayName: string; monitor?: BackgroundProcessMonitorConfig },
+    config: {
+      displayName: string;
+      monitor?: BackgroundProcessMonitorConfig;
+      exitWake?: boolean;
+    },
     runtime: Runtime
   ): void {
-    if (config.monitor && !proc.isForeground) {
-      // The fast tick is only affordable when the handle probes host-local record files with
-      // fs (see spawnProcess); devcontainer records need a docker exec per probe, so they
-      // poll at the remote cadence like SSH.
-      const pollIntervalMs = spawnRecordsAreHostLocal(runtime)
-        ? MONITOR_POLL_INTERVAL_MS_LOCAL
-        : MONITOR_POLL_INTERVAL_MS_REMOTE;
+    if (proc.isForeground) return;
+    // The fast tick is only affordable when the handle probes host-local record files with
+    // fs (see spawnProcess); devcontainer records need a docker exec per probe, so they
+    // poll at the remote cadence like SSH.
+    const pollIntervalMs = spawnRecordsAreHostLocal(runtime)
+      ? MONITOR_POLL_INTERVAL_MS_LOCAL
+      : MONITOR_POLL_INTERVAL_MS_REMOTE;
+    if (config.monitor) {
       const armMetadata: MonitorArmedPayload = {
         processId: proc.id,
         taskId: `bash:${proc.id}`,
@@ -3270,13 +3777,94 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
         script: proc.script,
         // Record time: wall clock until #7282 moves its consumers to HostClock.
         createdAt: new Date(nodeClock.nowMs()).toISOString(),
+        ...delegatedWorkField(proc.delegatedWork),
+        ...(config.monitor.durable != null
+          ? {
+              durable: {
+                ...config.monitor.durable,
+                outputDir: proc.outputDir,
+                spawned: { pid: proc.pid, identity: proc.identity, startTime: proc.startTime },
+              },
+            }
+          : {}),
       };
       proc.monitor = this.createMonitorState(config.monitor, { pollIntervalMs, armMetadata });
       this.startMonitorTail(proc);
-      // spawn() is the only place monitors are ever armed (registerMigratedProcess never
-      // sets one), so this single emit keeps the persisted armed-monitor registry complete.
+      // spawn() is the only place a filter monitor is ever armed (registerMigratedProcess arms
+      // only exit wakes, which are not persisted), so this single emit keeps the persisted
+      // armed-monitor registry complete.
       this.emit("monitor:armed", proc.workspaceId, armMetadata);
+    } else if (config.exitWake === true) {
+      // A bash call passes one or the other; a filter monitor takes precedence because it
+      // already wakes at settlement unless wake_on_exit=false said not to.
+      this.armExitWake(proc, pollIntervalMs, { hostSpawn: spawnRecordsAreHostLocal(runtime) });
     }
+  }
+
+  /**
+   * Arms a bash-only exit wake. It stays in memory: no "monitor:armed", no registry record.
+   * `hostSpawn`: a spawn whose record is host-local, written by a wrapper Xum can check here.
+   */
+  private armExitWake(
+    proc: BackgroundProcess,
+    pollIntervalMs: number,
+    options: { hostSpawn: boolean }
+  ): void {
+    const armMetadata: MonitorArmedPayload = {
+      processId: proc.id,
+      taskId: `bash:${proc.id}`,
+      workspaceId: proc.workspaceId,
+      ...(proc.displayName !== undefined ? { displayName: proc.displayName } : {}),
+      filter: EXIT_WAKE_MONITOR_CONFIG.filter,
+      filterExclude: EXIT_WAKE_MONITOR_CONFIG.exclude,
+      script: proc.script,
+      // Record time: wall clock until #7282 moves its consumers to HostClock.
+      createdAt: new Date(nodeClock.nowMs()).toISOString(),
+      ...delegatedWorkField(proc.delegatedWork),
+      exitWake: {
+        // A command moved from a remote exec records pid 0: Xum has no process group to name.
+        ...(proc.pid > 0 ? { pid: proc.pid } : {}),
+        logPath: backgroundOutputLogPath(proc.outputDir),
+      },
+    };
+    proc.monitor = this.createMonitorState(EXIT_WAKE_MONITOR_CONFIG, {
+      pollIntervalMs,
+      armMetadata,
+    });
+    if (options.hostSpawn && proc.pid > 0) {
+      proc.monitor.hostSpawnRecord = {
+        processGroup: proc.pid,
+        exitCodePath: nodePath.join(proc.outputDir, BG_EXIT_CODE_FILENAME),
+      };
+    }
+    this.startMonitorTail(proc);
+  }
+
+  /**
+   * A user Stop ends this exit wake for good: the process keeps running and never wakes its
+   * owner, even if it already exited and its wake is still undelivered. `createdAt` names the
+   * generation the Stop saw, so a newer process under the same ID keeps its wake.
+   */
+  cancelExitWake(processId: string, createdAt: string): void {
+    const proc = this.processes.get(processId);
+    const monitor = proc?.monitor;
+    if (proc == null || monitor == null || watchesOutput(monitor)) return;
+    if (monitor.armMetadata.createdAt !== createdAt) return;
+    this.cancelMonitor(proc);
+  }
+
+  // Temp cleaners unlink the files but leave a newly modified directory. Only an exact
+  // receipt for an empty host directory can clear it, never partial or live evidence.
+  private emptyRecordExitProbe(workspaceId: string, hostLocal: boolean) {
+    let exits: Set<string> | undefined;
+    return async (recordPath: string): Promise<boolean> => {
+      if (!this.sessions || !hostLocal) return false;
+      exits ??= await this.readExitReceipts(workspaceId);
+      if (exits.size === 0) return false;
+      const key = await recordGeneration(recordPath);
+      if (!key || !exits.has(key)) return false;
+      return (await fsPromises.readdir(recordPath).catch(() => undefined))?.length === 0;
+    };
   }
 
   private async recordRootBlockers(
@@ -3304,6 +3892,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     const trackedNames = new Set(tracked.map((proc) => proc.id));
     const trackedPids = new Set(tracked.map((proc) => proc.pid));
     const blockers: WorkspaceBackgroundProcessBlocker[] = [];
+    const verifiedExit = this.emptyRecordExitProbe(workspaceId, pidsAreHostNamespace);
     for (const entry of entries.filter((entry) => entry.isDirectory())) {
       if (skipTrackedNames && trackedNames.has(entry.name)) continue;
       const recordPath = nodePath.join(workspaceDir, entry.name);
@@ -3312,8 +3901,9 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
         pidsAreHostNamespace,
         trackedPids
       );
-      if (activity != null)
-        blockers.push({ workspaceId, processId: entry.name, recordPath, ...activity });
+      if (activity == null) continue;
+      if (activity.state === "unknown" && (await verifiedExit(recordPath))) continue;
+      blockers.push({ workspaceId, processId: entry.name, recordPath, ...activity });
     }
     return blockers;
   }
@@ -3323,21 +3913,21 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     pidsAreHostNamespace: boolean,
     trackedPids: ReadonlySet<number>
   ): Promise<Pick<WorkspaceBackgroundProcessBlocker, "state" | "reason"> | undefined> {
-    try {
-      await fsPromises.access(nodePath.join(recordPath, BG_EXIT_CODE_FILENAME));
+    // Only an exit marker or process death proves settlement after a crash. The wrapper of a
+    // record that exits with its group writes exit_code when the script ends, while what the
+    // script started runs on.
+    const hasExit = await recordFileExists(recordPath, BG_EXIT_CODE_FILENAME);
+    if (hasExit && !(await recordFileExists(recordPath, BG_PROCESS_GROUP_FILENAME))) {
       return undefined;
-    } catch {
-      // Only an exit marker or process death proves settlement after a crash.
     }
     // Empty directories can also belong to a migration that crashes before its first write.
-    const meta = await fsPromises
+    const raw = await fsPromises
       .readFile(nodePath.join(recordPath, BG_META_FILENAME), "utf-8")
-      .then(parseSpawnRecordMeta, () => null);
-    if (meta == null)
-      return {
-        state: "unknown",
-        reason: "Process metadata or exit information is missing or unreadable.",
-      };
+      .catch(() => "");
+    const meta = parseSpawnRecordMeta(raw);
+    if (meta == null) {
+      return this.inspectDamagedRecord(recordPath, raw, hasExit && pidsAreHostNamespace);
+    }
     if (["exited", "killed", "failed"].includes(meta.status)) return undefined;
     if (meta.status !== "running")
       return { state: "unknown", reason: "The process status is invalid." };
@@ -3346,18 +3936,81 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     if (meta.pid <= 1)
       return { state: "unknown", reason: "The process has no recorded operating-system PID." };
     if (trackedPids.has(meta.pid)) return undefined;
-    return this.inspectOrphanPid(meta);
+    return this.inspectOrphanPid(meta, recordPath);
   }
 
-  private inspectOrphanPid(
-    meta: SpawnRecordMeta
-  ): Pick<WorkspaceBackgroundProcessBlocker, "state" | "reason"> | undefined {
+  /**
+   * Kill a crash orphan. After a crash no handle exists, so terminate() cannot reach the process,
+   * and a restarted durable watcher would run beside its old copy. `spawned` is the pid and
+   * identity the caller kept from the spawn where sandboxed commands cannot write: the spawn
+   * record under outputDir can be rewritten by them, so it never names the process to signal.
+   * Signals only when that identity proves the process still runs; "unknown" means it cannot be
+   * proved, and nothing is signaled, or the OS refused a signal.
+   */
+  async killOrphanRecord(
+    processId: string,
+    outputDir: string,
+    spawned: SpawnedProcess
+  ): Promise<"tracked" | "settled" | "killed" | "unknown"> {
+    assert(nodePath.isAbsolute(outputDir), "killOrphanRecord requires an absolute outputDir");
+    // Ids start over with each manager: after a restart another workspace's run can hold this one.
+    if (this.processes.get(processId)?.outputDir === outputDir) return "tracked";
+    const orphan = await this.provenOrphan(spawned);
+    if (typeof orphan === "string") return orphan;
+    return await killProcessGroupWithGrace(orphan.pid, this.hostClock);
+  }
+
+  /** The running process a spawn's identity proves, or why it proves none. */
+  private async provenOrphan(
+    spawned: SpawnedProcess
+  ): Promise<SpawnRecordMeta | "settled" | "unknown"> {
+    // A spawn without an identity cannot tell its process from one that reused the pid.
+    if (spawned.identity == null) return "unknown";
+    const orphan: SpawnRecordMeta = { ...spawned, status: "running" };
     // Orphan records have no live owner token here, even when a restarted backend reuses their PID.
-    const verdict = judgeHolder({ pid: meta.pid, identity: meta.identity }, false);
+    const verdict = judgeHolder({ pid: orphan.pid, identity: orphan.identity }, false);
+    // A gone leader can leave group members running. Nothing proves they are the spawn's (the pid,
+    // and so the group ID, may have been reused), so they are not signaled.
+    if (verdict.dead) return (await groupRuns(orphan, verdict.dead)) ? "unknown" : "settled";
+    if (verdict.running !== true) return "unknown";
+    return (await recordStillNamesItsProcess(orphan)) ? orphan : "unknown";
+  }
+
+  private async inspectDamagedRecord(
+    recordPath: string,
+    raw: string,
+    hasHostGroupExit: boolean
+  ): Promise<Pick<WorkspaceBackgroundProcessBlocker, "state" | "reason"> | undefined> {
+    if (hasHostGroupExit) {
+      const recovered = overlappingMigration(raw, nodePath.basename(recordPath));
+      // Even a complete exit record is not proof that a surviving child has stopped.
+      if (recovered != null) return this.inspectOrphanPid(recovered, recordPath);
+    }
+    return {
+      state: "unknown",
+      reason: "Process metadata or exit information is missing or unreadable.",
+    };
+  }
+
+  private async inspectOrphanPid(
+    holder: HolderEvidence,
+    recordPath: string
+  ): Promise<Pick<WorkspaceBackgroundProcessBlocker, "state" | "reason"> | undefined> {
+    // Orphan records have no live owner token here, even when a restarted backend reuses their PID.
+    const verdict = judgeHolder(holder, false);
+    // Only the group shows whether a record that exits with it runs: its leader can exit first,
+    // or stay a zombie that no init reaps (the official Docker image) after the group drained.
+    if (verdict.dead || verdict.running === true) {
+      if (await recordFileExists(recordPath, BG_PROCESS_GROUP_FILENAME)) {
+        return (await groupRuns(holder, verdict.dead))
+          ? { state: "running", reason: `Process group ${holder.pid} still has a running process.` }
+          : undefined;
+      }
+    }
     if (verdict.dead) return undefined;
     return {
       state: verdict.running ? "running" : "unknown",
-      reason: `Operating-system process ${meta.pid}: ${verdict.why}.`,
+      reason: `Operating-system process ${holder.pid}: ${verdict.why}.`,
     };
   }
 
@@ -3736,6 +4389,11 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
        * up on could register afterwards with no cleanup left to stop it.
        */
       failClosedAfterDrainTimeout?: boolean;
+      /**
+       * Session disposal: a durable watcher's run belongs to Xum, not to the session, and must
+       * survive it (startup recovery disposes a temporary session right after watchers restart).
+       */
+      keepWatcherRuns?: boolean;
     }
   ): Promise<void> {
     log.debug(`BackgroundProcessManager.cleanup(${workspaceId}) called`);
@@ -3751,8 +4409,9 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     // A migrating command registers in `processes` once its migration settles (#4805), an
     // admitted spawn once its child runs (B2).
     await this.drainPendingAdmissions(workspaceId, drainDeadline);
+    const keep = options?.keepWatcherRuns === true;
     const matching = Array.from(this.processes.values()).filter(
-      (p) => p.workspaceId === workspaceId
+      (p) => p.workspaceId === workspaceId && !(keep && p.monitor?.armMetadata.durable != null)
     );
 
     // Terminate all running processes

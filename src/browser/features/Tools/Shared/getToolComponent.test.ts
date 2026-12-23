@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
 
+import { buildDisplayedMessagesForMessage } from "@/browser/utils/messages/displayedMessageBuilder";
+import { createMuxMessage } from "@/common/types/message";
+
 import { AgentReportToolCall } from "../AgentReportToolCall";
 import { GenericToolCall } from "../GenericToolCall";
 import { GoogleSearchToolCall } from "../GoogleSearchToolCall";
@@ -7,7 +10,7 @@ import { ToolSearchToolCall } from "../ToolSearchToolCall";
 import { WorkspaceLifecycleToolCall } from "../WorkspaceLifecycleToolCall";
 import { WorkflowRunToolCall } from "../WorkflowRunToolCall";
 import { getToolComponent } from "./getToolComponent";
-import { BashToolCall } from "../BashToolCall";
+import { StoredBashToolCall } from "../BashToolCall";
 import { TOOL_PAYLOAD_DEPTH_REJECTION } from "@/common/utils/tools/toolPayloadDepth";
 
 describe("getToolComponent", () => {
@@ -15,7 +18,9 @@ describe("getToolComponent", () => {
     // Tool-specific cards assume object results; the placeholder string would make them throw.
     const args = { script: "cat huge.json", timeout_secs: 60, display_name: "Dump" };
     expect(getToolComponent("bash", args, TOOL_PAYLOAD_DEPTH_REJECTION)).toBe(GenericToolCall);
-    expect(getToolComponent("bash", args, { success: true, output: "ok" })).toBe(BashToolCall);
+    expect(getToolComponent("bash", args, { success: true, output: "ok" })).toBe(
+      StoredBashToolCall
+    );
   });
 
   test("routes bash args that omit timeout_secs to the real card", () => {
@@ -23,8 +28,25 @@ describe("getToolComponent", () => {
     // without it validate and the row keeps its dedicated card. They used to fail the
     // required field and lose the card, which only showed up in the ui lane.
     expect(getToolComponent("bash", { script: "ls" }, { success: true, output: "" })).toBe(
-      BashToolCall
+      StoredBashToolCall
     );
+  });
+
+  test("routes every stored bash input shape to the bash card, and nothing else", () => {
+    const ok = { success: true, output: "" };
+    for (const args of [
+      // bash-only, including a one-word command the flat alias check rejects
+      { command: "ls", description: "List files", async_after_ms: 0 },
+      { command: "make test", description: "Run tests" },
+      // Anthropic-native
+      { command: "pwd" },
+      { restart: true },
+    ]) {
+      expect(getToolComponent("bash", args, ok)).toBe(StoredBashToolCall);
+    }
+    for (const args of [{}, { description: "no command" }, { restart: false }, "ls"]) {
+      expect(getToolComponent("bash", args, ok)).toBe(GenericToolCall);
+    }
   });
 
   test("falls back to generic rendering for removed or unknown tools", () => {
@@ -38,6 +60,70 @@ describe("getToolComponent", () => {
       expect(getToolComponent("advisor", args, { advice: "Keep the change small" })).toBe(
         GenericToolCall
       );
+    }
+  });
+
+  test("renders saved calls of the removed RLM and family messaging tools generically", () => {
+    // Old transcripts keep these calls; their tools and schemas are gone.
+    const saved = [
+      ["task_message_parent", { message: "Found it" }, { status: "sent" }],
+      ["task_message_sibling", { task_id: "ws-sibling", message: "Take the parser" }, undefined],
+      ["refinement_rollback", { refinementId: "ref-1" }, { success: true }],
+    ] as const;
+    for (const [toolName, args, result] of saved) {
+      expect(getToolComponent(toolName, args, result)).toBe(GenericToolCall);
+    }
+  });
+
+  test("renders saved code_execution calls generically, with or without their nested calls", () => {
+    // Programmatic tool calling is removed: its renderer and schema are gone, but old
+    // transcripts keep its calls, streamed nested calls and compact toolCalls records included.
+    const message = createMuxMessage("m1", "assistant", "", undefined, [
+      {
+        type: "dynamic-tool",
+        toolCallId: "streamed",
+        toolName: "code_execution",
+        state: "output-available",
+        input: { code: "return await xum.file_read({ path: 'a.txt' });" },
+        output: { success: true, result: "a", toolCalls: [], consoleOutput: [], duration_ms: 4 },
+        nestedCalls: [
+          {
+            toolCallId: "streamed-nested",
+            toolName: "file_read",
+            input: { path: "a.txt" },
+            output: { success: true, content: "a" },
+            state: "output-available",
+          },
+        ],
+      },
+      {
+        type: "dynamic-tool",
+        toolCallId: "compact",
+        toolName: "code_execution",
+        state: "output-available",
+        input: { code: "await xum.bash({ script: 'false' });" },
+        output: {
+          success: false,
+          error: "bash failed",
+          toolCalls: [{ toolName: "bash", args: { script: "false" }, ok: false, duration_ms: 1 }],
+        },
+      },
+      {
+        type: "dynamic-tool",
+        toolCallId: "interrupted",
+        toolName: "code_execution",
+        state: "input-available",
+        input: { code: "while (true) {}" },
+      },
+    ]);
+    const rows = buildDisplayedMessagesForMessage({
+      message,
+      hasActiveStream: false,
+      isContextBoundaryMessage: () => false,
+    }).filter((row) => row.type === "tool");
+    expect(rows.map((row) => row.toolCallId)).toEqual(["streamed", "compact", "interrupted"]);
+    for (const row of rows) {
+      expect(getToolComponent(row.toolName, row.args, row.result)).toBe(GenericToolCall);
     }
   });
 

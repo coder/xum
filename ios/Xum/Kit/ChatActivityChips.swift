@@ -5,7 +5,7 @@ import Foundation
 
 /// The chips in line order (chatActivityPanels.ts CHAT_ACTIVITY_ORDER); overflow hides from the end.
 enum ActivityChipKind: Int, CaseIterable, Hashable, Identifiable, Sendable {
-    case todo, subAgents, bashes, instructions
+    case todo, subAgents, bashes, watchers, instructions
     var id: Int { rawValue }
 }
 
@@ -67,7 +67,8 @@ struct SubAgentTray: Equatable {
         self.activity = activity
         var children: [String: [Workspace]] = [:]
         for w in workspaces {
-            guard let p = w.parentWorkspaceId, !w.isArchived, !w.isSideChat else { continue }
+            // What it created: sub-agents and task(kind: "workspace") targets (`treeParentId`).
+            guard let p = w.treeParentId, !w.isArchived, !w.isSideChat else { continue }
             children[p, default: []].append(w)
         }
         var groupIndex: [String: Int] = [:]
@@ -112,7 +113,10 @@ struct SubAgentTray: Equatable {
     }
 
     func status(_ w: Workspace) -> SubAgentStatus {
-        SubAgentStatus(w, monitoring: (activity[w.id]?.activeBashMonitorCount ?? 0) > 0)
+        let a = activity[w.id]
+        return SubAgentStatus(w, monitoring: (a?.activeBashMonitorCount ?? 0) > 0,
+                              waiting: (a?.activeBashExitWakeCount ?? 0) > 0 && a?.isLiveActive != true,
+                              live: a?.isLiveActive == true)
     }
 
     var activeCount: Int { subAgents.filter { isActive($0.workspace) }.count }
@@ -163,9 +167,12 @@ struct SubAgentTray: Equatable {
 
 /// getSubAgentStatusPresentation.
 enum SubAgentStatus: Equatable {
-    case queued, starting, running, finishing, completed, interrupted, failed, inactive, monitoring
+    case queued, starting, running, finishing, completed, interrupted, failed, inactive, monitoring, waiting
 
-    init(_ w: Workspace, monitoring: Bool) {
+    /// `waiting`: no live turn, and a bash-only job of the row's own wakes it when it exits.
+    /// `live`: the row has a live turn, which a row without task status (a created workspace) shows
+    /// as running.
+    init(_ w: Workspace, monitoring: Bool, waiting: Bool = false, live: Bool = false) {
         let settled: SubAgentStatus
         if let exec = w.raw["taskExecutionStatus"]?.string {
             switch exec {
@@ -180,7 +187,17 @@ enum SubAgentStatus: Equatable {
             settled = Self.fromTask(w)
         }
         // A settled row whose monitor is armed agrees with the active count.
-        self = monitoring && (settled == .completed || settled == .inactive) ? .monitoring : settled
+        let isSettled = settled == .completed || settled == .inactive
+        if monitoring && isSettled {
+            self = .monitoring
+        } else if waiting && (isSettled || settled == .running) {
+            self = .waiting
+        } else if settled == .inactive && live {
+            // A created workspace's delegated turns live in its creator's handle records.
+            self = .running
+        } else {
+            self = settled
+        }
     }
 
     private static func fromTask(_ w: Workspace) -> SubAgentStatus {
@@ -206,6 +223,7 @@ enum SubAgentStatus: Equatable {
         case .failed: "Failed"
         case .inactive: "Inactive"
         case .monitoring: "Monitoring"
+        case .waiting: "Waiting"
         }
     }
 
@@ -346,6 +364,86 @@ struct BashOutputBuffer: Equatable {
         }
         nextOffset = data["nextOffset"]?.double.map(Int.init) ?? nextOffset ?? 0
         status = data["status"]?.string ?? status
+    }
+}
+
+// MARK: - Watchers (WatchersList)
+
+/// One durable watcher (WatcherListItem): a bash monitor Xum keeps running across restarts.
+struct Watcher: Hashable, Identifiable, Sendable {
+    /// What `workspace.watchers.stop` takes.
+    var name: String
+    var running: Bool
+    var stopping: Bool
+    /// Failed runs in a row; above zero the watcher backs off.
+    var failures: Int
+    var nextRunAt: Date?
+    var expiresAt: Date?
+
+    var id: String { name }
+
+    init?(json: JSONValue) {
+        guard let name = json["name"]?.string else { return nil }
+        self.name = name
+        running = json["running"]?.bool ?? false
+        stopping = json["stopping"]?.bool ?? false
+        failures = Int(json["failures"]?.double ?? 0)
+        nextRunAt = json["nextRunAt"]?.string.flatMap(XumTimestamp.parse)
+        expiresAt = json["expiresAt"]?.string.flatMap(XumTimestamp.parse)
+    }
+
+    var badge: WatcherBadge {
+        if stopping { return .stopping }
+        if running { return .running }
+        return failures > 0 ? .backoff : .waiting
+    }
+
+    /// formatWatcherDetail: "next run in 4m · failed 2 times · expires in 6h".
+    func detail(now: Date) -> String {
+        if stopping { return "Cleanup pending" }
+        func until(_ date: Date) -> String { Watchers.until(ms: max(0, date.timeIntervalSince(now) * 1000)) }
+        var parts: [String] = []
+        if let nextRunAt, !running {
+            parts.append(nextRunAt <= now ? "next run due now" : "next run in \(until(nextRunAt))")
+        }
+        if failures > 0 { parts.append("failed \(Watchers.plural(failures, "time"))") }
+        parts.append(expiresAt.map { "expires in \(until($0))" } ?? "no expiry")
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// watcherBadge: a live run wins over past failures; Backoff is a watcher waiting to retry.
+enum WatcherBadge: Equatable, Sendable {
+    case backoff, running, stopping, waiting
+
+    var label: String {
+        switch self {
+        case .backoff: "Backoff"
+        case .running: "Running"
+        case .stopping: "Stopping"
+        case .waiting: "Waiting"
+        }
+    }
+}
+
+enum Watchers {
+    static let panelMeta = "Xum keeps these running across restarts."
+
+    static func chipLabel(_ count: Int) -> String { plural(count, "watcher") }
+
+    static func plural(_ count: Int, _ noun: String) -> String { "\(count) \(noun)\(count == 1 ? "" : "s")" }
+
+    /// untilFromNow: two days or more in days (7d), else span.
+    static func until(ms: Double) -> String {
+        ms >= 2 * 86_400_000 ? "\(Int((ms / 86_400_000).rounded(.down)))d" : span(ms: ms)
+    }
+
+    /// formatDuration's coarse style: 42ms, 5s, 2m, 1h.
+    static func span(ms: Double) -> String {
+        if ms < 1000 { return "\(Int(ms.rounded()))ms" }
+        if ms < 60_000 { return "\(Int((ms / 1000).rounded()))s" }
+        if ms < 3_600_000 { return "\(Int((ms / 60_000).rounded()))m" }
+        return "\(Int((ms / 3_600_000).rounded()))h"
     }
 }
 

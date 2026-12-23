@@ -67,7 +67,7 @@ struct ReasoningModesProRowTests {
         for model in [" openai:gpt-6.1-sol ", "openai:gpt-6.1-sol", "openai:gpt-6-astra"] {
             #expect(ReasoningModes.cyberAccessProgram(model, routing: routing()) == "daybreak_blue")
         }
-        for model in ["gpt", "sol", "astra", "openai:gpt-6.2-sol", "openai:gpt-6.2-astra", "gpt-6-astra", "openai:gpt",
+        for model in ["gpt", "sol", "astra", "openai:gpt-6.2-sol", "openai:gpt-6.2-astra", "openai:gpt-6.3-astra", "gpt-6-astra", "openai:gpt",
                       "openai:gpt-6.1-sol-2026-09-29", "luna", "openai:gpt-6-luna", "openai:gpt-6-sol",
                       "anthropic:claude-opus-5-5", "openrouter:openai/gpt-6.1-sol", "coder:openai/gpt-6.1-sol", "team:gpt-6.1-sol"] {
             #expect(ReasoningModes.cyberAccessProgram(model, routing: routing()) == nil, "\(model)")
@@ -174,7 +174,7 @@ struct ReasoningModesProRowTests {
         #expect(ModelIdentity.normalizeToCanonical("coder:prod/gpt-6.2-sol") == "coder:prod/gpt-6.2-sol")
         #expect(ModelIdentity.normalizeToCanonical("bedrock:anthropic.claude-opus-5-5") == "anthropic:claude-opus-5-5")
         #expect(ModelIdentity.normalizeToCanonical("github-copilot:gpt-6.2-sol") == "github-copilot:gpt-6.2-sol")
-        #expect(ModelIdentity.normalizeModelInput(" sonnet ") == "anthropic:claude-sonnet-5-5")
+        #expect(ModelIdentity.normalizeModelInput(" sonnet ") == "anthropic:claude-sonnet-5-6")
         #expect(ModelIdentity.normalizeModelInput("openrouter:openai/gpt-6.2-sol") == "openrouter:openai/gpt-6.2-sol")
         #expect(ModelIdentity.normalizeModelInput("nonsense") == nil)
         #expect(ModelIdentity.normalizeModelInput("ollama::x") == nil)
@@ -190,7 +190,7 @@ struct ReasoningModesProRowTests {
         #expect(AgentDefaults.effectiveModel(defaults, agentId: "child", agent: agent, bases: ["child": "base"], defaultModel: "x:y")
                 == "anthropic:claude-haiku-5-5")
         agent.definitionModel = "opus"
-        #expect(AgentDefaults.effectiveModel(defaults, agentId: "child", agent: agent, bases: [:], defaultModel: "x:y") == "anthropic:claude-opus-5-5")
+        #expect(AgentDefaults.effectiveModel(defaults, agentId: "child", agent: agent, bases: [:], defaultModel: "x:y") == "anthropic:claude-opus-5-6")
         // Layers rank the target definition, then each base's Settings, then its definition.
         agent.aiLayers = .init(targetModel: nil, ancestors: [.init(agentId: "base", model: "luna"), .init(agentId: "exec", model: nil)])
         #expect(AgentDefaults.effectiveModel(defaults, agentId: "child", agent: agent, bases: [:], defaultModel: "x:y") == "anthropic:claude-haiku-5-5")

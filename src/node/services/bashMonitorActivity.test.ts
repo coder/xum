@@ -5,10 +5,13 @@ import { BashMonitorActivity } from "@/node/services/bashMonitorActivity";
 const SNAPSHOT = { recency: 1, streaming: false } as unknown as WorkspaceActivitySnapshot;
 
 function createActivity() {
-  const state = { count: 0, failSnapshot: false };
+  const state = { count: 0, exitWakes: 0, failSnapshot: false };
   const emits: Array<{ workspaceId: string; count: number }> = [];
   const activity = new BashMonitorActivity({
-    getActiveBashMonitorCount: () => state.count,
+    getBashWakeCounts: () => ({
+      activeBashMonitorCount: state.count,
+      activeBashExitWakeCount: state.exitWakes,
+    }),
     // Like ExtensionMetadataService: a failed sidecar reconcile throws only in strict mode.
     getSnapshot: (_workspaceId, options) => {
       if (!state.failSnapshot) return Promise.resolve(SNAPSHOT);
@@ -99,6 +102,34 @@ describe("BashMonitorActivity", () => {
     activity.onProcessChange("ws");
     await settle();
     expect(emits).toEqual([{ workspaceId: "ws", count: 2 }]);
+  });
+
+  // A bash-only exit wake replacing an armed monitor keeps the total, and a second exit wake
+  // keeps the monitor count; the sidebar must still see each change.
+  test("re-emits when either count changes, even if the other or the total holds", async () => {
+    const { activity, state, emits } = createActivity();
+    for (const [monitors, exitWakes] of [
+      [1, 0],
+      [0, 1],
+      [0, 2],
+    ] as const) {
+      state.count = monitors;
+      state.exitWakes = exitWakes;
+      activity.onProcessChange("ws");
+      await settle();
+    }
+    expect(emits).toEqual([
+      { workspaceId: "ws", count: 1 },
+      { workspaceId: "ws", count: 0 },
+      { workspaceId: "ws", count: 0 },
+    ]);
+  });
+
+  test("an exit wake alone marks the workspace seen", () => {
+    const { activity, state } = createActivity();
+    state.exitWakes = 1;
+    activity.onProcessChange("ws");
+    expect(activity.hasSeen("ws")).toBe(true);
   });
 
   test("a workspace counts as seen once any armed monitor was observed", async () => {

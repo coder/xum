@@ -1,8 +1,8 @@
 /**
  * A refused or lost chat request hands its capture back while a refresh of that capture is
- * underway. The keep-warm oracle drives this while the refresh is on the wire; these two cases it
- * cannot reach, because its driver answers a chat request at the instant it starts and the wake
- * lookup at once. In Xum a request is out for seconds, and the lookup awaits TaskService.
+ * underway. promptCacheKeepWarm.tear.test.ts drives this while the refresh is on the wire; these
+ * two cases it cannot reach, because its driver answers a chat request at the instant it starts and
+ * the wake lookup at once. In Xum a request is out for seconds, and the lookup awaits TaskService.
  */
 import { describe, expect, test } from "bun:test";
 import type { HostClock } from "@/node/utils/hostClock";

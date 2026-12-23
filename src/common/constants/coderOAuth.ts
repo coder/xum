@@ -285,7 +285,7 @@ export function resolveCoderGatewayProvider(
 
 /**
  * Canonical providers whose native models (anthropic:<model>, ...) the user
- * can map to a same-type AI Gateway instance via `coder.canonicalRoutes`.
+ * can map to a compatible AI Gateway instance via `coder.canonicalRoutes`.
  */
 export const CODER_CANONICAL_ROUTE_ORIGINS = ["anthropic", "openai", "google"] as const;
 export type CoderCanonicalRouteOrigin = (typeof CODER_CANONICAL_ROUTE_ORIGINS)[number];
@@ -309,10 +309,17 @@ export function parseCoderCanonicalRoutes(value: unknown): CoderCanonicalRoutes 
   return routes;
 }
 
+export function canRouteCoderOrigin(
+  origin: CoderCanonicalRouteOrigin,
+  instance: CoderGatewayProvider
+): boolean {
+  return instance.type === origin || (origin === "openai" && instance.type === "bedrock");
+}
+
 /**
  * The AI Gateway instance serving a canonical origin when routing picks
  * Coder, or null when the origin is not routable through Coder.
- * A mapping is honored only for a KNOWN instance whose type equals the origin:
+ * A mapping is honored only for a known, compatible instance:
  * falling back to the default-named instance would silently send traffic to
  * an upstream the user moved away from, and a guessed type would speak the
  * wrong wire. Without a mapping, anthropic/openai keep the default-named
@@ -323,13 +330,13 @@ export function resolveCoderCanonicalRouteInstance(
   coderConfig:
     | { canonicalRoutes?: unknown; discoveredProviders?: unknown; additionalProviders?: unknown }
     | undefined
-): string | null {
+): CoderGatewayProvider | null {
   if (!isCoderCanonicalRouteOrigin(origin)) {
     return null;
   }
   const mapped = parseCoderCanonicalRoutes(coderConfig?.canonicalRoutes)[origin];
   if (mapped == null) {
-    return origin === "google" ? null : origin;
+    return origin === "google" ? null : { name: origin, type: origin };
   }
   const provider =
     parseCoderGatewayProviders(coderConfig?.additionalProviders).find(
@@ -338,7 +345,7 @@ export function resolveCoderCanonicalRouteInstance(
     parseCoderGatewayProviders(coderConfig?.discoveredProviders).find(
       (entry) => entry.name === mapped
     );
-  return provider?.type === origin ? provider.name : null;
+  return provider && canRouteCoderOrigin(origin, provider) ? provider : null;
 }
 
 /**

@@ -7,7 +7,6 @@ import {
   neutralizeAgentEnvelopeLookalikesAcross,
   neutralizeAgentEnvelopeLookalikesInOwnText,
   type AgentEnvelopeLookalikeSource,
-  type AgentMessageEnvelope,
 } from "@/common/utils/agentMessageEnvelope";
 import { parseSubagentReportEnvelope } from "@/common/utils/subagentReportEnvelope";
 import {
@@ -219,11 +218,20 @@ export function replayAgentMessagePayloadsAsToolResults(messages: MuxMessage[]):
 }
 
 /** The delivery an authentic payload row carries; null for every other row. */
-function readAgentMessageDelivery(msg: MuxMessage): AgentMessageEnvelope | null {
+function readAgentMessageDelivery(msg: MuxMessage) {
   const peer = getAuthenticAgentPeerPayload(msg);
-  if (peer != null) return peer.envelope;
-  // Family-message rows (task_message_parent, task_message_sibling) have no envelope: the
-  // sender comes from the header the server writes before the sender's bytes. A row whose
+  if (peer != null) {
+    // The task-tree relationship is usually "unrelated" even for the workspace that
+    // launched us. Keep that routing detail on disk, not in the model's assignment.
+    const meta = msg.metadata?.muxMetadata;
+    if (meta?.type === "agent-peer-message" && meta.workspaceAssignment === true) {
+      const { from, fromTitle, message } = peer.envelope;
+      return { from, ...(fromTitle != null ? { fromTitle } : {}), assignment: message };
+    }
+    return peer.envelope;
+  }
+  // Family-message rows (old histories; the tools that wrote them are removed) have no envelope:
+  // the sender comes from the header the server wrote before the sender's bytes. A row whose
   // header does not parse stays an assistant row.
   const [part] = msg.parts;
   const text =

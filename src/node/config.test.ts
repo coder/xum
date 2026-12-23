@@ -4,6 +4,9 @@ import * as fs from "fs";
 // writeFileAtomic reads fs through the CommonJS module object (the default import); a spy
 // on the `import * as fs` namespace would not reach it.
 import cjsFs from "fs";
+// Except its realpath: it resolves the target with realpathKeepingBackslash, which calls the
+// node:fs/promises namespace's realpath, so a spy on that namespace reaches it.
+import * as fsPromisesNamespace from "node:fs/promises";
 import * as os from "os";
 import { log } from "@/node/services/log";
 import {
@@ -81,6 +84,50 @@ describe("Config", () => {
     const persisted = JSON.parse(fs.readFileSync(configFile, "utf-8")) as Record<string, unknown>;
     expect(persisted.layoutPresets).toBeUndefined();
     expect(persisted.defaultProjectDir).toBe("/home/user/code");
+  });
+
+  // Downgrade: the root row of `xum run --output-schema` carries taskOutputSchema. Config rows load
+  // as raw objects, so a build that predates the field (this test's parser on that build) loads
+  // the row, ignores the field and keeps it on save, so an upgrade back still has the run's schema.
+  it("loads and keeps a run's root row that carries an output schema", async () => {
+    const projectPath = path.join(tempDir, "repo");
+    const taskOutputSchema = { type: "object", properties: { answer: { type: "string" } } };
+    const configFile = path.join(tempDir, "config.json");
+    fs.writeFileSync(
+      configFile,
+      JSON.stringify({
+        projects: [
+          [
+            projectPath,
+            {
+              workspaces: [
+                {
+                  id: "run-ws",
+                  name: "run",
+                  path: path.join(projectPath, "run"),
+                  createdAt: "2026-12-14T00:00:00.000Z",
+                  taskOutputSchema,
+                },
+              ],
+            },
+          ],
+        ],
+      })
+    );
+
+    const loaded = config.loadConfigOrDefault();
+    expect(config.getConfigLoadError()).toBeNull();
+    const row = loaded.projects.get(projectPath)?.workspaces.find((w) => w.id === "run-ws");
+    expect(row?.name).toBe("run");
+    const metadata = (await config.getAllWorkspaceMetadata()).find((m) => m.id === "run-ws");
+    expect(metadata?.name).toBe("run");
+
+    await flushConfigEdits();
+    const persisted = JSON.parse(fs.readFileSync(configFile, "utf-8")) as {
+      projects: Array<[string, { workspaces: Array<Record<string, unknown>> }]>;
+    };
+    const persistedRow = persisted.projects[0]?.[1].workspaces.find((w) => w.id === "run-ws");
+    expect(persistedRow?.taskOutputSchema).toEqual(taskOutputSchema);
   });
 
   describe("hidden-model preferences", () => {
@@ -716,17 +763,16 @@ describe("Config", () => {
       const configFile = path.join(tempDir, "config.json");
       // The outside write lands while the save is in flight (as the atomic writer resolves its
       // target), so the watcher holds its event until the save ends, refused.
-      const realRealpath = cjsFs.realpath.bind(cjsFs);
-      const realpathSpy = spyOn(cjsFs, "realpath").mockImplementation(((
-        file: fs.PathLike,
-        callback: (error: NodeJS.ErrnoException | null, resolved?: string) => void
+      const realRealpath = fsPromisesNamespace.realpath;
+      const realpathSpy = spyOn(fsPromisesNamespace, "realpath").mockImplementation(((
+        file: fs.PathLike
       ) => {
         if (String(file) === configFile) {
           fs.writeFileSync(`${configFile}.outside`, outside);
           fs.renameSync(`${configFile}.outside`, configFile);
         }
-        realRealpath(file, callback);
-      }) as unknown as typeof cjsFs.realpath);
+        return realRealpath(file);
+      }) as unknown as typeof fsPromisesNamespace.realpath);
       try {
         const error = await config.setUpdateChannel("nightly").then(
           () => null,
@@ -768,20 +814,19 @@ describe("Config", () => {
       fs.writeFileSync(second, outside);
       // Retarget the link right after the atomic writer resolved it, so it renames onto `first`,
       // which config.json no longer names.
-      // writeFileAtomic reads fs through the CommonJS object, so spy on that one.
-      const realRealpath = cjsFs.realpath.bind(cjsFs);
-      const realpathSpy = spyOn(cjsFs, "realpath").mockImplementation(((
-        file: fs.PathLike,
-        callback: (error: NodeJS.ErrnoException | null, resolved?: string) => void
+      // writeFileAtomic resolves it with realpathKeepingBackslash, which calls the namespace's
+      // realpath, so spy on that one.
+      const realRealpath = fsPromisesNamespace.realpath;
+      const realpathSpy = spyOn(fsPromisesNamespace, "realpath").mockImplementation((async (
+        file: fs.PathLike
       ) => {
-        realRealpath(file, (error, resolved) => {
-          if (String(file) === configFile) {
-            fs.rmSync(configFile);
-            fs.symlinkSync(second, configFile);
-          }
-          callback(error, resolved);
-        });
-      }) as unknown as typeof cjsFs.realpath);
+        const resolved = await realRealpath(file);
+        if (String(file) === configFile) {
+          fs.rmSync(configFile);
+          fs.symlinkSync(second, configFile);
+        }
+        return resolved;
+      }) as unknown as typeof fsPromisesNamespace.realpath);
       const errorSpy = spyOn(log, "error").mockImplementation(() => undefined);
       try {
         const error = await config.setUpdateChannel("nightly").then(
@@ -2820,20 +2865,16 @@ describe("Config", () => {
         const pins: Record<string, unknown> = withCyber ? { reasoningMode: "cyber" } : {};
         const paused = Promise.withResolvers<void>();
         const resume = Promise.withResolvers<void>();
-        const realRealpath = cjsFs.realpath.bind(cjsFs);
+        const realRealpath = fsPromisesNamespace.realpath;
         let pausedOnce = false;
-        const spy = spyOn(cjsFs, "realpath").mockImplementation(((
-          target: string,
-          callback: (error: NodeJS.ErrnoException | null, resolved: string) => void
-        ) => {
+        const spy = spyOn(fsPromisesNamespace, "realpath").mockImplementation(((target: string) => {
           if (!pausedOnce && path.basename(String(target)) === "config.json") {
             pausedOnce = true;
             paused.resolve();
-            void resume.promise.then(() => realRealpath(target, callback));
-            return;
+            return resume.promise.then(() => realRealpath(target));
           }
-          realRealpath(target, callback);
-        }) as unknown as typeof cjsFs.realpath);
+          return realRealpath(target);
+        }) as unknown as typeof fsPromisesNamespace.realpath);
         try {
           const edit = config.editConfig((cfg) => ({
             ...cfg,
@@ -7297,9 +7338,11 @@ describe("Config", () => {
         // Every field required, so a field added to the set needs a value here too.
         const rowValues: Required<Pick<Workspace, TreeField>> = {
           parentWorkspaceId: "row-parent",
+          creatorWorkspaceId: "row-creator",
           agentType: "row-agent-type",
           agentId: "row-agent",
           workflowTask: { runId: "row-run", stepId: "row-step" },
+          taskOutputSchema: { type: "object", title: "row" },
           taskStatus: "reported",
           taskPendingGuidance: [{ id: "row-g", message: "row", queueDispatchMode: "turn-end" }],
           taskLaunchError: "row launch error",
@@ -7317,9 +7360,11 @@ describe("Config", () => {
         };
         const fileValues: Required<Pick<Workspace, TreeField>> = {
           parentWorkspaceId: "file-parent",
+          creatorWorkspaceId: "file-creator",
           agentType: "file-agent-type",
           agentId: "file-agent",
           workflowTask: { runId: "file-run", stepId: "file-step" },
+          taskOutputSchema: { type: "object", title: "file" },
           taskStatus: "running",
           taskPendingGuidance: [{ id: "file-g", message: "file", queueDispatchMode: "tool-end" }],
           taskLaunchError: "file launch error",

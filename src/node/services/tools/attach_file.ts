@@ -3,7 +3,7 @@ import assert from "@/common/utils/assert";
 import { getErrorMessage } from "@/common/utils/errors";
 import { createDisplayOnlyFilePart } from "@/common/utils/attachments/displayOnlyFileParts";
 import type { AttachFileToolResult } from "@/common/types/tools";
-import { TOOL_DEFINITIONS } from "@/common/utils/tools/toolDefinitions";
+import { TOOL_DEFINITIONS, attachFileDescription } from "@/common/utils/tools/toolDefinitions";
 import type { ToolConfiguration, ToolFactory } from "@/common/utils/tools/tools";
 import { fileToolSandboxContext } from "@/node/services/agentSandbox/fileToolSandbox";
 import { readAttachFileFromPath } from "@/node/utils/attachments/readAttachmentFromPath";
@@ -14,7 +14,8 @@ function formatDisplayOnlyFileLabel(file: { filename?: string; mediaType: string
 
 export const createAttachFileTool: ToolFactory = (config: ToolConfiguration) => {
   return tool({
-    description: TOOL_DEFINITIONS.attach_file.description,
+    // A bash-only chat calls file_read as `xum tool file_read`.
+    description: attachFileDescription(config.bashVariant === "bashOnly"),
     inputSchema: TOOL_DEFINITIONS.attach_file.schema,
     execute: async (
       { path, mediaType, filename },
@@ -31,6 +32,7 @@ export const createAttachFileTool: ToolFactory = (config: ToolConfiguration) => 
           runtime: config.runtime,
           abortSignal,
           sandbox: fileToolSandboxContext(config),
+          scratchDir: config.xumEnv?.XUM_SCRATCH_DIR,
         });
 
         if (result.type === "display") {
@@ -42,7 +44,9 @@ export const createAttachFileTool: ToolFactory = (config: ToolConfiguration) => 
                 type: "text",
                 text:
                   `[File shown to user: ${label}. ` +
-                  "Only images, SVG, and PDF can be sent to the model as attachments; this file was shown to the user for preview/download but its contents were NOT sent to you. Use file_read if you need to read its contents.]",
+                  // One text in flat and bash-only chats, as their call lists must match: it names
+                  // no tool, since bash-only calls file_read as `xum tool file_read`.
+                  "Only images, SVG, and PDF can be sent to the model as attachments; this file was shown to the user for preview/download but its contents were NOT sent to you. Read the file with another tool if you need its contents.]",
               },
               createDisplayOnlyFilePart(result.file),
             ],

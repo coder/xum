@@ -6,27 +6,26 @@ struct ServerAccessView: View {
     @Environment(AppModel.self) private var model
     let serverID: String
 
-    struct Session: Identifiable, Equatable {
-        var id: String
-        var label: String
-        var createdAt: Date
-        var lastUsedAt: Date
-        var isCurrent: Bool
-    }
-
-    enum Load<T: Equatable>: Equatable {
+    private enum Load<T> {
         case loading
         case loaded(T)
         case failed(String)
     }
 
-    struct Network: Equatable {
-        var listening: String?
+    /// What the Server Access landing waits for at open, each bit independently: the initial
+    /// session+network load (its rows join the list above the anchors) and the LAN section (it
+    /// exists only once the config load lands with its experiment on). Pull-to-refresh reruns the
+    /// loads without flipping either, so a refresh never re-offers.
+    private struct AccessLanding: Equatable {
+        var loadsLanded = false
+        var lanReady = false
     }
 
-    @State private var sessions: Load<[Session]> = .loading
-    @State private var network: Load<Network> = .loading
-    @State private var revoking: Session?
+    @State private var sessions: Load<[ServerSession]> = .loading
+    @State private var network: Load<String?> = .loading
+    /// The first session+network load finished; it never flips back.
+    @State private var initialLoadsLanded = false
+    @State private var revoking: ServerSession?
     @State private var confirmSignOut = false
     @State private var confirmRevokeOthers = false
     @State private var revokingOthers = false
@@ -55,6 +54,10 @@ struct ServerAccessView: View {
             .navigationBarTitleDisplayMode(.inline)
             .refreshable { await load(server) }
             .task { await load(server) }
+            // Either readiness bit can flip after an offer: the session rows load in above the anchors,
+            // and the LAN section (and its bind row) joins the List only once the config load
+            // lands with its experiment on.
+            .settingsLanding(readiness: AccessLanding(loadsLanded: initialLoadsLanded, lanReady: showsLanAccess))
             .confirmationDialog("Sign out \(revoking?.label ?? "")?", isPresented: Binding(
                 get: { revoking != nil }, set: { if !$0 { revoking = nil } }
             ), titleVisibility: .visible, presenting: revoking) { session in
@@ -105,14 +108,14 @@ struct ServerAccessView: View {
         }
     }
 
-    private var currentSession: Session? {
+    private var currentSession: ServerSession? {
         if case .loaded(let all) = sessions { return all.first(where: \.isCurrent) }
         return nil
     }
 
     @ViewBuilder
     private var otherSessions: some View {
-        let others: [Session] = if case .loaded(let all) = sessions { all.filter { !$0.isCurrent } } else { [] }
+        let others: [ServerSession] = if case .loaded(let all) = sessions { all.filter { !$0.isCurrent } } else { [] }
         Section {
             switch sessions {
             case .loading:
@@ -141,7 +144,7 @@ struct ServerAccessView: View {
                 }
             }
         } header: {
-            Text(others.isEmpty ? "Other sessions" : "Other sessions · \(others.count)")
+            Text(others.isEmpty ? "Other sessions" : "Other sessions · \(others.count)").settingsAnchor(.serverSessions)
         } footer: {
             Text("Sessions come from GitHub sign-in and end after 30 days. Revoke asks first.")
         }
@@ -154,8 +157,8 @@ struct ServerAccessView: View {
                 HStack { ProgressView().controlSize(.small); Text("Loading…").foregroundStyle(XumColor.contentSecondary) }
             case .failed(let message):
                 Text(message).foregroundStyle(XumColor.destructive)
-            case .loaded(let n):
-                LabeledContent("Listening on", value: n.listening ?? "Unknown")
+            case .loaded(let listening):
+                LabeledContent("Listening on", value: listening ?? "Unknown")
                     .font(.geistMono(13))
             }
             if let name = server.bonjourName {
@@ -170,41 +173,28 @@ struct ServerAccessView: View {
 
     private func load(_ server: ServerRecord) async {
         let client = model.servers.client(for: server)
-        // Web: src/browser/features/Settings/Sections/ServerAccessSection.tsx:99 (serverAuth.listSessions).
         do {
-            let rows = try await client.call("serverAuth/listSessions").array ?? []
-            sessions = .loaded(rows.compactMap { r in
-                guard let id = r["id"]?.string else { return nil }
-                return Session(id: id, label: r["label"]?.string ?? "Session",
-                               createdAt: Date(timeIntervalSince1970: (r["createdAtMs"]?.double ?? 0) / 1000),
-                               lastUsedAt: Date(timeIntervalSince1970: (r["lastUsedAtMs"]?.double ?? 0) / 1000),
-                               isCurrent: r["isCurrent"]?.bool == true)
-            })
+            sessions = .loaded(try await client.serverSessions())
         } catch {
             sessions = .failed(error.localizedDescription)
         }
-        // Web: src/browser/features/Settings/Sections/ExperimentsSection.tsx:370 (server.getApiServerStatus).
         do {
-            let s = try await client.call("server/getApiServerStatus")
-            let host = s["bindHost"]?.string
-            let port = s["port"]?.int.map(String.init)
-            network = .loaded(Network(listening: host.map { h in port.map { "\(h):\($0)" } ?? h }))
+            network = .loaded(try await client.apiServerStatus().listening)
         } catch {
             network = .failed(error.localizedDescription)
         }
+        initialLoadsLanded = true
     }
 
     /// LAN / VPN access is a setting of the server this device is on, while its experiment is on.
     private var showsLanAccess: Bool {
-        serverID == model.servers.currentID && model.serverSettings.loadedServerID == serverID
-            && model.serverSettings.experiment(Experiment.configurableBindURL)
+        serverID == model.servers.currentID && model.serverSettings.experiment(Experiment.configurableBindURL)
     }
 
     private func revokeOthers(_ server: ServerRecord) async {
-        // Web: src/browser/features/Settings/Sections/ServerAccessSection.tsx:155 (serverAuth.revokeOtherSessions).
         revokingOthers = true
         do {
-            _ = try await model.servers.client(for: server).call("serverAuth/revokeOtherSessions")
+            try await model.servers.client(for: server).revokeOtherSessions()
             actionError = nil
         } catch {
             actionError = error.localizedDescription
@@ -213,11 +203,10 @@ struct ServerAccessView: View {
         await load(server)
     }
 
-    private func revoke(_ session: Session, _ server: ServerRecord) async {
-        // Web: src/browser/features/Settings/Sections/ServerAccessSection.tsx:126 (serverAuth.revokeSession).
+    private func revoke(_ session: ServerSession, _ server: ServerRecord) async {
         do {
-            let r = try await model.servers.client(for: server).call("serverAuth/revokeSession", ["sessionId": .string(session.id)])
-            actionError = r["removed"]?.bool == false ? "Session not found" : nil
+            let removed = try await model.servers.client(for: server).revokeSession(id: session.id)
+            actionError = removed ? nil : "Session not found"
         } catch {
             actionError = error.localizedDescription
         }

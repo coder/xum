@@ -69,6 +69,7 @@ import {
   isBashOutputEvent,
   isBashSandboxApprovalEvent,
   isTaskCreatedEvent,
+  isBridgeCallEvent,
   isWorkflowRunAttachedEvent,
   isMuxMessage,
   isHeldInputsChanged,
@@ -88,7 +89,13 @@ import {
   type StreamStartEvent,
   type RuntimeStatusEvent,
   type BashSandboxApprovalEvent,
+  type BridgeCallEvent,
+  type BridgeCallRecord,
+  type ParallelSlotWait,
+  type ParallelSlotWaitEvent,
+  type TaskCreatedEvent,
 } from "@/common/types/stream";
+import { isBridgeCallId } from "@/common/utils/tools/bridgeCalls";
 import { MapStore } from "./MapStore";
 import { createDisplayUsage, recomputeUsageCosts } from "@/common/utils/tokens/displayUsage";
 import { getCacheHealth, type TurnCacheHealth } from "@/common/utils/tokens/cacheHealth";
@@ -248,6 +255,7 @@ export interface WorkspaceState {
   activeWorkflowRunIds?: string[];
   activeWorkflowRunCount: number;
   activeBashMonitorCount: number;
+  activeBashExitWakeCount: number;
   lastAbortReason: StreamAbortReasonSnapshot | null;
   pendingStreamStartTime: number | null;
   // Model used for the pending send (used during "starting" phase)
@@ -309,6 +317,8 @@ export interface WorkspaceSidebarState {
   activeWorkflowRunIds?: string[];
   activeWorkflowRunCount: number;
   activeBashMonitorCount: number;
+  /** Bash-only background processes whose exit wakes the agent: the waiting dot only. */
+  activeBashExitWakeCount: number;
   terminalActiveCount: number;
   terminalSessionCount: number;
   goal?: GoalSnapshot | null;
@@ -322,6 +332,28 @@ type DerivedState = Record<string, number>;
 
 /** Stable empty held-input list, so an unchanged empty list keeps its identity across renders. */
 const NO_HELD_INPUTS: readonly HeldInput[] = [];
+
+type BashWakeCounts = Pick<
+  WorkspaceSidebarState,
+  "activeBashMonitorCount" | "activeBashExitWakeCount"
+>;
+
+/** The activity's bash wake counts; the backend leaves a zero count out of the snapshot. */
+function getActivityBashWakeCounts(
+  activity: WorkspaceActivitySnapshot | null | undefined
+): BashWakeCounts {
+  return {
+    activeBashMonitorCount: activity?.activeBashMonitorCount ?? 0,
+    activeBashExitWakeCount: activity?.activeBashExitWakeCount ?? 0,
+  };
+}
+
+function sameBashWakeCounts(a: BashWakeCounts, b: BashWakeCounts): boolean {
+  return (
+    a.activeBashMonitorCount === b.activeBashMonitorCount &&
+    a.activeBashExitWakeCount === b.activeBashExitWakeCount
+  );
+}
 
 /**
  * Per-attempt context for an onChat subscription. Carries the since-mode anchor the
@@ -564,6 +596,8 @@ interface WorkspaceChatTransientState {
   /** Bash calls that wait for the user to let them run outside the sandbox, by toolCallId. */
   sandboxApprovals: Map<string, BashSandboxApprovalView>;
   liveTaskIds: Map<string, string[]>;
+  /** Task calls that wait for a parallel slot, by toolCallId: their latest place in line. */
+  parallelSlotWaits: Map<string, ParallelSlotWait>;
   liveWorkflowRuns: Map<string, WorkflowToolLiveRunState>;
   autoRetryStatus: AutoRetryStatus | null;
 }
@@ -787,6 +821,7 @@ function createInitialChatTransientState(): WorkspaceChatTransientState {
     liveBashOutput: new Map(),
     sandboxApprovals: new Map(),
     liveTaskIds: new Map(),
+    parallelSlotWaits: new Map(),
     liveWorkflowRuns: new Map(),
     autoRetryStatus: null,
   };
@@ -797,6 +832,26 @@ function deleteInactiveToolCalls(liveState: Map<string, unknown>, activeToolCall
   for (const toolCallId of Array.from(liveState.keys())) {
     if (!activeToolCallIds.has(toolCallId)) liveState.delete(toolCallId);
   }
+}
+
+/**
+ * Bash-only: loads the side-log records a replay sent before its caught-up
+ * (AgentSession.replayBridgeCalls) ahead of the rows, so the rows' derived state (todos, review
+ * pins) sees the calls their bash parts made. The records of rows a full replay dropped go at
+ * the caught-up (pruneBridgeCalls). Returns the buffered stream events, which the records are not.
+ */
+function loadReplayedBridgeCalls(
+  aggregator: StreamingMessageAggregator,
+  pendingEvents: readonly WorkspaceChatMessage[]
+): WorkspaceChatMessage[] {
+  const records: BridgeCallRecord[] = [];
+  const streamEvents: WorkspaceChatMessage[] = [];
+  for (const event of pendingEvents) {
+    if (isBridgeCallEvent(event) && event.replay === true) records.push(event.call);
+    else streamEvents.push(event);
+  }
+  aggregator.loadBridgeCalls(records);
+  return streamEvents;
 }
 
 /** Clears the live tool-call UI that a caught-up makes stale. */
@@ -811,9 +866,11 @@ function clearStaleLiveToolState(
     transient.liveWorkflowRuns.clear();
     transient.liveTaskIds.clear();
   }
-  // Every replay re-sends the approvals still pending, buffered until after this reset, so a
-  // card answered while disconnected cannot linger.
+  // Every replay re-sends the approvals still pending and the task calls still waiting for a
+  // parallel slot, buffered until after this reset, so a card answered or a call that stopped
+  // waiting while disconnected cannot linger.
   transient.sandboxApprovals.clear();
+  transient.parallelSlotWaits.clear();
 }
 
 /**
@@ -881,6 +938,36 @@ export function areActivityGoalsEqual(
     a.budgetCents === b.budgetCents &&
     a.turnCap === b.turnCap &&
     a.pendingPersistence === b.pendingPersistence
+  );
+}
+
+/** The plain values the UI shows from a snapshot; a missing count or flag equals its default. */
+function getDisplayedActivityValues(activity: Partial<WorkspaceActivitySnapshot>) {
+  const { activeWorkflowRunCount = 0, awaitingUserQuestion = false } = activity;
+  return [
+    activity.lastModel,
+    activity.lastThinkingLevel,
+    activity.hasTodos,
+    activeWorkflowRunCount,
+    awaitingUserQuestion,
+  ];
+}
+
+/** Whether two snapshots show differently, apart from streaming and recency. */
+function hasDisplayedActivityChange(
+  previous: WorkspaceActivitySnapshot | null,
+  next: WorkspaceActivitySnapshot | null
+): boolean {
+  const before: Partial<WorkspaceActivitySnapshot> = previous ?? {};
+  const after: Partial<WorkspaceActivitySnapshot> = next ?? {};
+  const afterValues = getDisplayedActivityValues(after);
+  return (
+    getDisplayedActivityValues(before).some((value, index) => value !== afterValues[index]) ||
+    !areStringArraysEqual(before.activeWorkflowRunIds, after.activeWorkflowRunIds) ||
+    !sameBashWakeCounts(getActivityBashWakeCounts(previous), getActivityBashWakeCounts(next)) ||
+    !areAgentStatusesEqual(before.displayStatus, after.displayStatus) ||
+    !areAgentStatusesEqual(before.todoStatus, after.todoStatus) ||
+    !areActivityGoalsEqual(before.goal, after.goal)
   );
 }
 
@@ -1472,11 +1559,27 @@ export class WorkspaceStore {
       applyWorkspaceChatEventToAggregator(aggregator, data);
       this.states.bump(workspaceId);
     },
+    "stream-rewind": (workspaceId, aggregator, data) => {
+      applyWorkspaceChatEventToAggregator(aggregator, data);
+      this.states.bump(workspaceId);
+    },
     "tool-call-delta": (workspaceId, aggregator, data) => {
       this.applyStreamingDelta(workspaceId, aggregator, data as ToolCallDeltaEvent);
     },
+    // A bridged `xum tool` call (bash-only): joined to the bash call that made it.
+    "bridge-call": (workspaceId, aggregator, data) => {
+      aggregator.handleBridgeCall(data as BridgeCallEvent);
+      this.states.bump(workspaceId);
+    },
     "bash-sandbox-approval": (workspaceId, _aggregator, data) => {
       if (isBashSandboxApprovalEvent(data)) this.applySandboxApproval(workspaceId, data);
+    },
+    "parallel-slot-wait": (workspaceId, _aggregator, data) => {
+      const { toolCallId, wait } = data as ParallelSlotWaitEvent;
+      const waits = this.assertChatTransientState(workspaceId).parallelSlotWaits;
+      if (wait !== null) waits.set(toolCallId, wait);
+      else if (!waits.delete(toolCallId)) return;
+      this.states.bump(workspaceId);
     },
     "tool-call-end": (workspaceId, aggregator, data) => {
       const toolCallEnd = data as Extract<WorkspaceChatMessage, { type: "tool-call-end" }>;
@@ -1494,6 +1597,7 @@ export class WorkspaceStore {
 
       if (toolCallEnd.toolName === "task") {
         transient?.liveTaskIds.delete(toolCallEnd.toolCallId);
+        transient?.parallelSlotWaits.delete(toolCallEnd.toolCallId);
       }
       if (isWorkflowRunEmittingToolName(toolCallEnd.toolName)) {
         const result =
@@ -2808,9 +2912,9 @@ export class WorkspaceStore {
       if (msg.type !== "tool") continue;
 
       collectToolCallId(msg.toolName, msg.toolCallId);
-      // Kernel-nested calls (code_execution) render inside the parent card but
-      // key their live state by their own nested ids; without collecting them
-      // the sweep would prune a nested workflow/bash card's live state mid-run.
+      // A bash row's bridged calls key their live state (a bridged workflow_run's
+      // run) by their own call ids; without collecting them the sweep would prune
+      // that state mid-run.
       for (const nested of msg.nestedCalls ?? []) {
         collectToolCallId(nested.toolName, nested.toolCallId);
       }
@@ -2875,6 +2979,10 @@ export class WorkspaceStore {
       }
     }
     return latest?.toolCallId ?? null;
+  }
+
+  getTaskToolParallelSlotWait(workspaceId: string, toolCallId: string): ParallelSlotWait | null {
+    return this.chatTransientState.get(workspaceId)?.parallelSlotWaits.get(toolCallId) ?? null;
   }
 
   getTaskToolLiveTaskIds(workspaceId: string, toolCallId: string): string[] | null {
@@ -3025,7 +3133,6 @@ export class WorkspaceStore {
       });
       const activeWorkflowRunIds = activity?.activeWorkflowRunIds ?? EMPTY_ACTIVE_WORKFLOW_RUN_IDS;
       const activeWorkflowRunCount = activity?.activeWorkflowRunCount ?? 0;
-      const activeBashMonitorCount = activity?.activeBashMonitorCount ?? 0;
       const goal = activity?.goal ?? null;
 
       return {
@@ -3056,7 +3163,7 @@ export class WorkspaceStore {
         agentStatus,
         activeWorkflowRunIds,
         activeWorkflowRunCount,
-        activeBashMonitorCount,
+        ...getActivityBashWakeCounts(activity),
         pendingStreamStartTime,
         pendingStreamModel: aggregator.getPendingStreamModel(),
         autoRetryStatus: transient.autoRetryStatus,
@@ -3132,6 +3239,23 @@ export class WorkspaceStore {
   private sidebarStateSourceState = new Map<string, WorkspaceState>();
 
   /**
+   * The open chat answers from its transcript. Any other chat gets no transcript events, so its
+   * activity answers. While that chat streams, the activity also corrects a transcript that still
+   * shows a question from when the chat was open; without a stream (a restart cut the turn), the
+   * transcript is the only record of the question.
+   */
+  private isAwaitingUserQuestion(workspaceId: string, fullState: WorkspaceState): boolean {
+    if (this.isOnChatSubscriptionActive(workspaceId) && fullState.isTranscriptCaughtUp) {
+      return fullState.awaitingUserQuestion;
+    }
+    const activity = this.workspaceActivity.get(workspaceId);
+    return (
+      activity?.awaitingUserQuestion === true ||
+      (activity?.streaming !== true && fullState.awaitingUserQuestion)
+    );
+  }
+
+  /**
    * Get sidebar state for a workspace (subset of full state).
    * Returns cached reference if values haven't changed.
    * This is critical for useSyncExternalStore - must return stable references.
@@ -3148,6 +3272,8 @@ export class WorkspaceStore {
       return cached;
     }
 
+    const awaitingUserQuestion = this.isAwaitingUserQuestion(workspaceId, fullState);
+
     // Return cached if values match.
     // Note: timingStats/sessionStats are intentionally excluded - they change on every
     // streaming token and sidebar items don't use them. Components needing timing should
@@ -3155,7 +3281,7 @@ export class WorkspaceStore {
     if (
       cached?.canInterrupt === fullState.canInterrupt &&
       cached.isStarting === isStarting &&
-      cached.awaitingUserQuestion === fullState.awaitingUserQuestion &&
+      cached.awaitingUserQuestion === awaitingUserQuestion &&
       cached.lastAbortReason === fullState.lastAbortReason &&
       cached.currentModel === fullState.currentModel &&
       cached.pendingStreamModel === fullState.pendingStreamModel &&
@@ -3165,7 +3291,7 @@ export class WorkspaceStore {
       cached.agentStatus === fullState.agentStatus &&
       cached.activeWorkflowRunIds === fullState.activeWorkflowRunIds &&
       cached.activeWorkflowRunCount === fullState.activeWorkflowRunCount &&
-      cached.activeBashMonitorCount === fullState.activeBashMonitorCount &&
+      sameBashWakeCounts(cached, fullState) &&
       cached.terminalActiveCount === terminalActiveCount &&
       cached.terminalSessionCount === terminalSessionCount &&
       cached.goal === fullState.goal
@@ -3180,7 +3306,7 @@ export class WorkspaceStore {
     const newState: WorkspaceSidebarState = {
       canInterrupt: fullState.canInterrupt,
       isStarting,
-      awaitingUserQuestion: fullState.awaitingUserQuestion,
+      awaitingUserQuestion,
       lastAbortReason: fullState.lastAbortReason,
       currentModel: fullState.currentModel,
       pendingStreamModel: fullState.pendingStreamModel,
@@ -3191,6 +3317,7 @@ export class WorkspaceStore {
       activeWorkflowRunIds: fullState.activeWorkflowRunIds,
       activeWorkflowRunCount: fullState.activeWorkflowRunCount,
       activeBashMonitorCount: fullState.activeBashMonitorCount,
+      activeBashExitWakeCount: fullState.activeBashExitWakeCount,
       terminalActiveCount,
       terminalSessionCount,
       goal: fullState.goal,
@@ -3456,6 +3583,8 @@ export class WorkspaceStore {
       }
 
       requestToolCardsForRows(historicalMessages);
+      // Bash-only: the page's side-log records, so its bash cards show their attachments.
+      aggregator.loadBridgeCalls(result.bridgeCalls);
       if (historicalMessages.length > 0) {
         aggregator.loadHistoricalMessages(historicalMessages, false, {
           mode: "append",
@@ -4313,19 +4442,7 @@ export class WorkspaceStore {
       }
     }
 
-    const changed =
-      transcriptChanged ||
-      previous?.lastModel !== snapshot?.lastModel ||
-      previous?.lastThinkingLevel !== snapshot?.lastThinkingLevel ||
-      previous?.hasTodos !== snapshot?.hasTodos ||
-      !areStringArraysEqual(previous?.activeWorkflowRunIds, snapshot?.activeWorkflowRunIds) ||
-      (previous?.activeWorkflowRunCount ?? 0) !== (snapshot?.activeWorkflowRunCount ?? 0) ||
-      (previous?.activeBashMonitorCount ?? 0) !== (snapshot?.activeBashMonitorCount ?? 0) ||
-      !areAgentStatusesEqual(previous?.displayStatus, snapshot?.displayStatus) ||
-      !areAgentStatusesEqual(previous?.todoStatus, snapshot?.todoStatus) ||
-      !areActivityGoalsEqual(previous?.goal, snapshot?.goal);
-
-    if (!changed) {
+    if (!transcriptChanged && !hasDisplayedActivityChange(previous, snapshot)) {
       return;
     }
 
@@ -5606,6 +5723,8 @@ export class WorkspaceStore {
         streamGone: !data.cursor?.stream || streamContextMismatched,
       });
 
+      const streamEvents = loadReplayedBridgeCalls(aggregator, pendingEvents);
+
       if (sinceContext) {
         // Since replay: the replayed rows are the authoritative suffix for
         // rows at/above the requested anchor. Preserve the richer local assembly of
@@ -5649,10 +5768,12 @@ export class WorkspaceStore {
       transient.replayingHistory = true;
 
       // Process buffered stream events now that history is loaded
-      for (const event of pendingEvents) {
+      for (const event of streamEvents) {
         this.processStreamEvent(workspaceId, aggregator, event);
       }
       pendingEvents.length = 0;
+      aggregator.replayStreamingBridgeCalls();
+      aggregator.pruneBridgeCalls();
 
       // Done replaying buffered events.
       transient.replayingHistory = false;
@@ -5833,6 +5954,22 @@ export class WorkspaceStore {
     this.checkAndBumpRecencyIfChanged();
   }
 
+  /** A spawned task, listed under its task call until that call ends. */
+  private addLiveTaskId(workspaceId: string, data: TaskCreatedEvent): void {
+    // A bridged spawn's tasks are in its bridge-call record, and no tool-call-end would ever
+    // clear an entry under its id.
+    if (isBridgeCallId(data.toolCallId)) return;
+    const transient = this.assertChatTransientState(workspaceId);
+
+    const prev = transient.liveTaskIds.get(data.toolCallId) ?? [];
+    if (prev.includes(data.taskId)) return;
+
+    transient.liveTaskIds.set(data.toolCallId, [...prev, data.taskId]);
+
+    // Low-frequency: bump immediately so the user can open the child workspace quickly.
+    this.states.bump(workspaceId);
+  }
+
   private processStreamEvent(
     workspaceId: string,
     aggregator: StreamingMessageAggregator,
@@ -5910,15 +6047,7 @@ export class WorkspaceStore {
     }
 
     if (isTaskCreatedEvent(data)) {
-      const transient = this.assertChatTransientState(workspaceId);
-
-      const prev = transient.liveTaskIds.get(data.toolCallId) ?? [];
-      if (prev.includes(data.taskId)) return;
-
-      transient.liveTaskIds.set(data.toolCallId, [...prev, data.taskId]);
-
-      // Low-frequency: bump immediately so the user can open the child workspace quickly.
-      this.states.bump(workspaceId);
+      this.addLiveTaskId(workspaceId, data);
       return;
     }
     // Try buffered event handlers (single source of truth)
@@ -6269,6 +6398,19 @@ export function useTaskToolLiveTaskIds(
   );
 }
 
+/** The place in line of a task call that waits for a parallel slot; null when it does not wait. */
+export function useTaskToolParallelSlotWait(
+  workspaceId: string | undefined,
+  toolCallId: string | undefined
+): ParallelSlotWait | null {
+  const store = getStoreInstance();
+  return useSyncExternalStore(
+    (listener) => (workspaceId ? store.subscribeKey(workspaceId, listener) : () => undefined),
+    () =>
+      workspaceId && toolCallId ? store.getTaskToolParallelSlotWait(workspaceId, toolCallId) : null
+  );
+}
+
 /**
  * Hook to get the exact durable workflow run attached to a running workflow tool call.
  */
@@ -6329,53 +6471,6 @@ export function showAllMessages(workspaceId: string): void {
     aggregator.setShowAllMessages(true);
     store.bumpState(workspaceId);
   }
-}
-
-/**
- * Newest staged /refine proposal hash RENDERED in this window (r64).
- * /refine apply must bind approval to the proposal THIS user saw: with
- * XUM_ALLOW_MULTIPLE_INSTANCES=1 the shared chat transcript can contain a
- * newer proposal from another backend that this renderer never displayed,
- * so the backend cannot infer the displayed proposal from the transcript
- * alone. Scans newest-first for a refine-summary row carrying a
- * stagedSetHash, restricted to rows the transcript actually RENDERS (r68):
- * the DOM display cap can hide a proposal row from internal history (e.g. a
- * window opened after a foreign backend staged it, with enough later chat
- * to push it past the cap), and approving a hidden proposal would apply
- * memory/skill edits the user never saw. A hidden newer proposal also
- * cannot be applied via an older visible hash — the backend re-hashes the
- * staged set and refuses the mismatch — so filtering here fails safe.
- */
-export function getDisplayedRefineProposalHash(workspaceId: string): string | null {
-  const aggregator = getStoreInstance().getAggregator(workspaceId);
-  return aggregator ? findRenderedRefineProposalHash(aggregator) : null;
-}
-
-/** Pure scan behind getDisplayedRefineProposalHash, exported for tests. */
-export function findRenderedRefineProposalHash(
-  aggregator: StreamingMessageAggregator
-): string | null {
-  // The rendered row set: display-capped unless "Load all" disabled the cap.
-  const renderedHistoryIds = new Set<string>();
-  for (const displayed of aggregator.getDisplayedMessages()) {
-    if ("historyId" in displayed) {
-      renderedHistoryIds.add(displayed.historyId);
-    }
-  }
-  const messages = aggregator.getAllMessages();
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const message = messages[i];
-    const muxMetadata = message.metadata?.muxMetadata;
-    if (
-      muxMetadata?.type === "refine-summary" &&
-      typeof muxMetadata.stagedSetHash === "string" &&
-      muxMetadata.stagedSetHash.length > 0 &&
-      renderedHistoryIds.has(message.id)
-    ) {
-      return muxMetadata.stagedSetHash;
-    }
-  }
-  return null;
 }
 
 /**

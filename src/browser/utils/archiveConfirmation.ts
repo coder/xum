@@ -1,54 +1,56 @@
-import type { ArchiveLossyUntrackedFilesConfirmation } from "@/common/orpc/schemas/api";
+import type {
+  ArchiveLossyUntrackedFilesConfirmation,
+  ArchivePreflightResult,
+} from "@/common/orpc/schemas/api";
 
-/** Max number of untracked paths to show inline before truncating with "+N more". */
-const MAX_DISPLAYED_UNTRACKED_PATHS = 10;
+/** Max number of untracked paths or sub-agents to show inline before truncating with "+N more". */
+const MAX_DISPLAYED_ITEMS = 10;
 
-/**
- * Build the description text for the archive confirmation dialog based on active warnings.
- */
-export function buildArchiveConfirmDescription(
-  isStreaming: boolean,
-  untrackedPaths: string[] | null | undefined,
-  includesSubagents = false
-): string {
-  const parts: string[] = [];
-  if (isStreaming) {
-    parts.push("This workspace is currently streaming a response.");
-  }
-  if (untrackedPaths && untrackedPaths.length > 0) {
-    parts.push(
-      includesSubagents
-        ? "Archive snapshots cannot preserve untracked files in this workspace or its sub-agents."
-        : "Archive snapshots cannot preserve untracked files in this workspace."
-    );
-  }
-  return parts.join(" ");
+type RunningSubagents = NonNullable<ArchivePreflightResult["runningSubagents"]>;
+
+function joinTruncated(items: readonly string[]): string {
+  const displayed = items.slice(0, MAX_DISPLAYED_ITEMS).join(", ");
+  const remaining = items.length - MAX_DISPLAYED_ITEMS;
+  return remaining > 0 ? `${displayed} (+${remaining} more)` : displayed;
 }
 
-/**
- * Build the warning text for the archive confirmation dialog.
- * Combines streaming-interruption and untracked-file-deletion warnings into one string.
- */
-export function buildArchiveConfirmWarning(
-  isStreaming: boolean,
-  untrackedPaths: string[] | null | undefined
-): string {
-  const parts: string[] = [];
-  if (isStreaming) {
-    parts.push("Archiving will interrupt the active stream.");
-  }
-  if (untrackedPaths && untrackedPaths.length > 0) {
-    const displayed = untrackedPaths.slice(0, MAX_DISPLAYED_UNTRACKED_PATHS);
-    const remaining = untrackedPaths.length - displayed.length;
-    let pathList = displayed.join(", ");
-    if (remaining > 0) {
-      pathList += ` (+${remaining} more)`;
-    }
-    parts.push(
-      `The following files/directories will be permanently deleted and cannot be recovered: ${pathList}`
-    );
-  }
-  return parts.join("\n\n");
+/** One reason to confirm: what is so now, and what the archive does about it. */
+interface ArchiveConfirmReason {
+  description: string;
+  warning: string;
+}
+
+const STREAMING_REASON: ArchiveConfirmReason = {
+  description: "This workspace is currently streaming a response.",
+  warning: "Archiving will interrupt the active stream.",
+};
+
+function runningSubagentsReason(runningSubagents: RunningSubagents): ArchiveConfirmReason {
+  const count =
+    runningSubagents.length === 1 ? "1 sub-agent is" : `${runningSubagents.length} sub-agents are`;
+  return {
+    description: `${count} still running: ${joinTruncated(runningSubagents.map((subagent) => subagent.title))}.`,
+    warning: "Archiving stops them, then archives them with this workspace.",
+  };
+}
+
+function lossyFilesReason(lossy: ArchiveLossyUntrackedFilesConfirmation): ArchiveConfirmReason {
+  const where = lossy.subagents?.length ? "this workspace or its sub-agents" : "this workspace";
+  // The dialog lists each sub-agent's paths under its title.
+  const paths = joinTruncated(flattenLossyPaths(lossy, (subagent) => `${subagent.title}: `));
+  return {
+    description: `Archive snapshots cannot preserve untracked files in ${where}.`,
+    warning: `The following files/directories will be permanently deleted and cannot be recovered: ${paths}`,
+  };
+}
+
+function archiveConfirmReasons(confirmation: ArchiveConfirmTextInput): ArchiveConfirmReason[] {
+  const { isStreaming, runningSubagents, lossy } = confirmation;
+  return [
+    ...(isStreaming ? [STREAMING_REASON] : []),
+    ...(runningSubagents.length > 0 ? [runningSubagentsReason(runningSubagents)] : []),
+    ...(lossy ? [lossyFilesReason(lossy)] : []),
+  ];
 }
 
 export interface ArchiveConfirmTextInput {
@@ -60,6 +62,8 @@ export interface ArchiveConfirmTextInput {
   lossy?: ArchiveLossyUntrackedFilesConfirmation;
   /** Whether the workspace has an active stream that will be interrupted. */
   isStreaming: boolean;
+  /** The descendants that still run, which the archive stops first. */
+  runningSubagents: RunningSubagents;
 }
 
 /** Every at-risk path: the target's as they are, each sub-agent's after its prefix. */
@@ -77,9 +81,10 @@ export function flattenLossyPaths(
 
 function archiveConfirmTitle(confirmation: ArchiveConfirmTextInput): string {
   if (confirmation.lossy) return "Archive workspace with untracked files?";
-  return confirmation.displayTitle
+  if (!confirmation.displayTitle) return "Archive workspace?";
+  return confirmation.isStreaming
     ? `Archive "${confirmation.displayTitle}" while streaming?`
-    : "Archive workspace?";
+    : `Archive "${confirmation.displayTitle}" and its running sub-agents?`;
 }
 
 /** The archive dialog's text; a closed dialog (null) gets the streaming-free defaults. */
@@ -87,19 +92,11 @@ export function buildArchiveConfirmText(confirmation: ArchiveConfirmTextInput | 
   if (confirmation == null) {
     return { title: "Archive workspace?", description: "", warning: "", confirmLabel: "Archive" };
   }
-  const lossy = confirmation.lossy;
-  // The dialog lists each sub-agent's paths under its title.
-  const untrackedPaths = lossy
-    ? flattenLossyPaths(lossy, (subagent) => `${subagent.title}: `)
-    : undefined;
+  const reasons = archiveConfirmReasons(confirmation);
   return {
     title: archiveConfirmTitle(confirmation),
-    description: buildArchiveConfirmDescription(
-      confirmation.isStreaming,
-      untrackedPaths,
-      (lossy?.subagents ?? []).length > 0
-    ),
-    warning: buildArchiveConfirmWarning(confirmation.isStreaming, untrackedPaths),
-    confirmLabel: lossy ? "Archive and delete files" : "Archive",
+    description: reasons.map((reason) => reason.description).join(" "),
+    warning: reasons.map((reason) => reason.warning).join("\n\n"),
+    confirmLabel: confirmation.lossy ? "Archive and delete files" : "Archive",
   };
 }

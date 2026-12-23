@@ -55,6 +55,7 @@ import {
   RIGHT_SIDEBAR_TAB_KEY,
   RIGHT_SIDEBAR_WIDTH_KEY,
   SELECTED_WORKSPACE_KEY,
+  getReviewDiffBaseKey,
   getRightSidebarLayoutKey,
 } from "@/common/constants/storage";
 import type { Meta, StoryObj } from "@storybook/react-vite";
@@ -254,7 +255,7 @@ async function waitForDiffText(canvasElement: HTMLElement, text: RegExp): Promis
   );
 }
 
-function RightSidebarStoryContent(props: { workspaceId: string }) {
+function RightSidebarStoryContent(props: { workspaceId: string; fullscreen?: boolean }) {
   const width = readPersistedState<number>(RIGHT_SIDEBAR_WIDTH_KEY, 400);
 
   return (
@@ -263,6 +264,7 @@ function RightSidebarStoryContent(props: { workspaceId: string }) {
       workspacePath={getWorkspacePath(props.workspaceId)}
       projectPath={STORY_PROJECT_PATH}
       width={width}
+      fullscreen={props.fullscreen}
     />
   );
 }
@@ -828,6 +830,90 @@ export const ReviewTabSortByFileOrder: Story = {
     await userEvent.selectOptions(sortSelect, "last-edit");
 
     await expect(sortSelect).toHaveValue("last-edit");
+  },
+};
+
+// `git diff --staged -M && git diff HEAD -M` with settings.ts staged and greet.ts unstaged:
+// the staged-only settings.ts hunk is in both diffs. No final newline, as executeBash returns it.
+const STAGED_WITH_UNCOMMITTED_DIFF = `diff --git a/src/settings.ts b/src/settings.ts
+index 04f01e1..74cb852 100644
+--- a/src/settings.ts
++++ b/src/settings.ts
+@@ -1,3 +1,3 @@
+-export const retries = 3;
++export const retries = 5;
+ export const timeout = 1000;
+ export const verbose = false;
+diff --git a/src/greet.ts b/src/greet.ts
+index 2f23ec9..8684695 100644
+--- a/src/greet.ts
++++ b/src/greet.ts
+@@ -1,3 +1,3 @@
+ export function greet(name: string) {
+-  return "Hello " + name;
++  return "Hi " + name;
+ }
+diff --git a/src/settings.ts b/src/settings.ts
+index 04f01e1..74cb852 100644
+--- a/src/settings.ts
++++ b/src/settings.ts
+@@ -1,3 +1,3 @@
+-export const retries = 3;
++export const retries = 5;
+ export const timeout = 1000;
+ export const verbose = false;`;
+
+const STAGED_WITH_UNCOMMITTED_NUMSTAT = `1\t1\tsrc/settings.ts
+1\t1\tsrc/greet.ts
+1\t1\tsrc/settings.ts`;
+
+/**
+ * Review tab on the `--staged` base with Uncommitted on: a staged-only hunk is listed once.
+ */
+export const ReviewTabStagedWithUncommitted: Story = {
+  parameters: { pixel: PIXEL_DISABLED },
+  render: () => (
+    <RightSidebarStoryShell
+      setup={() => {
+        localStorage.setItem(RIGHT_SIDEBAR_WIDTH_KEY, "700");
+        const workspaceId = "ws-review-staged";
+        seedSidebarLayout(workspaceId, ["costs", "review"], "review");
+        localStorage.setItem(getReviewDiffBaseKey(workspaceId), JSON.stringify("--staged"));
+
+        const client = setupSimpleChatStory({
+          workspaceId,
+          workspaceName: "feature/staged",
+          userPreferences: { review: { includeUncommitted: true } },
+          projectName: "my-app",
+          messages: [
+            createUserMessage("msg-1", "Bump retries and shorten the greeting", {
+              historySequence: 1,
+            }),
+            createAssistantMessage("msg-2", "Done.", { historySequence: 2 }),
+          ],
+          gitDiff: {
+            diffOutput: STAGED_WITH_UNCOMMITTED_DIFF,
+            numstatOutput: STAGED_WITH_UNCOMMITTED_NUMSTAT,
+          },
+        });
+        expandRightSidebar(workspaceId);
+        return client;
+      }}
+    >
+      {/* Full screen, as phones open it from the workspace menu; wider layouts ignore it. */}
+      <RightSidebarStoryContent workspaceId="ws-review-staged" fullscreen />
+    </RightSidebarStoryShell>
+  ),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const reviewTab = await canvas.findByRole("tab", { name: /^review/i }, { timeout: 10_000 });
+    await userEvent.click(reviewTab);
+    await waitForDiffText(canvasElement, /retries = 5/);
+
+    await waitFor(() => {
+      const hunks = canvasElement.querySelectorAll('[role="button"][data-hunk-id]');
+      if (hunks.length !== 2) throw new Error(`expected 2 hunks, saw ${hunks.length}`);
+    });
   },
 };
 

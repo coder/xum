@@ -88,7 +88,11 @@ export const OnChatDowngradeReasonSchema = z.enum([
 
 const WindowSeedSchema = z.object({
   todos: z.array(
-    z.object({ content: z.string(), status: z.enum(["pending", "in_progress", "completed"]) })
+    z.object({
+      content: z.string(),
+      status: z.enum(["pending", "in_progress", "completed"]),
+      waitingOn: z.string().nullish(),
+    })
   ),
   assistedReview: z.array(
     z.object({
@@ -326,6 +330,8 @@ export const StreamEndEventSchema = z.object({
       modelFallback: ModelFallbackRecordSchema.optional(),
       // Present when the composer's Auto entry routed this turn.
       autoModelRouting: AutoModelRoutingRecordSchema.optional(),
+      // The turn ran in bash-only mode (toolMode.ts); absent for every other mode.
+      toolMode: z.literal("bashOnly").optional().catch(undefined),
       // Total usage across all steps (for cost calculation)
       usage: LanguageModelV2UsageSchema.optional(),
       // Last step's usage only (for context window display - inputTokens = current context size)
@@ -417,6 +423,24 @@ export const StreamAbortEventSchema = z.object({
     .meta({ description: "ACP prompt correlation id for matching terminal events" }),
 });
 
+/**
+ * Takes back the parts of a streaming message recorded from `fromTimestamp` up to this
+ * event's `timestamp`: a refused response's output, discarded before the turn retries on a
+ * fallback model. It names a window and not parts, so applying it twice, or to a message a
+ * reconnect replay already sent without those parts, changes nothing.
+ */
+export const StreamRewindEventSchema = z.object({
+  type: z.literal("stream-rewind"),
+  workspaceId: z.string(),
+  messageId: z.string(),
+  replay: z
+    .boolean()
+    .optional()
+    .meta({ description: "True when this event is emitted during stream replay" }),
+  fromTimestamp: z.number().meta({ description: "Timestamp of the first part taken back" }),
+  timestamp: z.number().meta({ description: "When the parts were taken back (Date.now())" }),
+});
+
 export const ToolCallStartEventSchema = z.object({
   type: z.literal("tool-call-start"),
   workspaceId: z.string(),
@@ -434,7 +458,6 @@ export const ToolCallStartEventSchema = z.object({
     description:
       "When the tool's execute() began running, if it already had by the time this event was built (replay); live streams deliver it via tool-call-execution-start instead",
   }),
-  parentToolCallId: z.string().optional().meta({ description: "Set for nested PTC calls" }),
 });
 
 /**
@@ -501,6 +524,13 @@ export const BashSandboxApprovalEventSchema = z.object({
 });
 
 /**
+ * The bash call that ran an `xum tool` call (bash-only experiment). The call has no transcript row
+ * of its own, so a timeline entry it causes links to this one: the bash call that ran it.
+ * Absent for a call the model made.
+ */
+export const BridgedBashCallSchema = z.object({ messageId: z.string(), toolCallId: z.string() });
+
+/**
  * UI-only notification that a task tool call has created a child workspace.
  *
  * This is intentionally NOT part of the tool result returned to the model.
@@ -512,7 +542,65 @@ export const TaskCreatedEventSchema = z.object({
   workspaceId: z.string(),
   toolCallId: z.string(),
   taskId: z.string(),
+  bashCall: BridgedBashCallSchema.optional(),
   timestamp: z.number().meta({ description: "When the task was created (Date.now())" }),
+});
+
+/** A task(kind: "workspace") call's place in its backend's line for a parallel slot. */
+export const ParallelSlotWaitSchema = z.object({
+  /** 1-based, oldest first, among the calls this Xum process holds: another process's are unknown. */
+  place: z.number().int().positive(),
+  /** Active turns and sub-agents when the call last tried to start. */
+  running: z.number().int().nonnegative(),
+  maxParallel: z.number().int().positive(),
+});
+
+/**
+ * UI-only state of a task(kind: "workspace") call that waits for a parallel slot
+ * (maxParallelAgentTasks). Sent when the wait starts and each time its place changes, then with
+ * `wait: null` once it stops waiting (it started, failed or was interrupted).
+ */
+export const ParallelSlotWaitEventSchema = z.object({
+  type: z.literal("parallel-slot-wait"),
+  workspaceId: z.string(),
+  toolCallId: z.string(),
+  wait: ParallelSlotWaitSchema.nullable(),
+  timestamp: z.number().meta({ description: "When the state changed (Date.now())" }),
+});
+
+/** What a blocking `xum tool` call started (bash-only experiment). */
+export const BridgeCallStartedWorkSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("tasks"), taskIds: z.array(z.string().min(1)).min(1) }),
+  z.object({ kind: z.literal("workflow_run"), runId: z.string().min(1) }),
+]);
+
+/** One `xum tool` call as its workspace's side log tells it (xumToolBridge/bridgeCallLog.ts). */
+export const BridgeCallRecordSchema = z.object({
+  callId: z.string(),
+  messageId: z.string(),
+  /** The bash tool call that ran `xum tool`. */
+  parentToolCallId: z.string(),
+  toolName: z.string(),
+  input: z.unknown(),
+  ts: z.number(),
+  processId: z.string().nullable(),
+  work: BridgeCallStartedWorkSchema.nullable(),
+  /** Null while the call runs. */
+  result: z
+    .object({ output: z.unknown(), ui_only: z.unknown(), ok: z.boolean(), ts: z.number() })
+    .nullable(),
+});
+
+/**
+ * A bridged call started, spawned its work or ended: every side-log append, when it happens, also
+ * after its bash call returned (bridgeCallLiveEvent). With `replay`, a side-log record of a
+ * replayed message, sent before caught-up.
+ */
+export const BridgeCallEventSchema = z.object({
+  type: z.literal("bridge-call"),
+  workspaceId: z.string(),
+  call: BridgeCallRecordSchema,
+  replay: z.boolean().optional(),
 });
 
 export const WorkflowRunAttachedEventSchema = z.object({
@@ -524,6 +612,7 @@ export const WorkflowRunAttachedEventSchema = z.object({
     .optional()
     .meta({ description: "True when this event is emitted during stream replay" }),
   toolCallId: z.string(),
+  bashCall: BridgedBashCallSchema.optional(),
   runId: WorkflowRunIdSchema,
   run: WorkflowRunRecordSchema.optional(),
   timestamp: z.number().meta({ description: "When the workflow run was attached (Date.now())" }),
@@ -546,7 +635,6 @@ export const ToolCallEndEventSchema = z.object({
     .optional()
     .meta({ description: "True when the provider executed the tool server-side" }),
   timestamp: z.number().meta({ description: "When tool call completed (Date.now())" }),
-  parentToolCallId: z.string().optional().meta({ description: "Set for nested PTC calls" }),
 });
 
 export const ReasoningDeltaEventSchema = z.object({
@@ -873,6 +961,7 @@ export const WorkspaceChatMessageSchema = z.discriminatedUnion("type", [
   StreamDeltaEventSchema,
   StreamEndEventSchema,
   StreamAbortEventSchema,
+  StreamRewindEventSchema,
   // Tool events
   ToolCallStartEventSchema,
   ToolCallExecutionStartEventSchema,
@@ -884,7 +973,9 @@ export const WorkspaceChatMessageSchema = z.discriminatedUnion("type", [
   LegacyAdvisorReasoningOutputEventSchema,
   LegacyAdvisorPhaseEventSchema,
   TaskCreatedEventSchema,
+  ParallelSlotWaitEventSchema,
   WorkflowRunAttachedEventSchema,
+  BridgeCallEventSchema,
   // Reasoning events
   ReasoningDeltaEventSchema,
   ReasoningEndEventSchema,

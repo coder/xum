@@ -188,7 +188,7 @@ For SSH workspaces, hooks execute **on the remote machine**.
 
 <Accordion title="Timeouts">
 
-Hooks must complete within **10 seconds** or they're terminated. Long-running tools (builds, tests) don't count against this—only hook execution time.
+Hooks have **10 seconds** to finish. A project-level `tool_post` following a file edit has **2 minutes** so a formatter can install dependencies in a fresh checkout. Time spent running the tool itself does not count against the hook timeout.
 
 Keep hooks fast—if you need longer operations, consider running them asynchronously or in the background.
 
@@ -354,30 +354,32 @@ If a value is too large for the environment or contains a NUL byte, Xum omits it
 <details>
 <summary>attach_file (3)</summary>
 
-| Env var                     | JSON path   | Type   | Description                                  |
-| --------------------------- | ----------- | ------ | -------------------------------------------- |
-| `XUM_TOOL_INPUT_FILENAME`   | `filename`  | string | Filename override shown to the model         |
-| `XUM_TOOL_INPUT_MEDIA_TYPE` | `mediaType` | string | Media type override for ambiguous extensions |
-| `XUM_TOOL_INPUT_PATH`       | `path`      | string | File path (absolute or relative)             |
+| Env var                     | JSON path   | Type   | Description                                                |
+| --------------------------- | ----------- | ------ | ---------------------------------------------------------- |
+| `XUM_TOOL_INPUT_FILENAME`   | `filename`  | string | Filename override shown to the model                       |
+| `XUM_TOOL_INPUT_MEDIA_TYPE` | `mediaType` | string | Media type override for ambiguous extensions               |
+| `XUM_TOOL_INPUT_PATH`       | `path`      | string | File path (absolute or relative); $XUM_SCRATCH_DIR expands |
 
 </details>
 
 <details>
-<summary>bash (11)</summary>
+<summary>bash (13)</summary>
 
-| Env var                                 | JSON path                | Type    | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| --------------------------------------- | ------------------------ | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `XUM_TOOL_INPUT_DISPLAY_NAME`           | `display_name`           | string  | Human-readable process name, e.g. 'Dev Server'                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| `XUM_TOOL_INPUT_MODEL_INTENT`           | `model_intent`           | string  | User-facing purpose shown in collapsed chat: a present-participle phrase under 100 chars (e.g. 'Running the unit tests'), without the command or duration, which Xum shows.                                                                                                                                                                                                                                                                                                                                               |
-| `XUM_TOOL_INPUT_MONITOR_COOLDOWN_MS`    | `monitor.cooldown_ms`    | number  | Coalesce matches within this many ms into one wake (default 1000).                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| `XUM_TOOL_INPUT_MONITOR_FILTER`         | `monitor.filter`         | string  | Regex applied to each complete output line.                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| `XUM_TOOL_INPUT_MONITOR_FILTER_EXCLUDE` | `monitor.filter_exclude` | boolean | Wake on lines that do not match filter instead.                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| `XUM_TOOL_INPUT_MONITOR_MAX_EVENTS`     | `monitor.max_events`     | number  | Retire after this many matches; the process keeps running and no exit wake follows.                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| `XUM_TOOL_INPUT_MONITOR_WAKE_ON_EXIT`   | `monitor.wake_on_exit`   | boolean | Also wake when the process settles, even without a match (default true).                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `XUM_TOOL_INPUT_OUTSIDE_SANDBOX_REASON` | `outside_sandbox_reason` | string  | Only after the sandbox blocked this script: why it must run outside the sandbox. The user must approve it; a denial fails the call.                                                                                                                                                                                                                                                                                                                                                                                       |
-| `XUM_TOOL_INPUT_RUN_IN_BACKGROUND`      | `run_in_background`      | boolean | Run without blocking, for commands over ~5s (builds, dev servers, watchers); not for quick, interactive (no stdin), or real-time-output commands. Returns a taskId (bash:&lt;processId&gt;) at once: task_await reads new output, task_stop stops it, task_list lists it. Lives until timeout_secs, termination, or workspace removal. Without a monitor it never wakes you. Do not task_await it in the same parallel batch as this call, and do not poll task_await while it runs; await only when you need the output. |
-| `XUM_TOOL_INPUT_SCRIPT`                 | `script`                 | string  | Bash script to run                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| `XUM_TOOL_INPUT_TIMEOUT_SECS`           | `timeout_secs`           | number  | Seconds: foreground kill deadline, or background max lifetime. Omitted: foreground gets a 60s kill deadline; a command started in the background has no kill deadline. Start small; raise on retry.                                                                                                                                                                                                                                                                                                                       |
+| Env var                                           | JSON path                          | Type    | Description                                                                                                                                                                                                                                                                                                                                                                                                        |
+| ------------------------------------------------- | ---------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `XUM_TOOL_INPUT_DISPLAY_NAME`                     | `display_name`                     | string  | Human-readable process name, e.g. 'Dev Server'                                                                                                                                                                                                                                                                                                                                                                     |
+| `XUM_TOOL_INPUT_MODEL_INTENT`                     | `model_intent`                     | string  | Purpose shown in collapsed chat: a present-participle phrase under 100 chars (e.g. 'Running the unit tests'), without the command or duration.                                                                                                                                                                                                                                                                     |
+| `XUM_TOOL_INPUT_MONITOR_COOLDOWN_MS`              | `monitor.cooldown_ms`              | number  | Coalesce matches within this many ms into one wake (default 1000).                                                                                                                                                                                                                                                                                                                                                 |
+| `XUM_TOOL_INPUT_MONITOR_DURABLE_CONTEXT`          | `monitor.durable.context`          | enum    | Default reset.                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `XUM_TOOL_INPUT_MONITOR_DURABLE_EXPIRES_IN_HOURS` | `monitor.durable.expires_in_hours` | number  | Default 168; 0 = never.                                                                                                                                                                                                                                                                                                                                                                                            |
+| `XUM_TOOL_INPUT_MONITOR_FILTER`                   | `monitor.filter`                   | string  | Regex applied to each complete output line.                                                                                                                                                                                                                                                                                                                                                                        |
+| `XUM_TOOL_INPUT_MONITOR_FILTER_EXCLUDE`           | `monitor.filter_exclude`           | boolean | Wake on lines that do not match filter instead.                                                                                                                                                                                                                                                                                                                                                                    |
+| `XUM_TOOL_INPUT_MONITOR_MAX_EVENTS`               | `monitor.max_events`               | number  | Match cap: no exit wake. Plain process continues; durable watcher ends.                                                                                                                                                                                                                                                                                                                                            |
+| `XUM_TOOL_INPUT_MONITOR_WAKE_ON_EXIT`             | `monitor.wake_on_exit`             | boolean | Plain only: also wake on exit, kill or timeout (default true).                                                                                                                                                                                                                                                                                                                                                     |
+| `XUM_TOOL_INPUT_OUTSIDE_SANDBOX_REASON`           | `outside_sandbox_reason`           | string  | Only after the sandbox blocked this script: why it must run outside it. The user must approve; a denial fails the call.                                                                                                                                                                                                                                                                                            |
+| `XUM_TOOL_INPUT_RUN_IN_BACKGROUND`                | `run_in_background`                | boolean | Run without blocking, for commands over ~5s (builds, dev servers, watchers); not for quick, interactive (no stdin), or real-time-output commands. Returns a taskId (bash:&lt;processId&gt;) at once: task_await reads new output, task_stop stops it, task_list lists it. Lives until timeout_secs, termination, or workspace removal. Without a monitor it never wakes you. Do not poll task_await while it runs. |
+| `XUM_TOOL_INPUT_SCRIPT`                           | `script`                           | string  | Bash script to run                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `XUM_TOOL_INPUT_TIMEOUT_SECS`                     | `timeout_secs`                     | number  | Seconds: foreground kill deadline, or background max lifetime. Omitted: 60s in the foreground; none for a command started in the background. Start small; raise on retry.                                                                                                                                                                                                                                          |
 
 </details>
 
@@ -399,16 +401,6 @@ If a value is too large for the environment or contains a NUL byte, Xum omits it
 | `XUM_TOOL_INPUT_FILTER_EXCLUDE` | `filter_exclude` | boolean | Drop matching lines instead. Dropped lines do not end the wait, so a long timeout wakes only on meaningful output. Requires filter. |
 | `XUM_TOOL_INPUT_PROCESS_ID`     | `process_id`     | string  | Background process ID                                                                                                               |
 | `XUM_TOOL_INPUT_TIMEOUT_SECS`   | `timeout_secs`   | number  | Max seconds to wait for new output; returns early on output or exit. Use &gt;15s only when no parallel work remains.                |
-
-</details>
-
-<details>
-<summary>code_execution (2)</summary>
-
-| Env var                       | JSON path      | Type   | Description                                                                                          |
-| ----------------------------- | -------------- | ------ | ---------------------------------------------------------------------------------------------------- |
-| `XUM_TOOL_INPUT_CODE`         | `code`         | string | JavaScript to run. xum.\* calls are synchronous (no await); mux.\* is an alias. 'return' the result. |
-| `XUM_TOOL_INPUT_TIMEOUT_SECS` | `timeout_secs` | number | Timeout in seconds (default 300, max 3600); raise it for sub-agents that may take 5-15+ minutes.     |
 
 </details>
 
@@ -667,16 +659,6 @@ If a value is too large for the environment or contains a NUL byte, Xum omits it
 </details>
 
 <details>
-<summary>refinement_rollback (2)</summary>
-
-| Env var                 | JSON path | Type   | Description                  |
-| ----------------------- | --------- | ------ | ---------------------------- |
-| `XUM_TOOL_INPUT_ID`     | `id`      | string | Refinement row (envelope) id |
-| `XUM_TOOL_INPUT_REASON` | `reason`  | string | Why, recorded in the journal |
-
-</details>
-
-<details>
 <summary>review_pane_update (4)</summary>
 
 | Env var                                | JSON path                | Type   | Description                                                                                                                       |
@@ -714,6 +696,16 @@ If a value is too large for the environment or contains a NUL byte, Xum omits it
 | `XUM_TOOL_INPUT_UNTIL`              | `until`              | string  | —           |
 | `XUM_TOOL_INPUT_WINDOW_ID`          | `window_id`          | string  | —           |
 | `XUM_TOOL_INPUT_WORKSPACE_ID`       | `workspace_id`       | string  | —           |
+
+</details>
+
+<details>
+<summary>set_budget (2)</summary>
+
+| Env var                  | JSON path | Type   | Description                         |
+| ------------------------ | --------- | ------ | ----------------------------------- |
+| `XUM_TOOL_INPUT_MINUTES` | `minutes` | number | Time limit in minutes of wall time. |
+| `XUM_TOOL_INPUT_USD`     | `usd`     | number | Spending limit in US dollars.       |
 
 </details>
 
@@ -769,7 +761,7 @@ If a value is too large for the environment or contains a NUL byte, Xum omits it
 | ---------------------------------------------- | ----------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `XUM_TOOL_INPUT_AGENT_ID`                      | `agentId`                     | string  | —                                                                                                                                                                                                                                                                                       |
 | `XUM_TOOL_INPUT_DESKTOP`                       | `desktop`                     | enum    | Child desktop: "shared" (yours) or "isolated"; default shared for agentId="desktop". One active shared child at a time; n &gt; 1 needs isolated. Human, shell and CDP input still reach a shared desktop.                                                                               |
-| `XUM_TOOL_INPUT_ISOLATION`                     | `isolation`                   | enum    | "fork" (default): an isolated copy from committed state. "none": this checkout (sees uncommitted changes, skips fork and init); only for read-only work or a child told not to edit shared files.                                                                                       |
+| `XUM_TOOL_INPUT_ISOLATION`                     | `isolation`                   | enum    | "fork" (default): an isolated copy from committed state. "none": this checkout (sees uncommitted changes, skips fork and init); only for read-only work or a child told not to edit shared files. With n, every candidate works in it and sees the others' edits.                       |
 | `XUM_TOOL_INPUT_KIND`                          | `kind`                        | enum    | Default "subagent".                                                                                                                                                                                                                                                                     |
 | `XUM_TOOL_INPUT_MODEL`                         | `model`                       | string  | Model override (alias, provider:model, or a skill's slug such as opus-xhigh; see models_list). Only when the user or an invoked skill asks; default inherits yours. Stays pinned when reawakened.                                                                                       |
 | `XUM_TOOL_INPUT_N`                             | `n`                           | number  | Best-of count; omit for a single task.                                                                                                                                                                                                                                                  |
@@ -833,25 +825,6 @@ If a value is too large for the environment or contains a NUL byte, Xum omits it
 </details>
 
 <details>
-<summary>task_message_parent (1)</summary>
-
-| Env var                  | JSON path | Type   | Description                                 |
-| ------------------------ | --------- | ------ | ------------------------------------------- |
-| `XUM_TOOL_INPUT_MESSAGE` | `message` | string | Message to queue for your parent workspace. |
-
-</details>
-
-<details>
-<summary>task_message_sibling (2)</summary>
-
-| Env var                  | JSON path | Type   | Description                                                  |
-| ------------------------ | --------- | ------ | ------------------------------------------------------------ |
-| `XUM_TOOL_INPUT_MESSAGE` | `message` | string | Message to deliver to the sibling task.                      |
-| `XUM_TOOL_INPUT_TASK_ID` | `task_id` | string | Sibling task ID; it must share your direct parent workspace. |
-
-</details>
-
-<details>
 <summary>task_remove (3)</summary>
 
 | Env var                           | JSON path           | Type    | Description                                                                                                                                                                         |
@@ -875,11 +848,11 @@ If a value is too large for the environment or contains a NUL byte, Xum omits it
 <details>
 <summary>task_send_message (3)</summary>
 
-| Env var                              | JSON path             | Type   | Description                                                                                                                                                    |
-| ------------------------------------ | --------------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `XUM_TOOL_INPUT_MESSAGE`             | `message`             | string | Peer and upward sends are capped at 16384 characters.                                                                                                          |
-| `XUM_TOOL_INPUT_QUEUE_DISPATCH_MODE` | `queue_dispatch_mode` | enum   | If the target is busy: "tool-end" (default) after its next tool call, or "turn-end" after its turn. A peer's hold-until-turn-end setting overrides "tool-end". |
-| `XUM_TOOL_INPUT_TASK_ID`             | `task_id`             | string | Target workspace ID or sub-agent task ID.                                                                                                                      |
+| Env var                              | JSON path             | Type   | Description                                                                                                                                                        |
+| ------------------------------------ | --------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `XUM_TOOL_INPUT_MESSAGE`             | `message`             | string | At most 16384 characters.                                                                                                                                          |
+| `XUM_TOOL_INPUT_QUEUE_DISPATCH_MODE` | `queue_dispatch_mode` | enum   | If the target is busy: "tool-end" (default) after its next tool call, or "turn-end" after its turn. The target's hold-until-turn-end setting overrides "tool-end". |
+| `XUM_TOOL_INPUT_TASK_ID`             | `task_id`             | string | Target workspace ID or sub-agent task ID.                                                                                                                          |
 
 </details>
 
@@ -894,15 +867,16 @@ If a value is too large for the environment or contains a NUL byte, Xum omits it
 </details>
 
 <details>
-<summary>task_workspace_lifecycle (5)</summary>
+<summary>task_workspace_lifecycle (6)</summary>
 
-| Env var                                       | JSON path                      | Type    | Description                                                                                 |
-| --------------------------------------------- | ------------------------------ | ------- | ------------------------------------------------------------------------------------------- |
-| `XUM_TOOL_INPUT_ACTION`                       | `action`                       | enum    | "archive" hides and suspends the workspace, keeping its state; "unarchive" restores it.     |
-| `XUM_TOOL_INPUT_INTERRUPT_ACTIVE`             | `interrupt_active`             | boolean | Archive only: interrupt the target's active workspace turns first (default false).          |
-| `XUM_TOOL_INPUT_TARGETS_<INDEX>_TASK_ID`      | `targets[<INDEX>].taskId`      | string  | —                                                                                           |
-| `XUM_TOOL_INPUT_TARGETS_<INDEX>_WORKSPACE_ID` | `targets[<INDEX>].workspaceId` | string  | —                                                                                           |
-| `XUM_TOOL_INPUT_TARGETS_COUNT`                | `targets.length`               | number  | Number of elements in targets (Exactly one of taskId (wst\_...) or workspaceId per target.) |
+| Env var                                       | JSON path                      | Type    | Description                                                                                                                                                                                                                                                                                                                                                                                                       |
+| --------------------------------------------- | ------------------------------ | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `XUM_TOOL_INPUT_ACTION`                       | `action`                       | enum    | "archive" hides and suspends the workspace, keeping its state; "unarchive" restores it.                                                                                                                                                                                                                                                                                                                           |
+| `XUM_TOOL_INPUT_FORCE`                        | `force`                        | boolean | Archive only: delete the saved state that archive otherwise refuses to lose: a checkout under the "Delete checkout" policy, a dedicated Coder workspace under the Coder "delete" policy, and untracked files a snapshot archive drops (target and sub-agents). The result lists what was deleted. Ignored by unarchive. Set it only when the user asked for cleanup or the work is provably saved. Default false. |
+| `XUM_TOOL_INPUT_INTERRUPT_ACTIVE`             | `interrupt_active`             | boolean | Archive only: interrupt the target's active workspace turns first (default false).                                                                                                                                                                                                                                                                                                                                |
+| `XUM_TOOL_INPUT_TARGETS_<INDEX>_TASK_ID`      | `targets[<INDEX>].taskId`      | string  | —                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `XUM_TOOL_INPUT_TARGETS_<INDEX>_WORKSPACE_ID` | `targets[<INDEX>].workspaceId` | string  | —                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `XUM_TOOL_INPUT_TARGETS_COUNT`                | `targets.length`               | number  | Number of elements in targets (Exactly one of taskId (wst\_...) or workspaceId per target.)                                                                                                                                                                                                                                                                                                                       |
 
 </details>
 
@@ -917,13 +891,14 @@ If a value is too large for the environment or contains a NUL byte, Xum omits it
 </details>
 
 <details>
-<summary>todo_write (3)</summary>
+<summary>todo_write (4)</summary>
 
-| Env var                                | JSON path                | Type   | Description                 |
-| -------------------------------------- | ------------------------ | ------ | --------------------------- |
-| `XUM_TOOL_INPUT_TODOS_<INDEX>_CONTENT` | `todos[<INDEX>].content` | string | Task text                   |
-| `XUM_TOOL_INPUT_TODOS_<INDEX>_STATUS`  | `todos[<INDEX>].status`  | enum   | Task status                 |
-| `XUM_TOOL_INPUT_TODOS_COUNT`           | `todos.length`           | number | Number of elements in todos |
+| Env var                                   | JSON path                  | Type   | Description                                                                                                         |
+| ----------------------------------------- | -------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------- |
+| `XUM_TOOL_INPUT_TODOS_<INDEX>_CONTENT`    | `todos[<INDEX>].content`   | string | Task text                                                                                                           |
+| `XUM_TOOL_INPUT_TODOS_<INDEX>_STATUS`     | `todos[<INDEX>].status`    | enum   | Task status                                                                                                         |
+| `XUM_TOOL_INPUT_TODOS_<INDEX>_WAITING_ON` | `todos[<INDEX>].waitingOn` | string | What this open item waits on (the user, CI, a review, a merge queue, a background job); omit when nothing blocks it |
+| `XUM_TOOL_INPUT_TODOS_COUNT`              | `todos.length`             | number | Number of elements in todos                                                                                         |
 
 </details>
 

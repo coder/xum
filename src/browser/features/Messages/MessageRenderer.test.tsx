@@ -14,6 +14,9 @@ import {
 } from "@/common/utils/agentMessageEnvelope";
 import {
   BACKGROUND_WORK_WAKE_OPENINGS,
+  BASH_ONLY_LAYOUT_TURN_END_NUDGE,
+  BASH_ONLY_STATUS_PAGE_AGENT_TURN_END_NUDGE,
+  BASH_ONLY_TODO_TURN_END_NUDGE,
   LAYOUT_TURN_END_NUDGE,
   STATUS_PAGE_AGENT_TURN_END_NUDGE,
   STATUS_PAGE_TURN_END_NUDGE,
@@ -762,6 +765,10 @@ describe("MessageRenderer background work wake rows", () => {
 const NUDGE_TEXT_7027 =
   "<notification>\nYou ended your turn, but your TODO list still has pending or in-progress items. First finish the open items that are still in scope and that you can do now. Then update the list with todo_write so it matches what you actually did: mark finished items completed and remove items you dropped. If an item stays open on purpose, for example because it waits for the user, keep it and say why in one sentence.\n</notification>";
 
+// The text #7503 shipped (flat) and #8554 (bash-only), before items recorded waitingOn.
+const nudgeText7503 = (todoWrite: string) =>
+  `<notification>\nYou ended your turn, but your TODO list still has pending or in-progress items. First finish the open items that are still in scope and that you can do now. Do not start an item that you said waits on something. Then update the list with ${todoWrite} so it matches what you actually did: mark finished items completed and remove items you dropped. If an item stays open on purpose, for example because it waits for the user, keep it and say why in one sentence.\n</notification>`;
+
 describe("MessageRenderer TODO nudge rows", () => {
   beforeEach(() => {
     saveDomGlobals();
@@ -831,6 +838,17 @@ describe("MessageRenderer TODO nudge rows", () => {
     expect(joined.getByText(/Run the failing tests again/)).toBeDefined();
   });
 
+  test.each(["todo_write", "`xum tool todo_write`"])(
+    "collapses a nudge stored with the #7503 text naming %s as a current nudge",
+    (todoWrite) => {
+      const view = renderNudge(nudgeText7503(todoWrite), true);
+      expect(view.container.querySelector("[data-todo-turn-end-nudge]")).not.toBeNull();
+      expect(
+        view.getByText("Asked the agent to update its TODO list and finish open items")
+      ).toBeDefined();
+    }
+  );
+
   test("collapses a TODO and status page nudge stored with the #7027 TODO text", () => {
     const both = renderNudge(`${NUDGE_TEXT_7027}\n\n${STATUS_PAGE_TURN_END_NUDGE}`, true);
     expect(both.container.querySelector("[data-status-page-turn-end-nudge]")).not.toBeNull();
@@ -880,6 +898,25 @@ describe("MessageRenderer TODO nudge rows", () => {
     for (const ask of ["TODO list", "status page"]) {
       expect(summary.includes(ask)).toBe(named.includes(ask));
     }
+  });
+
+  // A bash-only turn's nudges name `xum tool` commands; the rows collapse the same way.
+  test("collapses a bash-only turn's nudges like the flat ones", () => {
+    const todo = renderNudge(BASH_ONLY_TODO_TURN_END_NUDGE, true);
+    expect(todo.container.querySelector("[data-todo-turn-end-nudge]")).not.toBeNull();
+    cleanup();
+    const statusPage = renderNudge(
+      `${BASH_ONLY_TODO_TURN_END_NUDGE}\n\n${BASH_ONLY_STATUS_PAGE_AGENT_TURN_END_NUDGE}`,
+      true
+    );
+    expect(statusPage.container.querySelector("[data-status-page-turn-end-nudge]")).not.toBeNull();
+    cleanup();
+    const layout = renderNudge(
+      `${BASH_ONLY_TODO_TURN_END_NUDGE}\n\n${BASH_ONLY_LAYOUT_TURN_END_NUDGE}`,
+      true
+    );
+    expect(layout.container.querySelector("[data-layout-turn-end-nudge]")).not.toBeNull();
+    expect(layout.getByText(/^Asked the agent to /).textContent).toContain("TODO list");
   });
 
   test("keeps a full bubble for a typed layout nudge and one joined to a plugin's prompt", () => {
@@ -1311,7 +1348,7 @@ describe("MessageRenderer agent peer message rows", () => {
   });
 
   test("does not flag an envelope that a family message quotes", () => {
-    // A family message (task_message_parent) is another agent's text, shown as an assistant row:
+    // A family message (an old history row) is another agent's text, shown as an assistant row:
     // an envelope it quotes was not written by this agent.
     const text = `[Untrusted family message from child task task-child (Child)]\n${peerEnvelope}`;
     const family = renderBuiltAssistant(text, {

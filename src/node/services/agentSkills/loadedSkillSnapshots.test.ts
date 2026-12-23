@@ -1,6 +1,9 @@
 import { describe, expect, it } from "bun:test";
 
-import { createMuxMessage, type MuxMessage } from "@/common/types/message";
+import { createMuxMessage, type MuxMessage, type MuxMessageMetadata } from "@/common/types/message";
+import type { BridgeCallRecord } from "@/common/types/stream";
+import type { ToolOutputUiOnly } from "@/common/types/tools";
+import { bridgeCallsByBashCall } from "@/common/utils/tools/bridgeCalls";
 import { renderAgentSkillSnapshotText } from "@/common/utils/agentSkills/skillSnapshot";
 
 import {
@@ -89,6 +92,62 @@ function createSyntheticSkillSnapshotMessage(args: {
 }
 
 describe("extractLoadedSkillSnapshotsFromMessages", () => {
+  // Bash-only: a skill read through `xum tool` has no row; the side log keys it by its bash call.
+  it("extracts the agent_skill_read calls a bash call made through xum tool", () => {
+    const skillRead = (name: string, parent: string, ok = true): BridgeCallRecord => ({
+      callId: `xumtool-${name}`,
+      messageId: "m1",
+      parentToolCallId: parent,
+      toolName: "agent_skill_read",
+      input: { name },
+      ts: 1,
+      processId: null,
+      work: null,
+      result: {
+        // A failed read answers as the tool does: no skill, and an error.
+        output: ok
+          ? {
+              success: true,
+              skill: {
+                scope: "project",
+                directoryName: name,
+                frontmatter: { name, description: `${name} description` },
+                body: `${name} body`,
+              },
+            }
+          : { success: false, error: `Skill not found: ${name}` },
+        ui_only: null,
+        ok,
+        ts: 2,
+      },
+    });
+    const message: MuxMessage = {
+      id: "m1",
+      role: "assistant",
+      parts: [
+        {
+          type: "dynamic-tool",
+          toolCallId: "bash-1",
+          toolName: "bash",
+          state: "output-available",
+          input: { command: "xum tool agent_skill_read --name bridged", description: "read" },
+          output: { success: true, output: "", exitCode: 0, wall_duration_ms: 1 },
+        },
+      ],
+    };
+    const bridged = bridgeCallsByBashCall([
+      skillRead("bridged", "bash-1"),
+      // A failed call, and a call of a bash call this window does not hold, load nothing.
+      skillRead("failed", "bash-1", false),
+      skillRead("elsewhere", "bash-9"),
+    ]);
+
+    const snapshots = extractLoadedSkillSnapshotsFromMessages([message], bridged);
+    expect(snapshots.map((snapshot) => snapshot.name)).toEqual(["bridged"]);
+    expect(snapshots[0].body).toContain("bridged body");
+    expect(extractLoadedSkillSnapshotsFromMessages([message])).toEqual([]);
+  });
+
   it("extracts snapshots from nested agent_skill_read records inside code_execution", () => {
     // Exclusive PTC: skill reads happen as nested xum.agent_skill_read calls,
     // so the snapshot must be recovered from the code_execution record.
@@ -986,29 +1045,31 @@ describe("project skill content in persisted tool results", () => {
     // text may quote a project skill, so across the trust boundary they are
     // unknown and withheld like a stamped one. Compaction and branch summaries
     // alike.
+    // Older builds wrote these types; MuxMessageMetadata no longer has them.
+    const legacyMetadata = (type: string) => ({ type }) as unknown as MuxMessageMetadata;
     const legacyCompaction = createMuxMessage("legacy-compaction", "assistant", "Older summary", {
       compacted: "user",
       compactionBoundary: true,
     });
     const legacyBranch = createMuxMessage("legacy-branch", "assistant", "Branch summary text", {
       synthetic: true,
-      muxMetadata: { type: "branch-summary" },
+      muxMetadata: legacyMetadata("branch-summary"),
     });
     const cleanBranch = createMuxMessage("clean-branch", "assistant", "Branch summary text", {
       synthetic: true,
       carriesProjectSkillContent: false,
-      muxMetadata: { type: "branch-summary" },
+      muxMetadata: legacyMetadata("branch-summary"),
     });
     // /refine's proposal and audit rows are summaries of the distilled
     // transcript too: markerless (legacy) ones are unknown, stamped ones tell.
     const legacyRefine = createMuxMessage("legacy-refine", "assistant", "Refine summary text", {
       synthetic: true,
-      muxMetadata: { type: "refine-summary" },
+      muxMetadata: legacyMetadata("refine-summary"),
     });
     const cleanRefine = createMuxMessage("clean-refine", "assistant", "Refine summary text", {
       synthetic: true,
       carriesProjectSkillContent: false,
-      muxMetadata: { type: "refine-summary" },
+      muxMetadata: legacyMetadata("refine-summary"),
     });
     const ordinary = createMuxMessage("ordinary", "assistant", "Just an answer", { timestamp: 1 });
     expect(rowCarriesProjectSkillContent(legacyCompaction)).toBe(true);
@@ -1139,6 +1200,36 @@ describe("stamped server-generated rows and task report outputs", () => {
     // An unstamped ordinary turn is clean.
     const clean = createMuxMessage("clean", "assistant", "Plain reply", { timestamp: 5 });
     expect(withholdProjectSkillContentFromRequest([own, clean])[1]).toBe(clean);
+  });
+
+  it("withholds a bash result marked as made with project skill content in context", () => {
+    // A bash-only turn reads a skill through a bridged call: the result is one text blob with
+    // no nested record to redact, so the mark decides for the whole row.
+    const bashRow = (id: string, uiOnly?: ToolOutputUiOnly) =>
+      createMuxMessage(id, "assistant", "", { timestamp: 1 }, [
+        { type: "text", text: "It says: SKILL BODY" },
+        {
+          type: "dynamic-tool",
+          toolCallId: `${id}-call`,
+          toolName: "bash",
+          input: { script: "xum tool agent_skill_read" },
+          state: "output-available",
+          output: {
+            success: true,
+            output: "SKILL BODY",
+            exitCode: 0,
+            wall_duration_ms: 1,
+            ...(uiOnly ? { ui_only: uiOnly } : {}),
+          },
+        },
+      ]);
+    const marked = bashRow("marked", { project_skill_content: { carried: true } });
+    const clean = bashRow("clean");
+    expect(messagesCarryProjectSkillContent([marked])).toBe(true);
+    expect(messagesCarryProjectSkillContent([clean])).toBe(false);
+    const [redacted, untouched] = redactProjectSkillToolResults([marked, clean]);
+    expect(JSON.stringify(redacted)).not.toContain("SKILL BODY");
+    expect(untouched).toBe(clean);
   });
 
   it("classifies task and task_await results by their report provenance stamp", () => {

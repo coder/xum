@@ -45,11 +45,23 @@ export function getCredentialSetupCopy(provider: string): CredentialSetupCopy | 
   };
 }
 
+/** The errors whose own message is the whole display text. */
+const MESSAGE_ONLY_TYPES = [
+  "context_budget_blocked",
+  "plan_review_feedback_edit_blocked",
+  "session_tape_replay",
+  "nothing_to_send",
+] as const satisfies ReadonlyArray<SendMessageError["type"]>;
+type MessageOnlyError = Extract<SendMessageError, { type: (typeof MESSAGE_ONLY_TYPES)[number] }>;
+const isMessageOnlyError = (error: SendMessageError): error is MessageOnlyError =>
+  (MESSAGE_ONLY_TYPES as readonly string[]).includes(error.type);
+
 /**
  * Format a SendMessageError into a user-friendly message
  * Returns both the message and an optional command suggestion
  */
 export function formatSendMessageError(error: SendMessageError): FormattedError {
+  if (isMessageOnlyError(error)) return { message: error.message };
   switch (error.type) {
     case "api_key_not_found": {
       const setupCopy = getCredentialSetupCopy(error.provider);
@@ -119,9 +131,6 @@ export function formatSendMessageError(error: SendMessageError): FormattedError 
         message: error.message,
       };
 
-    case "context_budget_blocked":
-      return { message: error.message };
-
     case "context_budget_exceeded":
       return {
         message: `Estimated request for ${error.model} exceeds its usable context budget of ${error.hardCeiling} tokens.`,
@@ -130,10 +139,6 @@ export function formatSendMessageError(error: SendMessageError): FormattedError 
 
     case "history-changed":
       return { message: EDIT_HISTORY_CHANGED_MESSAGE };
-
-    case "plan_review_feedback_edit_blocked":
-    case "session_tape_replay":
-      return { message: error.message };
 
     case "plugin_blocked":
       return { message: formatPluginBlockedMessage(error.plugin, error.reason) };

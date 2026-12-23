@@ -1,6 +1,6 @@
-import { isProjectTrusted } from "@/node/utils/projectTrust";
-import { messagesCarryProjectSkillContent } from "@/node/services/agentSkills/loadedSkillSnapshots";
+import { launchesTurnOf } from "@/common/utils/launchesTurn";
 import { humanId } from "human-id";
+import { assertParentAdmitsChild } from "@/node/services/creatorAdmission";
 import { isModelHiddenMessage } from "@/common/utils/messages/modelHiddenMessages";
 import { removeRuntimeScratchDir } from "@/node/runtime/runtimeScratchDir";
 import type { ContextManagementService } from "./contextManagement/contextManagementService";
@@ -20,6 +20,7 @@ import {
 import * as path from "path";
 import { isDeepStrictEqual } from "util";
 import {
+  TASK_TERMINATION_STOP_STREAM_AGGREGATE_TIMEOUT_MS,
   TASK_TERMINATION_STOP_STREAM_TIMEOUT_MS,
   WORKSPACE_NAME_GENERATION_TIMEOUT_MS,
 } from "@/constants/terminationTimeouts";
@@ -43,6 +44,7 @@ import assert from "@/common/utils/assert";
 import { AsyncSemaphore } from "@/node/utils/concurrency/asyncSemaphore";
 import { DEFAULT_WORKTREE_ARCHIVE_BEHAVIOR } from "@/common/config/worktreeArchiveBehavior";
 import type { WorktreeArchiveBehavior } from "@/common/config/worktreeArchiveBehavior";
+import { listCheckoutBorrowers, sharedCheckoutOwner } from "@/node/config/sharedTaskCheckouts";
 import type { CoderWorkspaceArchiveBehavior } from "@/common/config/coderArchiveBehavior";
 import { DEFAULT_CODER_ARCHIVE_BEHAVIOR } from "@/common/config/coderArchiveBehavior";
 import type { WorktreeArchiveSnapshot } from "@/common/schemas/project";
@@ -55,6 +57,7 @@ import {
 } from "@/common/utils/pin";
 import { SCRATCH_PROJECT_CONFIG_KEY } from "@/common/constants/scratch";
 import { STOP_UNRECORDED_MESSAGE } from "@/common/constants/workspace";
+import { HELD_REPORT_TURN_NOTE } from "@/common/utils/machineTurnPrompts";
 import { MULTI_PROJECT_CONFIG_KEY } from "@/common/constants/multiProject";
 import type { CompactionCompletionMetadata } from "@/common/types/compaction";
 import {
@@ -64,12 +67,14 @@ import {
   workspacesSharingPlanDirectory,
   type Config,
 } from "@/node/config";
+import { delegatedWorkStampOf } from "@/node/config/delegatedWork";
 import type { ProjectConfig, ProjectsConfig, Workspace } from "@/common/types/project";
 import type { Result } from "@/common/types/result";
 import { Ok, Err } from "@/common/types/result";
 import { askUserQuestionManager } from "@/node/services/askUserQuestionManager";
 import { delegatedToolCallManager } from "@/node/services/delegatedToolCallManager";
 import { log } from "@/node/services/log";
+import { BRIDGE_CALL_LOG_FILE } from "@/node/services/xumToolBridge/bridgeCallLog";
 import {
   isSessionTapeReplayMode,
   SESSION_TAPE_REPLAY_READ_ONLY_MESSAGE,
@@ -77,7 +82,7 @@ import {
 import { eventSpine } from "@/node/services/events/eventSpine";
 import { codexPluginHookService } from "@/node/services/agentPlugins/codexHookService";
 import { agentPluginHookService } from "@/node/services/agentPlugins/hookService";
-import { sandboxHostService } from "@/node/services/sandbox/sandboxHostService";
+import { discardDerivedContextState } from "@/node/services/contextDiscard";
 import { isPathInsideDir } from "@/node/utils/pathUtils";
 import type { ExtensionAgentStatus } from "@/node/utils/extensionMetadata";
 import {
@@ -90,6 +95,7 @@ import {
 import type { QueueCutCutter } from "@/node/services/messageQueue";
 import { cancelReasonBeforeAcceptance } from "@/node/services/messageQueue";
 import type { HistoryService } from "@/node/services/historyService";
+import { findOneShotJobTurnSelection } from "@/node/services/oneShotJobTurnSelection";
 import type { AIService } from "@/node/services/aiService";
 import type { StreamManager } from "@/node/services/streamManager";
 import type { InitStateManager } from "@/node/services/initStateManager";
@@ -103,6 +109,7 @@ import {
   isStreamErrorEvent,
   isStreamStartEvent,
   isSuccessfulToolResult,
+  isBridgeCallEvent,
   isToolCallEndEvent,
   isWorkspaceEvent,
   statusSetResultStatus,
@@ -113,6 +120,12 @@ import { nodeSessionFiles } from "@/node/services/sessionFiles/nodeSessionFiles"
 import { readTodosForSessionDir } from "@/node/services/todos/todoStorage";
 import { normalizeLegacyMuxMetadata } from "@/node/utils/messages/legacy";
 import type { TelemetryService } from "@/node/services/telemetryService";
+import type { XumToolBridgeService } from "@/node/services/xumToolBridge/xumToolBridgeService";
+import {
+  NO_JOB_ACTIVITY,
+  readJobActivity,
+  type JobActivity,
+} from "@/node/utils/processGroupActivity";
 import type { ExperimentsService } from "@/node/services/experimentsService";
 import { ARTIFACT_INTERACTION_METADATA_RESERVED_MESSAGE } from "@/common/constants/artifactInteractions";
 import {
@@ -159,7 +172,7 @@ import {
   validateWorkspaceBranchName,
   validateWorkspaceName,
 } from "@/common/utils/validation/workspaceValidation";
-import { ensurePrivateDir, isErrnoWithCode } from "@/node/utils/fs";
+import { ensurePrivateDir, isErrnoWithCode, realpathKeepingBackslash } from "@/node/utils/fs";
 import {
   CHAT_FILE_NAME,
   CHAT_ARCHIVE_FILE_NAME,
@@ -207,10 +220,9 @@ import {
 } from "@/node/services/utils/messageIds";
 import { fileExists } from "@/node/utils/runtime/fileExists";
 import {
-  clearPendingBranchSummary,
   deriveSideChannelModelCandidates,
-  startAbandonedBranchSummaryInBackground,
-} from "@/node/services/branchSummary";
+  drainPendingUsageWrites,
+} from "@/node/services/sideChannel";
 import {
   pinDescendantWorkspaceMemoryOwners,
   resolveWorkspaceMemoryOwnerId,
@@ -226,7 +238,6 @@ import {
   removeSessionDirUnderMemoryLocks,
   sealSubAgentForRemovalUnderMemoryLocks,
   SharedMemoryRemovalAbortedError,
-  refineApplyLockPath,
   rollbackRemovalTombstoneIfOwned,
   startRemovalTombstoneLease,
   TombstoneNotDurableError,
@@ -256,6 +267,7 @@ import {
 } from "@/node/runtime/devcontainerCli";
 import {
   archiveDeletesManagedWorktree,
+  archiveRemovesExternalAppEnvironment,
   isWorktreeRuntime,
 } from "@/node/runtime/worktreeLifecycleHooks";
 import {
@@ -320,6 +332,7 @@ import {
   ASK_USER_QUESTION_NOT_WAITING_MESSAGE,
   buildAskUserQuestionSummary,
   isAsyncAskUserQuestionOutput,
+  parseAskUserQuestionAnswerMetadata,
 } from "@/common/utils/tools/askUserQuestionSummary";
 import {
   AskUserQuestionToolArgsSchema,
@@ -330,7 +343,6 @@ import { UIModeSchema, type UIMode } from "@/common/types/mode";
 import {
   createMuxMessage,
   collectRejectedTurnRowIds,
-  excludeRejectedTurnRows,
   getCompactionFollowUpContent,
   isContextBudgetWarningMessage,
   isSameWorkspaceTurnTaskCorrelation,
@@ -354,6 +366,7 @@ import {
 } from "@/common/constants/stagedAttachments";
 import { type WorkflowRunRecord, type WorkflowRunStatus } from "@/common/types/workflow";
 import {
+  activeWorkflowRunRefusal,
   hasInProcessWorkflowWork,
   type WorkflowArchiveAdmissionGuard,
 } from "@/node/services/workflows/workflowArchiveAdmission";
@@ -381,7 +394,10 @@ import {
   isDockerRuntime,
   isDevcontainerRuntime,
 } from "@/common/types/runtime";
-import { BG_OUTPUT_SUBDIR } from "@/node/services/backgroundProcessExecutor";
+import {
+  BG_OUTPUT_SUBDIR,
+  spawnRecordsAreHostLocal,
+} from "@/node/services/backgroundProcessExecutor";
 // Backend maintenance sends (goal continuations, idle compaction, heartbeats)
 // normalize persisted models with gateway-preserving normalizeSelectedModel:
 // normalizeToCanonical would rewrite cross-typed Coder selections
@@ -447,7 +463,7 @@ import {
 import type {
   ArchiveLossyUntrackedFilesConfirmation,
   ArchivePreflightResult,
-  ArchiveWorkspaceResult,
+  ArchiveWorkspaceResponse,
   BackgroundProcessInfo,
   WorkspaceNameGenerationRequest,
 } from "@/common/orpc/schemas/api";
@@ -466,6 +482,8 @@ import type {
   MonitorMatchPayload,
   MonitorStoppedPayload,
   OutputShownPayload,
+  RunningExitWakeProcess,
+  ExitWakeScope,
 } from "@/node/services/backgroundProcessManager";
 import {
   BashMonitorRegistryStore,
@@ -480,15 +498,28 @@ import {
   registerLifecycleMarkerOwner,
   retireLifecycleMarkerOwner,
 } from "@/node/services/lifecycleMarkerOwners";
-import { REFINE_APPLY_CROSS_PROCESS_LOCK_TIMEOUT_MS } from "@/constants/refine";
 import {
   BashMonitorWakeReconciler,
   type BashMonitorWakeDispatch,
   type BashMonitorWakeDispatchOutcome,
   type BashMonitorWakeReconcilerSnapshot,
   type DeliveredWakeRecord,
+  type RetiredExitWake,
 } from "@/node/services/bashMonitorWakeReconciler";
-import type { WorkspaceLifecycleHooks } from "@/node/services/workspaceLifecycleHooks";
+import type {
+  UnarchiveWorkspaceOptions,
+  WorkspaceLifecycleHooks,
+} from "@/node/services/workspaceLifecycleHooks";
+import {
+  DurableWatchers,
+  endWatcherOfRun,
+  WATCHER_RESET_BOUNDARY_MESSAGE,
+  watcherWorkspaceState,
+} from "@/node/services/watchers/durableWatchers";
+import { launchWatcherRun } from "@/node/services/watchers/watcherLauncher";
+import type { BashAiProxyService } from "@/node/services/bashAiProxy/bashAiProxyService";
+import type { RuntimeMode } from "@/common/types/runtime";
+import { workspaceSecrets } from "@/node/services/utils/multiProjectSecrets";
 import { WorkspaceLifecycleGates } from "@/node/services/workspaceLifecycleGates";
 import { WorkspaceExternalEditors } from "@/node/services/workspaceExternalEditors";
 import { WorkspaceNaming } from "@/node/services/workspaceNaming";
@@ -496,9 +527,29 @@ import { WorkspaceWorkflowRuns } from "@/node/services/workspaceWorkflowRuns";
 import { WorkspaceOperationAdmission } from "@/node/services/workspaceOperationAdmission";
 import { SendPreflight } from "@/node/services/sendPreflight";
 import { ContextMutationGate } from "@/node/services/contextMutationGate";
-import { BashMonitorActivity } from "@/node/services/bashMonitorActivity";
+import {
+  BashMonitorActivity,
+  hasBashWakes,
+  type BashWakeCounts,
+} from "@/node/services/bashMonitorActivity";
 import { nodeHostFiles } from "@/node/services/hostFiles/nodeHostFiles";
-import { runProjectLifecycleHook } from "@/node/services/projectLifecycleHooks";
+import {
+  resolveKeptWorktreeHook,
+  runProjectLifecycleHook,
+} from "@/node/services/projectLifecycleHooks";
+import {
+  decideKeptWorktreeCleanup,
+  KeptWorktreeCleanupRunner,
+  verifyCleanupCheckoutOwnership,
+} from "@/node/services/keptWorktreeCleanup";
+import { PENDING_REINIT } from "@/constants/workspaceHooks";
+import { projectAutomationDisabled } from "@/node/utils/projectAutomation";
+import {
+  idleCleanupDue,
+  resolveWorktreeCleanupMode,
+  type WorktreeCleanupMode,
+} from "@/common/config/worktreeCleanupMode";
+import { measureWorkspaceBatch, type WorkspaceStorageInfo } from "@/node/services/workspaceStorage";
 import {
   areArchiveUntrackedPathListsEqual,
   normalizeArchiveUntrackedPaths,
@@ -515,7 +566,11 @@ import {
   type WorkspaceHost,
   type WorkspaceLiveActivity,
 } from "@/node/services/taskWorkspaceSeam";
-import { findWorkspaceEntry } from "@/node/services/taskUtils";
+import {
+  findWorkspaceEntry,
+  rollupCreatorOf,
+  stillRunningRefusal,
+} from "@/node/services/taskUtils";
 import {
   isManualUserSupersessionMessage,
   isResetBoundaryMessage,
@@ -559,6 +614,7 @@ import {
   searchFileCompletions,
   type FileCompletionsIndex,
 } from "@/node/services/fileCompletionsIndex";
+import { FORCED_ARCHIVE_SUBAGENT_CHANGED_REFUSAL } from "@/node/services/forcedArchiveLoss";
 import { taskQueueDebug } from "@/node/services/taskQueueDebug";
 import {
   getSubagentGitPatchMboxPath,
@@ -578,6 +634,8 @@ import {
   upsertSubagentTranscriptArtifactIndexEntry,
 } from "@/node/services/subagentTranscriptArtifacts";
 import { getErrorMessage } from "@/common/utils/errors";
+import { readBridgeCalls } from "@/node/services/xumToolBridge/bridgeCallLog";
+import type { BridgeCallRecord } from "@/common/types/stream";
 import type { PlanReviewError } from "@/common/types/errors";
 import type { PlanReviewState } from "@/common/utils/planReview/planReviewState";
 import {
@@ -899,6 +957,18 @@ interface HeartbeatExecutionRequest {
   onAccepted: () => void;
 }
 
+/** A send that first compacts or resets the context: a heartbeat or a durable watcher wake. */
+interface ContextModeDispatch {
+  /** Names the sender in errors and logs. */
+  label: string;
+  followUp: CompactionFollowUpRequest;
+  resetBoundaryText: string;
+  compactingStatus: { emoji: string; message: string };
+  /** True once the send must not start. */
+  admissionStale?: () => boolean;
+  onAccepted: () => Promise<void> | void;
+}
+
 type WorktreeArchiveSnapshotLifecycleService = Pick<
   WorktreeArchiveSnapshotService,
   | "preflightSnapshotForArchive"
@@ -1106,6 +1176,11 @@ const DESCENDANT_WORKSPACE_REMOVE_ERROR =
 const ACTIVE_DESCENDANT_ARCHIVE_ERROR =
   "This workspace has active descendant sub-agents. Stop them before archiving their parent.";
 const MULTI_PROJECT_WORKSPACES_DISABLED_ERROR = "Multi-project workspaces experiment is disabled";
+
+type StructuralMutationGate = Result<() => Promise<void>> & {
+  backgroundProcesses?: WorkspaceBackgroundProcessBlocker[];
+};
+
 // Archive stops this backend's own stream, terminals and MCP servers itself, and so its own
 // background processes and in-flight one-off commands (#4857). Its own init is aborted and awaited
 // before the gate, so an init lease still held there is a new one and refuses.
@@ -1125,12 +1200,57 @@ function isDedicatedCoderRuntime(runtimeConfig: RuntimeConfig | undefined): bool
   );
 }
 
+/**
+ * The runtime of a workspace that borrows another's checkout. A dedicated Coder workspace stays
+ * its owner's: the borrower marks it existing, as a Coder fork does, so archiving or removing the
+ * borrower never stops or deletes it.
+ */
+function borrowedCheckoutRuntimeConfig(runtimeConfig: RuntimeConfig): RuntimeConfig {
+  if (
+    !isDedicatedCoderRuntime(runtimeConfig) ||
+    !isSSHRuntime(runtimeConfig) ||
+    runtimeConfig.coder == null
+  ) {
+    return runtimeConfig;
+  }
+  return { ...runtimeConfig, coder: { ...runtimeConfig.coder, existingWorkspace: true } };
+}
+
 /** What archiving does to the dedicated Coder workspace Xum created for this workspace. */
 function remoteBoxArchiveBehavior(
   metadata: WorkspaceMetadata | undefined,
   coderWorkspaceArchiveBehavior: CoderWorkspaceArchiveBehavior
 ): CoderWorkspaceArchiveBehavior {
   return isDedicatedCoderRuntime(metadata?.runtimeConfig) ? coderWorkspaceArchiveBehavior : "keep";
+}
+
+const EXTERNAL_APP_ARCHIVE_REFUSAL =
+  "A native terminal or external editor was opened for this workspace and its lifetime cannot be tracked; the archive policy would remove the checkout or stop the dedicated remote Coder workspace under it. Ask the user to archive this workspace manually.";
+
+/** The live activity of a workspace that its archive would terminate, as the sink words it. */
+function liveActivityLabels(live: WorkspaceLiveActivity): string[] {
+  const labels: Array<[boolean, string]> = [
+    [live.streaming, "an active stream"],
+    [live.queuedMessages, "queued messages"],
+    [live.terminalSessions, "open terminal sessions"],
+    [live.desktopViewers, "an open desktop viewer or popout"],
+  ];
+  return labels.filter(([active]) => active).map(([, label]) => label);
+}
+
+/**
+ * Whether a cascaded sub-agent's archive must refuse the "delete" behavior. A caller that lists the
+ * sub-agents it accepts (a forced archive) still refuses one that is not on the list.
+ */
+function forbidsSubagentCheckoutDeletion(
+  options: ArchiveWorkspaceOptions | undefined,
+  subagentId: string
+): boolean {
+  const acknowledged = options?.acknowledgedSubagentCheckoutDeletions;
+  return (
+    options?.forbidWorktreeCheckoutDeletion === true ||
+    (acknowledged != null && !acknowledged.includes(subagentId))
+  );
 }
 
 /**
@@ -1149,8 +1269,9 @@ function archiveTakesMutationGate(
 }
 // #4476: removal stops this backend's own stream, terminals, MCP servers, init hook and background
 // processes itself (it waits for the init). So it ignores those, and its own in-flight one-off
-// commands (#4857): removal never waited for them, and removingWorkspaces refuses new ones.
-const REMOVAL_OWN_ACTIVITY_POLICY = {
+// commands (#4857): removal never waited for them, and removingWorkspaces refuses new ones. The
+// user's archive cascade gates before it stops anything, and each archive then ends its own init.
+const STOPS_OWN_ACTIVITY_POLICY = {
   ignoreKinds: new Set<WorkspaceUseKind>(["turn", "terminal", "editor", "mcp", "init", "exec"]),
   backgroundProcesses: "allow",
 } as const;
@@ -1229,6 +1350,16 @@ function buildArchiveLossyUntrackedFilesConfirmation(
   return {
     kind: "confirm-lossy-untracked-files",
     paths: normalizedPaths,
+  };
+}
+
+function archivePreflightResult(loss: ArchiveCascadePreflight): ArchivePreflightResult {
+  const { targetPaths, subagents } = loss;
+  if (targetPaths.length === 0 && subagents.length === 0) return { kind: "ready" };
+  return {
+    kind: "confirm-lossy-untracked-files",
+    paths: targetPaths,
+    ...(subagents.length > 0 ? { subagents } : {}),
   };
 }
 
@@ -1609,6 +1740,8 @@ interface WorkspaceHistoryLoadMoreResult {
   nextCursor: WorkspaceHistoryLoadMoreCursor | null;
   hasOlder: boolean;
   notPageable?: boolean;
+  /** Bash-only: the side-log records of the page's rows. */
+  bridgeCalls?: BridgeCallRecord[];
 }
 
 function isCompactedSummaryMessage(message: MuxMessage): boolean {
@@ -2407,21 +2540,31 @@ function mergeActiveWorkflowRuns(
   return merged;
 }
 
-// Merge the optional armed-bash-monitor count into an activity snapshot: a positive count sets
-// the field, while zero deletes it so the snapshot stays sparse (absent === none).
-function mergeActiveCount(
+// Merge the live bash wake counts into an activity snapshot: a positive count sets its field,
+// while zero deletes it so the snapshot stays sparse (absent === none).
+function mergeBashWakeCounts(
   snapshot: WorkspaceActivitySnapshot | null,
-  key: "activeBashMonitorCount",
-  count: number
+  counts: BashWakeCounts
 ): WorkspaceActivitySnapshot {
-  assert(count >= 0, `${key} must be non-negative`);
   const merged: WorkspaceActivitySnapshot = { ...(snapshot ?? createDefaultActivitySnapshot()) };
-  if (count > 0) {
-    merged[key] = count;
-  } else {
-    delete merged[key];
+  for (const [key, count] of Object.entries(counts) as Array<[keyof BashWakeCounts, number]>) {
+    assert(count >= 0, `${key} must be non-negative`);
+    if (count > 0) {
+      merged[key] = count;
+    } else {
+      delete merged[key];
+    }
   }
   return merged;
+}
+
+/** Marks an activity whose turn waits for the user's answer; the flag is absent otherwise. */
+function mergePendingQuestion(
+  workspaceId: string,
+  snapshot: WorkspaceActivitySnapshot | null
+): WorkspaceActivitySnapshot | null {
+  if (askUserQuestionManager.getLatestPending(workspaceId) == null) return snapshot;
+  return { ...(snapshot ?? createDefaultActivitySnapshot()), awaitingUserQuestion: true };
 }
 
 /**
@@ -2531,6 +2674,49 @@ function messagingTagRootRefusal(
     return "Messaging tags can only be set on a root chat, not a sub-agent chat.";
   }
   return null;
+}
+
+// These paths resolve a workspace within its known project, preferring the ID over the path.
+function findWorkspaceByIdOrPath(
+  config: ProjectsConfig,
+  workspaceId: string,
+  location: { projectPath: string; workspacePath: string } | null | undefined
+): Workspace | undefined {
+  if (!location) return undefined;
+  const project = config.projects.get(location.projectPath);
+  return (
+    project?.workspaces.find((row) => row.id === workspaceId) ??
+    project?.workspaces.find((row) => row.path === location.workspacePath)
+  );
+}
+
+// A CLI run initializes a new workspace even when an agent supplied the prompt. A follow-up
+// from another workspace is synthetic too, but never gets to change the recipient's settings.
+function remembersSendSettings(internal?: SendMessageInternalOptions): boolean {
+  return internal?.synthetic !== true || (internal.cliReceipt != null && launchesTurnOf(internal));
+}
+
+// The same send owns its ID, receipt and turn provenance whether dispatched, queued, or
+// rejected by the pricing gate (which still persists a manual user row).
+function sendProvenance(internal: SendMessageInternalOptions = {}) {
+  return {
+    acceptanceOrigin: internal.acceptanceOrigin ?? "manual",
+    sendIdentities: internal.sendIdentities,
+    cliReceipt: internal.cliReceipt,
+    synthetic: internal.synthetic,
+    agentInitiated: internal.agentInitiated,
+    taskTurnKind: internal.taskTurnKind,
+    launchesTurn: launchesTurnOf(internal),
+  };
+}
+
+// Older readers infer archive state from strict timestamp order. Preserve that order even
+// when two writes land in one clock tick or the system clock moved backwards.
+function nextArchiveTimestamp(previous: string | undefined): string {
+  const prior = previous === undefined ? NaN : Date.parse(previous);
+  return new Date(
+    Number.isFinite(prior) ? Math.max(Date.now(), prior + 1) : Date.now()
+  ).toISOString();
 }
 
 /**
@@ -2661,6 +2847,99 @@ function finalizeAskUserQuestionMessage(
   });
 }
 
+/**
+ * How a wake's send meets its owner. "idle": the wake starts its own turn and never queues, so
+ * later manual tool-end input cannot be held behind it. "successor": the owner's turn waits at a
+ * settled step, where every tool of the step has ended and the queue holds no input, so the wake
+ * queues as the turn's successor and the queued-input stop ends the step there.
+ */
+const BASH_MONITOR_WAKE_SENDS = {
+  idle: { requireIdle: true, options: {}, outcome: "in-flight" },
+  successor: { requireIdle: false, options: { queueDispatchMode: "tool-end" }, outcome: "queued" },
+} as const satisfies Record<
+  string,
+  {
+    requireIdle: boolean;
+    options: Pick<SendMessageOptions, "queueDispatchMode">;
+    outcome: BashMonitorWakeDispatchOutcome;
+  }
+>;
+
+type BashMonitorWakeSend = keyof typeof BASH_MONITOR_WAKE_SENDS;
+
+/**
+ * Where a wake goes given its owner's turn: a send (BASH_MONITOR_WAKE_SENDS), a wait for idle, or a
+ * wait for a stream the session does not own. Cancelable attention must not cut a turn that can
+ * consume it in its current tool call, so a busy turn takes it only at a settled step.
+ */
+function bashMonitorWakeAdmission(owner: {
+  pendingTurn: boolean;
+  turnBusy: boolean;
+  streaming: boolean;
+  atSettledStep: boolean;
+}): BashMonitorWakeSend | "after-idle" | "wait" {
+  if (owner.atSettledStep && owner.streaming && !owner.pendingTurn) return "successor";
+  if (owner.pendingTurn || owner.turnBusy) return "after-idle";
+  return owner.streaming ? "wait" : "idle";
+}
+
+/** How a refusal names a workspace config row: its title, and its id with an optional note. */
+function describeWorkspaceRow(row: Workspace, note?: string): string {
+  const details = note == null ? (row.id ?? "no id") : `${row.id ?? "no id"}, ${note}`;
+  return `"${row.title ?? row.name ?? "workspace"}" (${details})`;
+}
+
+/** An archive, as archiveDeletionRefusal judges what it would delete. */
+interface ArchiveDeletion {
+  workspaceId: string;
+  metadata: WorkspaceMetadata | undefined;
+  worktreeArchiveBehavior: WorktreeArchiveBehavior;
+  remoteBoxBehavior: CoderWorkspaceArchiveBehavior;
+  forbidCoderWorkspaceDeletion: boolean;
+}
+
+/** The shared workspaces a lent-checkout refusal protects, archived ones marked. */
+function describeBorrowers(rows: readonly Workspace[]): string {
+  return rows
+    .map((row) =>
+      describeWorkspaceRow(
+        row,
+        isWorkspaceArchived(row.archivedAt, row.unarchivedAt) ? "archived" : undefined
+      )
+    )
+    .join(", ");
+}
+
+// A CLI workspace can name its source without belonging to a task. Register the link in
+// the same write as the workspace so archive/removal cannot race checkout ownership.
+interface CreationSource {
+  sourceWorkspaceId?: string;
+  delegatedCreation?: { handleId: string; ownerWorkspaceId: string };
+}
+
+function createdWorkspaceFields(
+  config: Parameters<typeof assertParentAdmitsChild>[0],
+  source?: CreationSource
+) {
+  const delegatedCreation = source?.delegatedCreation;
+  const creatorWorkspaceId = delegatedCreation?.ownerWorkspaceId ?? source?.sourceWorkspaceId;
+  if (creatorWorkspaceId == null) return { bornWithoutDelegation: true as const };
+  assertParentAdmitsChild(config, creatorWorkspaceId, { requireRow: true, role: "creator" });
+  return {
+    creatorWorkspaceId,
+    ...delegatedWorkStampOf(config, creatorWorkspaceId),
+    ...(delegatedCreation ? { delegatedCreation } : { bornWithoutDelegation: true as const }),
+  };
+}
+
+/** A created workspace's tags: each key non-empty, each value a string. */
+function assertWorkspaceTags(tags: Record<string, string> | undefined): void {
+  for (const [tagKey, tagValue] of Object.entries(tags ?? {})) {
+    assert(tagKey.trim().length > 0, "Workspace tag keys must be non-empty");
+    assert(typeof tagValue === "string", "Workspace tag values must be strings");
+  }
+}
+
 // eslint-disable-next-line @typescript-eslint/no-unsafe-declaration-merging
 export class WorkspaceService
   extends EventEmitter
@@ -2714,9 +2993,14 @@ export class WorkspaceService
   >();
 
   private readonly bashMonitorRegistryStore: BashMonitorRegistryStore;
+  readonly durableWatchers: DurableWatchers;
   private readonly bashMonitorWakeReconciler: BashMonitorWakeReconciler;
   private readonly constructedAtMs = Date.now();
   private readonly pendingBashMonitorWakeIdleWaitsByOwner = new Map<string, Promise<void>>();
+  /** Owners whose wake waits for a busy turn: the turn's next settled step can take it. */
+  private readonly bashMonitorWakesAwaitingSettledStep = new Set<string>();
+  /** Owners whose stream waits at a settled step for their wake to queue (see gateBashMonitorWake). */
+  private readonly bashMonitorOwnersAtSettledStep = new Set<string>();
   /** The wake send in flight per owner (at most one: dispatch runs under the history lock). */
   private readonly inFlightBashMonitorWakeSendsByOwner = new Map<string, Promise<unknown>>();
   /**
@@ -2749,24 +3033,31 @@ export class WorkspaceService
     payload: MonitorArmedPayload
   ): void => {
     this.bashMonitorPersistence.onMonitorArmed(payload);
+    if (payload.durable != null) this.durableWatchers.track(payload.workspaceId);
   };
   private readonly bashMonitorStoppedListener = (
     workspaceId: string,
     payload: MonitorStoppedPayload
   ): void => {
     this.bashMonitorPersistence.onMonitorStopped(workspaceId, payload);
+    // Only an exit of the process's own wakes its owner, and a sub-agent may hold its report for
+    // that wake (TaskService.holdForOwnProcesses).
+    if (payload.armMetadata?.exitWake != null && payload.terminal?.wakeOnExit !== true) {
+      this.agentTaskIntegration?.noteExitWakeEndedWithoutWake(workspaceId);
+    }
   };
   // Activity emits for bash monitor counts (the dedupe map and the seen set behind the
   // zero-count tombstone). Lives in BashMonitorActivity; the closures read this service's live
   // count, the extension metadata and the activity emitter at call time.
   private readonly bashMonitorActivity = new BashMonitorActivity({
-    getActiveBashMonitorCount: (workspaceId) => this.getActiveBashMonitorCount(workspaceId),
+    getBashWakeCounts: (workspaceId) => this.getBashWakeCounts(workspaceId),
     getSnapshot: (workspaceId, options) => this.extensionMetadata.getSnapshot(workspaceId, options),
     emitWorkspaceActivity: (workspaceId, snapshot) =>
       this.emitWorkspaceActivity(workspaceId, snapshot),
   });
   private readonly bashProcessChangeListener = (workspaceId: string): void => {
     this.bashMonitorActivity.onProcessChange(workspaceId);
+    this.durableWatchers.poke(workspaceId);
   };
 
   // Debounce post-compaction metadata refreshes (file_edit_* can fire rapidly)
@@ -2964,6 +3255,38 @@ export class WorkspaceService
   ) {
     super();
     this.bashMonitorRegistryStore = new BashMonitorRegistryStore(config);
+    this.durableWatchers = new DurableWatchers({
+      registry: this.bashMonitorRegistryStore,
+      processes: this.backgroundProcessManager,
+      persisted: (workspaceId) =>
+        this.bashMonitorPersistence.drainBashMonitorPersistence(workspaceId),
+      launch: (record, durable, admitted) =>
+        launchWatcherRun(
+          {
+            leases: workspaceUseLeasesFor(this.config),
+            processes: this.backgroundProcessManager,
+            saved: (workspaceId, processId) => this.durableWatchers.saved(workspaceId, processId),
+            sessionsDir: config.sessionsDir,
+            getWorkspace: async (workspaceId) => {
+              const metadata = await this.aiService.getWorkspaceMetadata(workspaceId);
+              return metadata.success ? metadata.data : undefined;
+            },
+            getProjectsConfig: () => this.config.loadConfigOrDefault().projects,
+            getSecrets: (metadata) => workspaceSecrets(metadata, this.secretsStore, this.config),
+            aiProxyEnv: (workspaceId, runtimeType, secretKeys) =>
+              this.watcherAiProxyEnv(workspaceId, runtimeType, secretKeys),
+          },
+          record,
+          durable,
+          admitted
+        ),
+      workspaceState: (workspaceId) => this.watcherWorkspaceState(workspaceId),
+      discard: (workspaceId, processId, createdAt) =>
+        this.bashMonitorWakeReconciler.discardProcess(workspaceId, processId, createdAt),
+      deliverWake: (dispatch) => this.deliverBashMonitorWake(dispatch),
+      deliveredWakes: (workspaceId, sinceMs) =>
+        this.listDeliveredBashMonitorWakes(workspaceId, sinceMs),
+    });
     const monitorManager = this.backgroundProcessManager;
     this.bashMonitorWakeReconciler = new BashMonitorWakeReconciler({
       sessionsDir: config.sessionsDir,
@@ -2981,15 +3304,22 @@ export class WorkspaceService
           ),
         dropRetiredMonitor: (processId, createdAt) =>
           monitorManager.dropRetiredMonitor(processId, createdAt),
+        cancelExitWake: (processId, createdAt) =>
+          monitorManager.cancelExitWake(processId, createdAt),
       },
       registry: this.bashMonitorRegistryStore,
       deliveredWakes: (ownerWorkspaceId, sinceMs) =>
         this.listDeliveredBashMonitorWakes(ownerWorkspaceId, sinceMs),
-      onWake: (dispatch) => this.dispatchBashMonitorWake(dispatch),
+      onWake: (dispatch) => this.deliverBashMonitorWake(dispatch),
+      onWatcherConsumed: (workspaceId) => this.durableWatchers.poke(workspaceId),
     });
     this.backgroundProcessManager.on("output:shown", this.bashOutputShownListener);
     this.backgroundProcessManager.on("monitor:match", this.bashMonitorMatchListener);
     this.backgroundProcessManager.on("monitor:armed", this.bashMonitorArmedListener);
+    this.backgroundProcessManager.on(
+      "monitor:progress",
+      this.bashMonitorPersistence.onWatcherProgress
+    );
     this.backgroundProcessManager.on("monitor:stopped", this.bashMonitorStoppedListener);
     this.backgroundProcessManager.on("change", this.bashProcessChangeListener);
     this.bashMonitorRecoveryPromise = this.recoverBashMonitorStateAfterRestart();
@@ -3053,6 +3383,17 @@ export class WorkspaceService
     }
   }
 
+  /**
+   * Starts the durable watchers' passes. Security (Codex review): ServiceContainer calls this only
+   * after agentSandbox.start publishes the sandbox policy, since a run started before then would
+   * run unsandboxed; the launcher also refuses one until then.
+   */
+  startDurableWatchers(): void {
+    this.durableWatchers.start().catch((error: unknown) => {
+      log.warn("Durable watchers failed to start", { error: getErrorMessage(error) });
+    });
+  }
+
   private async recoverBashMonitorRegistryPass(): Promise<boolean> {
     let scan: { ownerWorkspaceIds: string[]; scanFailed: boolean };
     try {
@@ -3065,6 +3406,11 @@ export class WorkspaceService
     for (const ownerWorkspaceId of scan.ownerWorkspaceIds) {
       try {
         const records = await this.bashMonitorRegistryStore.listAll(ownerWorkspaceId);
+        // A durable watcher's run did not survive the restart: its next pass starts it again.
+        if (records.some((record) => record.durable != null)) {
+          this.durableWatchers.track(ownerWorkspaceId);
+          this.durableWatchers.poke(ownerWorkspaceId);
+        }
         if (
           records.some((record) => {
             const createdAtMs = Date.parse(record.createdAt);
@@ -3098,9 +3444,11 @@ export class WorkspaceService
     );
     this.notifyBashMonitorWakeStateChanged(ownerWorkspaceId);
     this.bashMonitorWakeReconciler.scheduleReconcile(ownerWorkspaceId);
+    this.durableWatchers.poke(ownerWorkspaceId);
   }
 
   private scheduleBashMonitorWakeReconcileAfterIdle(ownerWorkspaceId: string): void {
+    this.bashMonitorWakesAwaitingSettledStep.add(ownerWorkspaceId);
     if (this.pendingBashMonitorWakeIdleWaitsByOwner.has(ownerWorkspaceId)) return;
     const promise = this.waitForIdleAndNoQueuedMessages(ownerWorkspaceId)
       .catch((error: unknown) => {
@@ -3115,9 +3463,34 @@ export class WorkspaceService
         if (this.pendingBashMonitorWakeIdleWaitsByOwner.get(ownerWorkspaceId) === promise) {
           this.pendingBashMonitorWakeIdleWaitsByOwner.delete(ownerWorkspaceId);
         }
+        this.bashMonitorWakesAwaitingSettledStep.delete(ownerWorkspaceId);
         this.scheduleBashMonitorWakeReconcile(ownerWorkspaceId);
       });
     this.pendingBashMonitorWakeIdleWaitsByOwner.set(ownerWorkspaceId, promise);
+  }
+
+  /**
+   * A settled step of the owner's turn (AgentSession's onSettledStep: createSession, and
+   * `xum run` for its own session). A wake that waited for that turn queues now as the turn's
+   * successor, so the model reads it right after this step's tool results instead of after the
+   * turn. The reconcile runs after the step's tools ended, so attention they consumed is
+   * withdrawn first: what queues is still owed, and the queued-input stop that follows always
+   * has its successor (#4114).
+   */
+  async queueBashMonitorWakeAtSettledStep(ownerWorkspaceId: string): Promise<void> {
+    if (!this.bashMonitorWakesAwaitingSettledStep.delete(ownerWorkspaceId)) return;
+    this.bashMonitorOwnersAtSettledStep.add(ownerWorkspaceId);
+    try {
+      await this.bashMonitorWakeReconciler.reconcile(ownerWorkspaceId);
+    } catch (error: unknown) {
+      // The reconciler's retry backoff and the idle wait still deliver the wake.
+      log.debug("Bash monitor wake reconcile at a settled step failed", {
+        ownerWorkspaceId,
+        error,
+      });
+    } finally {
+      this.bashMonitorOwnersAtSettledStep.delete(ownerWorkspaceId);
+    }
   }
 
   /**
@@ -3172,6 +3545,79 @@ export class WorkspaceService
     return records;
   }
 
+  /** Whether a durable watcher of this workspace may run and wake it. */
+  private watcherWorkspaceState(workspaceId: string): "active" | "archived" | "missing" {
+    return watcherWorkspaceState(
+      findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace,
+      {
+        removing: this.removingWorkspaces.has(workspaceId),
+        archiving: this.archivingWorkspaces.has(workspaceId),
+      }
+    );
+  }
+
+  /** A durable watcher's wake in its context mode: same idle gate as a monitor wake, never queued. */
+  private async dispatchWatcherWakeWithContextMode(
+    dispatch: BashMonitorWakeDispatch,
+    mode: "reset" | "compact"
+  ): Promise<BashMonitorWakeDispatchOutcome> {
+    const workspaceId = dispatch.ownerWorkspaceId;
+    return this.bashMonitorHistoryLocks.withLock(workspaceId, async () => {
+      const gate = await this.gateBashMonitorWake(dispatch);
+      if (typeof gate === "string") return gate;
+      let accepted = false;
+      try {
+        await this.dispatchWithContextMode(workspaceId, mode, {
+          label: "watcher wake",
+          followUp: {
+            text: dispatch.prompt,
+            model: gate.sendOptions.model,
+            agentId: gate.sendOptions.agentId,
+            ...pickPreservedSendOptions(gate.sendOptions),
+            agentInitiated: true,
+            muxMetadata: dispatch.muxMetadata,
+            dispatchOptions: { requireIdle: true },
+          },
+          resetBoundaryText: WATCHER_RESET_BOUNDARY_MESSAGE,
+          compactingStatus: { emoji: "👀", message: "Compacting before a watcher wake..." },
+          // A withdrawn wake (its watcher stopped) must not reset or compact the context.
+          admissionStale: () => dispatch.cancelSignal.aborted,
+          onAccepted: async () => {
+            accepted = true;
+            await dispatch.onAccepted();
+          },
+        });
+      } catch (error: unknown) {
+        if (accepted) throw error;
+        log.info("Watcher wake deferred", { workspaceId, error: getErrorMessage(error) });
+        return "deferred";
+      }
+      return "in-flight";
+    });
+  }
+
+  /** Monitor and watcher wakes; a watcher's reset or compact context changes the send. */
+  private async deliverBashMonitorWake(
+    dispatch: BashMonitorWakeDispatch
+  ): Promise<BashMonitorWakeDispatchOutcome> {
+    const context = dispatch.context;
+    if (context == null) return this.dispatchBashMonitorWake(dispatch);
+    let accepted = false;
+    const watched: BashMonitorWakeDispatch = {
+      ...dispatch,
+      onAccepted: async () => {
+        accepted = true;
+        await dispatch.onAccepted();
+      },
+    };
+    const outcome =
+      context === "normal"
+        ? await this.dispatchBashMonitorWake(watched)
+        : await this.dispatchWatcherWakeWithContextMode(watched, context);
+    // A watcher's send can end without accepting the wake (a disposed session): it stays owed.
+    return accepted ? outcome : "deferred";
+  }
+
   private async dispatchBashMonitorWake(
     dispatch: BashMonitorWakeDispatch
   ): Promise<BashMonitorWakeDispatchOutcome> {
@@ -3215,6 +3661,7 @@ export class WorkspaceService
                         ? { ...dispatch.muxMetadata, workspaceTurn: correlation }
                         : dispatch.muxMetadata,
                   },
+                  "idle",
                   internal
                 )
               );
@@ -3252,18 +3699,42 @@ export class WorkspaceService
     return this.bashMonitorHistoryLocks.withLock(ownerWorkspaceId, async () => {
       // Withdrawal during send-option resolution must not enter preflight or persist settings.
       if (dispatch.cancelSignal.aborted) return "deferred";
-      const sent = await this.sendBashMonitorWake(dispatch, dispatch.prompt, {
-        ...gate.sendOptions,
-        muxMetadata: dispatch.muxMetadata,
-      });
+      const wake = this.plainWake(dispatch);
+      const sent = await this.sendBashMonitorWake(
+        dispatch,
+        wake.prompt,
+        { ...gate.sendOptions, muxMetadata: wake.muxMetadata },
+        gate.send
+      );
       return sent.outcome;
     });
+  }
+
+  /**
+   * A plain wake's prompt and row metadata. A sub-agent's report hold keeps its delegated turn
+   * open while its own jobs run, though history shows that turn closed (it ended with "stop"):
+   * the wake of one continues that turn, so the wake turn's end decides the reply. That turn
+   * settles with the reply the hold kept, so the prompt tells the sub-agent how news reaches its
+   * parent.
+   */
+  private plainWake(dispatch: BashMonitorWakeDispatch): {
+    prompt: string;
+    muxMetadata: BashMonitorWakeDispatch["muxMetadata"];
+  } {
+    const held = this.agentTaskIntegration?.heldWorkspaceTurnCorrelation(dispatch.ownerWorkspaceId);
+    if (held == null) return { prompt: dispatch.prompt, muxMetadata: dispatch.muxMetadata };
+    return {
+      prompt: `${dispatch.prompt}\n\n${HELD_REPORT_TURN_NOTE}`,
+      muxMetadata: { ...dispatch.muxMetadata, workspaceTurn: held },
+    };
   }
 
   /** Idle/eligibility checks for a wake dispatch; runs under the owner's history lock. */
   private async gateBashMonitorWake(
     dispatch: BashMonitorWakeDispatch
-  ): Promise<BashMonitorWakeDispatchOutcome | { sendOptions: SendMessageOptions }> {
+  ): Promise<
+    BashMonitorWakeDispatchOutcome | { sendOptions: SendMessageOptions; send: BashMonitorWakeSend }
+  > {
     const ownerWorkspaceId = dispatch.ownerWorkspaceId;
     const entry = findWorkspaceEntry(this.config.loadConfigOrDefault(), ownerWorkspaceId);
     if (entry == null) {
@@ -3279,33 +3750,34 @@ export class WorkspaceService
     ) {
       return "deferred";
     }
-    const hasPendingTurn = this.hasPendingQueuedOrPreparingTurn(ownerWorkspaceId);
-    // Pending mid-stream compaction counts as turn work: the session reads idle between the
-    // stopped stream and its compaction request, which the session sends directly.
-    const hasSessionBackedBusyState =
-      this.sessions.get(ownerWorkspaceId)?.hasActiveOrPendingTurnWork() === true;
-    const hasAiServiceStream = this.aiService.isStreaming(ownerWorkspaceId);
-    // Cancelable attention must not cut a turn that can consume it in its current tool call.
-    // Keep it outside the queue so later manual tool-end input cannot be held behind it.
-    if (hasPendingTurn || hasSessionBackedBusyState) {
+    const admission = bashMonitorWakeAdmission({
+      pendingTurn: this.hasPendingQueuedOrPreparingTurn(ownerWorkspaceId),
+      // Pending mid-stream compaction counts as turn work: the session reads idle between the
+      // stopped stream and its compaction request, which the session sends directly.
+      turnBusy: this.sessions.get(ownerWorkspaceId)?.hasActiveOrPendingTurnWork() === true,
+      streaming: this.aiService.isStreaming(ownerWorkspaceId),
+      // A durable watcher's wake waits for idle: its delivery must accept at once (see
+      // deliverBashMonitorWake), and its context modes run only on an idle owner.
+      atSettledStep:
+        dispatch.context == null && this.bashMonitorOwnersAtSettledStep.has(ownerWorkspaceId),
+    });
+    if (admission === "after-idle") {
       this.scheduleBashMonitorWakeReconcileAfterIdle(ownerWorkspaceId);
       return "deferred";
     }
-    if (hasAiServiceStream) {
-      return "deferred";
-    }
+    if (admission === "wait") return "deferred";
     // Retained Stop waits for manual replacement; an already-idle retry would spin.
     if (await this.sessions.get(ownerWorkspaceId)?.isAutomaticSendBlocked()) return "deferred";
     const sendOptions =
       (await this.getDelegatedTurnContinuationSendOptions(ownerWorkspaceId)) ??
-      (await this.getWorkflowContinuationSendOptions(ownerWorkspaceId));
+      (await this.getJobContinuationSendOptions(ownerWorkspaceId, dispatch.jobStartedAtMs));
     if (sendOptions == null) {
       log.debug("Bash monitor wake has no send options; leaving pending", { ownerWorkspaceId });
       return "deferred";
     }
     // Withdrawal during send-option resolution must not enter preflight or persist settings.
     if (dispatch.cancelSignal.aborted) return "deferred";
-    return { sendOptions };
+    return { sendOptions, send: admission };
   }
 
   /**
@@ -3317,6 +3789,7 @@ export class WorkspaceService
     dispatch: BashMonitorWakeDispatch,
     message: string,
     options: SendMessageOptions,
+    mode: BashMonitorWakeSend,
     internal?: SendMessageInternalOptions
   ): Promise<{
     outcome: BashMonitorWakeDispatchOutcome;
@@ -3325,35 +3798,41 @@ export class WorkspaceService
   }> {
     const ownerWorkspaceId = dispatch.ownerWorkspaceId;
     let accepted = false;
-    const send = this.sendMessage(ownerWorkspaceId, message, options, {
-      acceptanceOrigin: "automatic",
-      agentInitiated: true,
-      ...internal,
-      // A wake never queues (see gateBashMonitorWake), even when the continuation found the
-      // workspace busy after the gate: the failed send defers the wake and retries after idle.
-      requireIdle: true,
-      skipAutoResumeReset: true,
-      synthetic: true,
-      cancelSignal: dispatch.cancelSignal,
-      withdrawAcceptedOnCancel: true,
-      onAccepted: async () => {
-        await internal?.onAccepted?.();
-        accepted = true;
-        await dispatch.onAccepted();
-        this.notifyBashMonitorWakeStateChanged(ownerWorkspaceId);
-      },
-      onAcceptedPreStreamFailure: async (error) => {
-        await internal?.onAcceptedPreStreamFailure?.(error);
-        if (accepted) await dispatch.onAccepted();
-      },
-      onCanceled: async (reason) => {
-        await internal?.onCanceled?.(reason);
-        if (!accepted) {
-          await dispatch.onDeferred();
-          this.scheduleBashMonitorWakeReconcile(ownerWorkspaceId);
-        }
-      },
-    });
+    const how = BASH_MONITOR_WAKE_SENDS[mode];
+    const send = this.sendMessage(
+      ownerWorkspaceId,
+      message,
+      { ...options, ...how.options },
+      {
+        acceptanceOrigin: "automatic",
+        agentInitiated: true,
+        ...internal,
+        // An idle send never queues, even when the continuation found the workspace busy after
+        // the gate: the failed send defers the wake and retries after idle.
+        requireIdle: how.requireIdle,
+        skipAutoResumeReset: true,
+        synthetic: true,
+        cancelSignal: dispatch.cancelSignal,
+        withdrawAcceptedOnCancel: true,
+        onAccepted: async () => {
+          await internal?.onAccepted?.();
+          accepted = true;
+          await dispatch.onAccepted();
+          this.notifyBashMonitorWakeStateChanged(ownerWorkspaceId);
+        },
+        onAcceptedPreStreamFailure: async (error) => {
+          await internal?.onAcceptedPreStreamFailure?.(error);
+          if (accepted) await dispatch.onAccepted();
+        },
+        onCanceled: async (reason) => {
+          await internal?.onCanceled?.(reason);
+          if (!accepted) {
+            await dispatch.onDeferred();
+            this.scheduleBashMonitorWakeReconcile(ownerWorkspaceId);
+          }
+        },
+      }
+    );
     // Published so a hard Stop that withdraws this wake can join it (see interruptStream).
     this.inFlightBashMonitorWakeSendsByOwner.set(ownerWorkspaceId, send);
     let result: Awaited<typeof send>;
@@ -3370,7 +3849,7 @@ export class WorkspaceService
       }
       return { outcome: "deferred", result };
     }
-    return { outcome: "in-flight", result };
+    return { outcome: how.outcome, result };
   }
 
   private readonly telemetryService?: TelemetryService;
@@ -3396,11 +3875,10 @@ export class WorkspaceService
   /** Narrow DevTools cleanup surface; wired by coreServices when a DevToolsService exists. */
   private devToolsService?: WorkspaceDevToolsCleanup;
   /** Copies the composer draft into a fork (DraftService); wired by the service container. */
+  private bashAiProxy?: Pick<BashAiProxyService, "envFor">;
   private draftForkCopier?: {
     copyWorkspaceDraftForFork(sourceWorkspaceId: string, newWorkspaceId: string): Promise<void>;
   };
-  /** Cancels running /refine passes before removal deletes the session dir; wired post-construction (RefineService is built later). */
-  private refinePassCanceller?: { cancelInFlightRefinePass(workspaceId: string): Promise<void> };
   /** Prompt-cache keep-warm: a history change that replaces the prompt drops its prefix. */
   private promptCacheKeepWarm?: { forget(workspaceId: string): void };
   /** Aborts a running status page agent pass before removal deletes the session dir; wired post-construction. */
@@ -3409,6 +3887,15 @@ export class WorkspaceService
   };
   /** Narrow overrides-cleanup surface; wired by ServiceContainer for stale plugin-key sanitization. */
   private workspaceMcpOverridesService?: WorkspaceServiceMcpOverridesPort;
+  /** Revokes `xum tool` bridge tokens on a user Stop, a banner Terminate and a workspace stop. */
+  private xumToolBridge: Pick<XumToolBridgeService, "revokeWorkspace" | "revokeProcess"> = {
+    revokeWorkspace: () => undefined,
+    revokeProcess: () => undefined,
+  };
+
+  setXumToolBridge(bridge: Pick<XumToolBridgeService, "revokeWorkspace" | "revokeProcess">): void {
+    this.xumToolBridge = bridge;
+  }
 
   setTimelineRecorder(recorder: TimelineRecorder): void {
     this.timelineRecorder = recorder;
@@ -3589,7 +4076,7 @@ export class WorkspaceService
       let timer: NodeJS.Timeout | undefined;
       try {
         return await Promise.race([
-          fsPromises.realpath(stripped),
+          realpathKeepingBackslash(stripped),
           new Promise<never>((_resolve, reject) => {
             timer = setTimeout(
               () => reject(new Error("realpath timed out")),
@@ -4155,6 +4642,15 @@ export class WorkspaceService
     this.worktreeArchiveSnapshotService = service;
   }
 
+  /**
+   * A patch job can still read a removed workspace's checkout (a workspace turn's target) or write
+   * into its store (its own turns' targets): removal lets those settle first, so the patch is
+   * whole and the roll-up carries it, not its pending marker.
+   */
+  private async waitForPatchJobsOf(workspaceId: string): Promise<void> {
+    await this.agentTaskIntegration?.waitForPatchJobsOf(workspaceId);
+  }
+
   setAgentTaskIntegration(integration: AgentTaskIntegration): void {
     this.agentTaskIntegration = integration;
   }
@@ -4164,17 +4660,32 @@ export class WorkspaceService
     this.devToolsService = service;
   }
 
+  /** The desktop layer's AI proxy: durable watcher runs get the variables a turn's bash gets. */
+  setBashAiProxy(proxy: Pick<BashAiProxyService, "envFor">): void {
+    this.bashAiProxy = proxy;
+  }
+
+  /** Best effort, as in the bash tool: a proxy problem leaves the run without the pair. */
+  private async watcherAiProxyEnv(
+    workspaceId: string,
+    runtimeType: RuntimeMode,
+    secretKeys: readonly string[]
+  ): Promise<Record<string, string> | undefined> {
+    try {
+      return await this.bashAiProxy?.envFor(workspaceId, runtimeType, secretKeys);
+    } catch (error) {
+      log.warn("[watchers] AI proxy env setup failed", {
+        workspaceId,
+        error: getErrorMessage(error),
+      });
+      return undefined;
+    }
+  }
+
   setDraftForkCopier(service: {
     copyWorkspaceDraftForFork(sourceWorkspaceId: string, newWorkspaceId: string): Promise<void>;
   }): void {
     this.draftForkCopier = service;
-  }
-
-  /** Refine-pass cancellation on remove; wired by the service container. */
-  setRefinePassCanceller(service: {
-    cancelInFlightRefinePass(workspaceId: string): Promise<void>;
-  }): void {
-    this.refinePassCanceller = service;
   }
 
   /** Status page agent pass cancellation on remove; wired by the service container. */
@@ -4198,74 +4709,37 @@ export class WorkspaceService
   }
 
   /**
-   * Serialize a context-discarding history mutation (reset, full clear,
-   * destructive replace) with refine staging/apply, which hold the same
-   * per-workspace lockfile across their recheck-and-publish write sections.
-   * Without it, a refine pass could recheck before the mutation and publish
-   * after it, landing a proposal distilled from the discarded rows where the
-   * approval-hash scan accepts it. Callers must cancel+drain in-flight
-   * passes BEFORE acquiring (a drained pass may be waiting on this lock).
-   */
-  private async acquireRefineSerializationLock(
-    workspaceId: string,
-    operation: string
-  ): Promise<Result<AsyncDisposable>> {
-    try {
-      return Ok(
-        await this.historyService.locks.acquireProcessFileLock({
-          // r66: session-dir-external (see refineApplyLockPath) — acquiring
-          // the old in-session lockfile after removal recreated the deleted
-          // directory via the lock's own mkdir.
-          lockPath: refineApplyLockPath(this.config.rootDir, workspaceId),
-          timeoutMs: REFINE_APPLY_CROSS_PROCESS_LOCK_TIMEOUT_MS,
-          label: `refine serialization lock (${operation})`,
-        })
-      );
-    } catch (error) {
-      return Err(
-        `Cannot ${operation} while a refine operation is in progress: ${getErrorMessage(error)}`
-      );
-    }
-  }
-
-  /**
-   * Block turn admission while a background service (/refine) publishes rows
-   * into an idle workspace's history or applies refinements (r40). Fails
-   * when a turn is active: foreign rows must not land inside a PREPARING
-   * snapshot window or between a streaming turn's user row and its response.
-   * Same Dekker pairing as acquireContextMutationAdmissionGuard, without the
-   * send entry-set — sends admitted after release see the completed append.
+   * Block turn admission while a background service (stale workspace-turn
+   * recovery) settles state of an idle workspace (r40). Fails when a turn is
+   * active: it must not act inside a PREPARING snapshot window or between a
+   * streaming turn's user row and its response. Same Dekker pairing as
+   * acquireContextMutationAdmissionGuard, without the send entry-set.
    */
   acquireIdleTurnExclusion(workspaceId: string): Result<Disposable> {
-    // #4965: /refine apply writes approved skills into the checkout under this exclusion.
-    // Model-driven archive and task_remove hold archivingWorkspaces through their lossy-work
-    // checks and the destructive step, and removal holds removingWorkspaces, so refuse here;
-    // an exclusion taken first is counted below and refuses their hold instead. Both run in one
-    // synchronous block, like the other preflight admissions.
+    // #4965: model-driven archive and task_remove hold archivingWorkspaces through their
+    // lossy-work checks and the destructive step, and removal holds removingWorkspaces, so
+    // refuse here; an exclusion taken first is counted below and refuses their hold instead.
+    // Both run in one synchronous block, like the other preflight admissions.
     if (this.archivingWorkspaces.has(workspaceId) || this.removingWorkspaces.has(workspaceId)) {
       return Err("the workspace is being archived or removed");
     }
     const session = this.getOrCreateSession(workspaceId);
     const hold = session.holdTurnAdmission();
     // Pending mid-stream compaction counts as turn work (r43): its direct
-    // session send bypasses this service's entry accounting, so publishing
-    // between the stopped stream and the compaction request would interleave
-    // exactly like publishing mid-turn.
+    // session send bypasses this service's entry accounting.
     if (session.hasActiveOrPendingTurnWork() || this.aiService.isStreaming(workspaceId)) {
       hold[Symbol.dispose]();
       return Err("a turn is preparing or streaming");
     }
     // r41: a send between its entry check and admission looks idle here, but
-    // may have already persisted its user row — publishing and releasing
-    // before it resumes would slip the published row into its request as a
-    // trailing foreign assistant row. Refuse instead; the caller reports a
-    // retryable failure. Counted synchronously at the send's entry, so on a
-    // single thread one side always observes the other.
+    // may have already persisted its user row. Refuse instead; the caller
+    // reports a retryable failure. Counted synchronously at the send's entry,
+    // so on a single thread one side always observes the other.
     if (this.sendPreflight.hasSendInPreflight(workspaceId)) {
       hold[Symbol.dispose]();
       return Err("a send is being admitted");
     }
-    const counted = this.operationAdmission.refine.acquire(workspaceId);
+    const counted = this.operationAdmission.idleTurnExclusion.acquire(workspaceId);
     return Ok({
       [Symbol.dispose]: () => {
         counted[Symbol.dispose]();
@@ -4286,34 +4760,6 @@ export class WorkspaceService
    * refuse them, so the fork is refused while such a turn streams. Never
    * creates a session — a workspace without one has no turn to overlap.
    */
-  /**
-   * Whether every abandoned-tail row a fork's background summary was built
-   * from is still present and provider-eligible in the SOURCE — re-read from
-   * the FULL history (a fork from an archived message abandons the rest of
-   * that archive too, which a latest-boundary read never returns) with a
-   * fresh quarantine. False (also on an unreadable history or quarantine)
-   * means a row was stamped, quarantined or truncated since the copy: the
-   * summary is abandoned rather than sent from stale rows.
-   */
-  private async abandonedRowsStillEligible(
-    sourceWorkspaceId: string,
-    rowIds: readonly string[]
-  ): Promise<boolean> {
-    const rows: MuxMessage[] = [];
-    const read = await this.historyService.iterateFullHistory(
-      sourceWorkspaceId,
-      "forward",
-      (chunk) => {
-        rows.push(...chunk);
-      }
-    );
-    if (!read.success) return false;
-    const quarantine = await this.getQuarantinedRejectedRowIds(sourceWorkspaceId);
-    if (!quarantine.success) return false;
-    const eligible = new Set(excludeRejectedTurnRows(rows, quarantine.data).map((row) => row.id));
-    return rowIds.every((id) => eligible.has(id));
-  }
-
   private async guardForkAgainstSourceTurn(
     sourceWorkspaceId: string
   ): Promise<Result<Disposable | null>> {
@@ -4542,6 +4988,23 @@ export class WorkspaceService
   }
 
   /**
+   * What ends before archive writes archivedAt. Borrowed desktop viewers release input before
+   * archivedAt revokes their bridge identity (a snapshot archive closed them before its capture).
+   * An archived sub-agent runs again only once it is unarchived and reawakened, so an active one
+   * ends as task_stop ends it, and whoever waits on its report hears it was interrupted. The write
+   * then finds it interrupted, so its shared-desktop settlement leaves it alone.
+   */
+  private async endActivityBeforeArchiveWrite(
+    workspaceId: string,
+    options: { desktopSessionClosed: boolean }
+  ): Promise<void> {
+    if (!options.desktopSessionClosed) {
+      await this.closeDesktopSessionBestEffort(workspaceId, "archive");
+    }
+    await this.agentTaskIntegration?.stopAgentTaskForArchiveWhileTaskTreeLocked(workspaceId);
+  }
+
+  /**
    * Setup listeners to update metadata store based on AIService events.
    * This tracks workspace recency and streaming status for VS Code extension integration.
    */
@@ -4627,15 +5090,33 @@ export class WorkspaceService
         (data.toolName === "todo_write" || data.toolName === "propose_plan") &&
         isSuccessfulToolResult(data.result)
       ) {
-        // Same shutdown join (#5059); ordering stays with todoStatusUpdateQueue.
-        void this.trackWorkspaceCleanup(() => this.updateTodoStatusFromStorage(data.workspaceId));
-        try {
-          this.onTodosChanged?.(data.workspaceId);
-        } catch (error) {
-          log.debug("Todos-changed listener failed", { workspaceId: data.workspaceId, error });
-        }
+        this.todosWritten(data.workspaceId);
       }
     });
+
+    this.aiService.on("bridge-call", (data: unknown) => this.bridgeCallEnded(data));
+  }
+
+  /**
+   * Bash-only: a `xum tool todo_write` call has no tool-call-end of its own, so its live event
+   * (bridgeCallLiveEvent, also for a call made after its bash call returned) refreshes the status.
+   */
+  private bridgeCallEnded(data: unknown): void {
+    if (!isBridgeCallEvent(data)) return;
+    if (data.call.toolName === "todo_write" && data.call.result?.ok === true) {
+      this.todosWritten(data.workspaceId);
+    }
+  }
+
+  /** A todo_write (or propose_plan) succeeded: refresh the sidebar's todo status. */
+  private todosWritten(workspaceId: string): void {
+    // Same shutdown join (#5059); ordering stays with todoStatusUpdateQueue.
+    void this.trackWorkspaceCleanup(() => this.updateTodoStatusFromStorage(workspaceId));
+    try {
+      this.onTodosChanged?.(workspaceId);
+    } catch (error) {
+      log.debug("Todos-changed listener failed", { workspaceId, error });
+    }
   }
 
   private setupInitMetadataListeners(): void {
@@ -4663,8 +5144,11 @@ export class WorkspaceService
     return mergeActiveWorkflowRuns(snapshot, activeRunIds);
   }
 
-  private getActiveBashMonitorCount(workspaceId: string): number {
-    return this.backgroundProcessManager.getActiveMonitorCount(workspaceId);
+  private getBashWakeCounts(workspaceId: string): BashWakeCounts {
+    return {
+      activeBashMonitorCount: this.backgroundProcessManager.getActiveMonitorCount(workspaceId),
+      activeBashExitWakeCount: this.backgroundProcessManager.getArmedExitWakeCount(workspaceId),
+    };
   }
 
   private readonly lastGoodPendingWakesByWorkspace = new Map<
@@ -4698,15 +5182,15 @@ export class WorkspaceService
     this.backgroundProcessManager.notifyMonitorWakeStateChanged(workspaceId);
   }
 
-  private mergeCurrentActiveBashMonitorCount(
+  private mergeCurrentBashWakeCounts(
     workspaceId: string,
     snapshot: WorkspaceActivitySnapshot | null
   ): WorkspaceActivitySnapshot | null {
-    const count = this.getActiveBashMonitorCount(workspaceId);
-    if (snapshot == null && count === 0) {
+    const counts = this.getBashWakeCounts(workspaceId);
+    if (snapshot == null && !hasBashWakes(counts)) {
       return snapshot;
     }
-    return mergeActiveCount(snapshot, "activeBashMonitorCount", count);
+    return mergeBashWakeCounts(snapshot, counts);
   }
 
   private async mergeCurrentActiveWorkflowRuns(
@@ -4747,6 +5231,26 @@ export class WorkspaceService
   }
 
   /**
+   * A question started or stopped waiting for the user (AskUserQuestionManager.onPendingChange).
+   * emitWorkspaceActivity reads the live question state, so overlapping calls agree.
+   */
+  public async emitPendingQuestionActivity(workspaceId: string): Promise<void> {
+    try {
+      this.emitWorkspaceActivity(
+        workspaceId,
+        await this.extensionMetadata.getSnapshot(workspaceId, { throwOnError: true })
+      );
+    } catch (error) {
+      // As in emitWorkflowRunActivity: a suspect snapshot would clear the renderer's goal and
+      // status. The turn's next activity carries the question state.
+      log.debug("Skipping question activity emit after failed snapshot read", {
+        workspaceId,
+        error,
+      });
+    }
+  }
+
+  /**
    * Public so AgentStatusService can broadcast a snapshot it produced after
    * a direct setX call. (Most callers use emitWorkspaceActivityUpdate, which
    * couples persist + emit but swallows persist errors.)
@@ -4755,11 +5259,11 @@ export class WorkspaceService
     workspaceId: string,
     snapshot: WorkspaceActivitySnapshot | null
   ): void {
-    const activity = this.mergeCurrentActiveBashMonitorCount(
+    const activity = this.mergeCurrentBashWakeCounts(
       workspaceId,
       this.mergeCachedActiveWorkflowRuns(
         workspaceId,
-        this.overlayPendingGoal(workspaceId, snapshot)
+        mergePendingQuestion(workspaceId, this.overlayPendingGoal(workspaceId, snapshot))
       )
     );
     // A late in-flight producer (e.g. a stream-abort stop-status handler mid
@@ -5228,6 +5732,8 @@ export class WorkspaceService
   beginShutdown(): void {
     if (this.shuttingDown) return;
     this.shuttingDown = true;
+    // Shutdown kills the watcher runs; their rows stay for the next start.
+    this.durableWatchers.dispose();
     this.retireRemovalInstanceIfIdle();
     // Capture before disposal can remove transient instances from either registry.
     for (const session of [
@@ -5474,6 +5980,7 @@ export class WorkspaceService
       onBeforeTurnCompletion: async () => {
         await this.agentTaskIntegration?.acknowledgeAgentReports(workspaceId);
       },
+      onSettledStep: () => this.queueBashMonitorWakeAtSettledStep(workspaceId),
       onTurnSettled: (turnGeneration) =>
         this.emit("workspace-turn-settled", { workspaceId, turnGeneration }),
       onTurnSuperseded: (previous, next) =>
@@ -5572,9 +6079,8 @@ export class WorkspaceService
     this.sessions.get(trimmed)?.emitChatEvent(message);
   }
 
-  /** Session-local quarantine of rejected rows for refine's side-channel exclusion. */
   /**
-   * Rows the side channels (refine, memory harvest) must treat as
+   * Rows the side channels (memory harvest) must treat as
    * provider-ineligible: a live session's in-memory quarantine of rows whose
    * durable stamp failed, plus the durable repair record's turn keys — the
    * post-restart launch sweep harvests before any session exists, and a fresh
@@ -5608,7 +6114,7 @@ export class WorkspaceService
     sourceWorkspaceId: string,
     targetWorkspaceId: string,
     targetSessionDir: string
-  ): Promise<Result<ReadonlySet<string>>> {
+  ): Promise<Result<void>> {
     const quarantine = await this.getQuarantinedRejectedRowIds(sourceWorkspaceId);
     if (!quarantine.success) {
       return Err(
@@ -5616,7 +6122,7 @@ export class WorkspaceService
           "refusing to fork its history"
       );
     }
-    if (quarantine.data.size === 0) return Ok(quarantine.data);
+    if (quarantine.data.size === 0) return Ok(undefined);
     const rows: MuxMessage[] = [];
     const read = await this.historyService.iterateFullHistory(
       targetWorkspaceId,
@@ -5631,12 +6137,12 @@ export class WorkspaceService
     const rowIds = [...collectRejectedTurnRowIds(rows, quarantine.data)].filter((id) =>
       present.has(id)
     );
-    if (rowIds.length === 0) return Ok(quarantine.data);
+    if (rowIds.length === 0) return Ok(undefined);
     const stamped = await this.historyService.markMessagesPreStreamRejected(
       targetWorkspaceId,
       rowIds
     );
-    if (stamped.success) return Ok(quarantine.data);
+    if (stamped.success) return Ok(undefined);
     log.warn(
       "Failed to stamp quarantined rows in forked history; seeding the fork's repair record",
       {
@@ -5654,7 +6160,7 @@ export class WorkspaceService
     } catch (error) {
       return Err(`could not record the fork's rejected-turn quarantine: ${getErrorMessage(error)}`);
     }
-    return Ok(quarantine.data);
+    return Ok(undefined);
   }
 
   /** Queued agent peer messages behind a busy workspace; sessions are lazy, so no session ⇒ 0. */
@@ -6166,9 +6672,8 @@ export class WorkspaceService
      * "caller-finalizes" and "none" apply, since scratch has no setup that must precede the
      * default consent; omitted keeps the interactive default of granting it with the entry.
      */
-    options?: {
+    options?: CreationSource & {
       defaultUnrelatedConsent?: "caller-finalizes" | "none";
-      delegatedCreation?: { handleId: string; ownerWorkspaceId: string };
     }
   ): Promise<Result<{ metadata: FrontendWorkspaceMetadata }>> {
     const delegatedCreation = options?.delegatedCreation;
@@ -6177,12 +6682,7 @@ export class WorkspaceService
         (delegatedCreation.handleId.length > 0 && delegatedCreation.ownerWorkspaceId.length > 0),
       "createScratch: a delegated creation names its handle and owner"
     );
-    if (tags != null) {
-      for (const [tagKey, tagValue] of Object.entries(tags)) {
-        assert(tagKey.trim().length > 0, "Workspace tag keys must be non-empty");
-        assert(typeof tagValue === "string", "Workspace tag values must be strings");
-      }
-    }
+    assertWorkspaceTags(tags);
     const workspaceId = this.config.generateStableId();
     const workspaceName = `scratch-${workspaceId}`;
     const workspacePath = this.getScratchWorkdir(workspaceId);
@@ -6193,6 +6693,7 @@ export class WorkspaceService
       await ensurePrivateDir(workspacePath);
 
       await this.config.editConfig((config) => {
+        const source = createdWorkspaceFields(config, options);
         const scratchProject = config.projects.get(SCRATCH_PROJECT_CONFIG_KEY) ?? {
           workspaces: [],
           projectKind: "system" as const,
@@ -6219,15 +6720,7 @@ export class WorkspaceService
             : options?.defaultUnrelatedConsent === "none"
               ? {}
               : { unrelatedWorkspaceConsent: mintUnrelatedWorkspaceConsent() }),
-          ...(delegatedCreation != null
-            ? {
-                delegatedCreation: {
-                  handleId: delegatedCreation.handleId,
-                  ownerWorkspaceId: delegatedCreation.ownerWorkspaceId,
-                },
-              }
-            : // #5569: born without delegation, so no workspace turn can ever target it.
-              { bornWithoutDelegation: true as const }),
+          ...source,
         });
         config.projects.set(SCRATCH_PROJECT_CONFIG_KEY, scratchProject);
         return config;
@@ -6287,7 +6780,7 @@ export class WorkspaceService
     subProjectPath?: string,
     pendingAutoTitle?: boolean,
     tags?: Record<string, string>,
-    options?: {
+    options?: CreationSource & {
       /**
        * Resolve only once the checkout's files exist. By default a local worktree is
        * announced first so its checkout progress streams to the creation card; callers that
@@ -6302,18 +6795,19 @@ export class WorkspaceService
        */
       defaultUnrelatedConsent?: "after-setup" | "caller-finalizes" | "none";
       /**
-       * The delegated handle creating this target (#4983): written into the row in its
-       * registration write, so a crash before the handle record persists leaves a row the
-       * startup resolver can bind to that handle and owner. Internal only; never from the API.
-       */
-      delegatedCreation?: { handleId: string; ownerWorkspaceId: string };
-      /**
        * Name the workspace after announcing it (see startCreationNaming): it opens under the
        * provisional random name, and its branch is renamed before the init hook runs.
        */
       nameGeneration?: WorkspaceNameGenerationRequest;
+      /**
+       * Run no .xum/init hook: the delegated turn's agent asks for none (subagent.skip_init_hook),
+       * as a sub-agent's does. Provisioning still runs. Internal only; never from the API.
+       */
+      skipInitHook?: boolean;
     }
-  ): Promise<Result<{ metadata: FrontendWorkspaceMetadata; createdBranch?: boolean }>> {
+  ): Promise<
+    Result<{ metadata: FrontendWorkspaceMetadata; createdBranch?: boolean; branchName?: string }>
+  > {
     const defaultConsent = options?.defaultUnrelatedConsent ?? "after-setup";
     const delegatedCreation = options?.delegatedCreation;
     const nameGeneration = options?.nameGeneration;
@@ -6327,12 +6821,7 @@ export class WorkspaceService
       defaultConsent !== "caller-finalizes" || options?.awaitMaterialization === true,
       'create: defaultUnrelatedConsent "caller-finalizes" requires awaitMaterialization'
     );
-    if (tags != null) {
-      for (const [tagKey, tagValue] of Object.entries(tags)) {
-        assert(tagKey.trim().length > 0, "Workspace tag keys must be non-empty");
-        assert(typeof tagValue === "string", "Workspace tag values must be strings");
-      }
-    }
+    assertWorkspaceTags(tags);
     const configSnapshot = this.config.loadConfigOrDefault();
     const requestedProjectPath = stripTrailingSlashes(projectPath);
     const requestedProjectConfig = configSnapshot.projects.get(requestedProjectPath);
@@ -6684,6 +7173,7 @@ export class WorkspaceService
               );
             }
           }
+          const source = createdWorkspaceFields(config, options);
           let projectConfig = config.projects.get(owningProjectPath);
           if (!projectConfig) {
             projectConfig = { workspaces: [] };
@@ -6715,15 +7205,7 @@ export class WorkspaceService
               ? {}
               : { unrelatedWorkspaceConsentPending: true as const }),
             // Same write as the row itself: no crash can leave a delegated target unbound.
-            ...(delegatedCreation != null
-              ? {
-                  delegatedCreation: {
-                    handleId: delegatedCreation.handleId,
-                    ownerWorkspaceId: delegatedCreation.ownerWorkspaceId,
-                  },
-                }
-              : // #5569: the same birth fact as createScratch's stamp.
-                { bornWithoutDelegation: true as const }),
+            ...source,
           });
           return config;
         });
@@ -6820,6 +7302,7 @@ export class WorkspaceService
           initLogger,
           env: createEnv,
           abortSignal: initAbortController.signal,
+          skipInitHook: options?.skipInitHook,
           // SSH+None: the host directory is not the local project, so it needs its own trust too.
           trusted: isInitHookTrusted(
             this.config,
@@ -6878,6 +7361,9 @@ export class WorkspaceService
         metadata: this.enrichFrontendMetadata(completeMetadata),
         // Lets a caller that undoes this creation keep a branch it merely reused (#4819).
         createdBranch,
+        // The branch it checked out, which the directory name may only sanitize; a nameGeneration
+        // rename changes it later.
+        branchName: finalBranchName,
       });
     } catch (error) {
       initLogger.logComplete(-1);
@@ -7463,6 +7949,8 @@ export class WorkspaceService
       backgroundProcesses?: WorkspaceBackgroundProcessBlocker[];
     }
   > {
+    // `sessions/` joined with "" is every session directory: refuse before any removal step.
+    if (workspaceId.length === 0) return Err("Cannot remove workspace: no workspace ID was given");
     return await this.removeLocked(workspaceId, force, options);
   }
 
@@ -7521,12 +8009,16 @@ export class WorkspaceService
             ]);
             const gate = await this.acquireStructuralMutationGate(
               [...gatedIds],
-              REMOVAL_OWN_ACTIVITY_POLICY,
+              STOPS_OWN_ACTIVITY_POLICY,
               options.acknowledgedUnknownProcessRecords
             );
             if (!gate.success)
               return failure(`Cannot remove workspace: ${gate.error}`, gate.backgroundProcesses);
-            releaseTreeGate = gate.data;
+            const fence = this.refuseNewWork([...gatedIds]);
+            releaseTreeGate = async () => {
+              fence[Symbol.dispose]();
+              await gate.data();
+            };
             const descendantsResult =
               await this.agentTaskIntegration.removeAcknowledgedDescendantsWhileTaskTreeLocked(
                 workspaceId,
@@ -7717,6 +8209,82 @@ export class WorkspaceService
     return result;
   }
 
+  /**
+   * Folds a removed workspace's timing and usage into its creator's ledgers, after the producers
+   * drained and before its session directory goes (see removeSingleWorkspaceUnlocked). The
+   * creator is a sub-agent's parent, or the workspace that task(kind: "workspace") created it
+   * from. Each rollup reads it again right before it runs, never from the removal's earlier
+   * config snapshot: a removal of that creator in another backend (its own locks) may have moved
+   * this workspace up meanwhile.
+   */
+  private async rollUpRemovedWorkspace(
+    workspaceId: string,
+    metadata: Pick<WorkspaceMetadata, "agentType" | "taskModelString">
+  ): Promise<void> {
+    try {
+      await this.rollUpRemovedTiming(workspaceId);
+    } catch (error: unknown) {
+      log.error("Failed to roll up child session timing into parent", {
+        workspaceId,
+        error: getErrorMessage(error),
+      });
+    }
+    try {
+      await this.rollUpRemovedUsage(workspaceId, metadata);
+    } catch (error: unknown) {
+      log.error("Failed to roll up child session usage into parent", {
+        workspaceId,
+        error: getErrorMessage(error),
+      });
+    }
+  }
+
+  private currentRollupCreator(workspaceId: string): string | undefined {
+    return rollupCreatorOf(this.config.loadConfigOrDefault(), workspaceId);
+  }
+
+  private async rollUpRemovedTiming(workspaceId: string): Promise<void> {
+    if (!this.sessionTimingService) return;
+    // Flush any last timing write (e.g. from stream-abort) before reading.
+    await this.sessionTimingService.waitForIdle(workspaceId);
+    const rollupCreatorId = this.currentRollupCreator(workspaceId);
+    if (rollupCreatorId) {
+      await this.sessionTimingService.rollUpTimingIntoParent(rollupCreatorId, workspaceId);
+    }
+  }
+
+  private async rollUpRemovedUsage(
+    workspaceId: string,
+    metadata: Pick<WorkspaceMetadata, "agentType" | "taskModelString">
+  ): Promise<void> {
+    if (!this.sessionUsageService) return;
+    const childUsage = await this.sessionUsageService.getSessionUsage(workspaceId);
+    const rollupCreatorId = this.currentRollupCreator(workspaceId);
+    if (!rollupCreatorId || !childUsage || Object.keys(childUsage.byModel).length === 0) return;
+    const rollup = await this.sessionUsageService.rollUpUsageIntoParent(
+      rollupCreatorId,
+      workspaceId,
+      childUsage.byModel,
+      { agentType: metadata.agentType, model: metadata.taskModelString }
+    );
+    if (rollup.didRollUp) {
+      // Live UI update (best-effort): only emit if the creator session is already active.
+      this.sessions.get(rollupCreatorId)?.emitChatEvent({
+        type: "session-usage-delta",
+        workspaceId: rollupCreatorId,
+        sourceWorkspaceId: workspaceId,
+        byModelDelta: childUsage.byModel,
+        timestamp: Date.now(),
+      });
+    } else if (this.config.findWorkspace(rollupCreatorId) == null) {
+      // Refused because the creator went away after the read: this usage is lost.
+      log.warn("Removed workspace's usage was not rolled up: its creator is gone", {
+        workspaceId,
+        rollupCreatorId,
+      });
+    }
+  }
+
   private async removeSingleWorkspaceUnlocked(
     workspaceId: string,
     force = false,
@@ -7799,12 +8367,12 @@ export class WorkspaceService
     // Try to remove from runtime (filesystem)
     try {
       // #4476: refuse while another backend uses the workspace (or its shared sub-agents), before
-      // any effect (own activity: see REMOVAL_OWN_ACTIVITY_POLICY). A parent removal already
+      // any effect (own activity: see STOPS_OWN_ACTIVITY_POLICY). A parent removal already
       // holds the gate of its whole tree (#4477, see remove()).
       if (mutationGateHeld !== true) {
         const gate = await this.acquireStructuralMutationGate(
           workspaceId,
-          REMOVAL_OWN_ACTIVITY_POLICY,
+          STOPS_OWN_ACTIVITY_POLICY,
           acknowledgedUnknownProcessRecords
         );
         if (!gate.success)
@@ -7834,9 +8402,8 @@ export class WorkspaceService
       // #4782: after the claim, so a child that another backend commits under this workspace
       // either lands before the marker (seen here; the finally releases the marker) or sees the
       // marker and refuses (TaskService's assertParentAdmitsChild).
-      if (this.agentTaskIntegration?.hasDescendantAgentTasks(workspaceId) === true) {
-        return Err(DESCENDANT_WORKSPACE_REMOVE_ERROR);
-      }
+      const treeRefusal = this.removalTreeRefusal(workspaceId);
+      if (treeRefusal != null) return Err(treeRefusal);
       // If this workspace is mid-init, cancel the fire-and-forget init work (postCreateSetup,
       // sync/checkout, .xum/init hook, etc.) so removal doesn't leave orphaned background work.
       // Only now that nothing above can refuse the removal (#5397): nothing reruns an aborted
@@ -7913,6 +8480,7 @@ export class WorkspaceService
 
       // Raw terminal listeners may enqueue timing writes; join those before rollup/removal.
       await this.sessionTimingService?.waitForIdle(workspaceId);
+      await this.waitForPatchJobsOf(workspaceId);
       const sessionDir = path.join(this.config.sessionsDir, workspaceId);
 
       let parentWorkspaceId: string | null = null;
@@ -7972,6 +8540,9 @@ export class WorkspaceService
         });
       }
 
+      // Every removal path, with or without metadata: a process that outlives the removal
+      // (setsid, tmux) keeps no bridge.
+      this.xumToolBridge.revokeWorkspace(workspaceId);
       const metadataResult = await this.aiService.getWorkspaceMetadata(workspaceId);
       if (metadataResult.success) {
         const metadata = metadataResult.data;
@@ -8012,31 +8583,23 @@ export class WorkspaceService
         childTaskModelString = metadata.taskModelString;
         childTaskThinkingLevel = coerceThinkingLevel(metadata.taskThinkingLevel);
 
-        // Cancel and drain BOTH background producers BEFORE any disk
-        // mutation below. Two invariants depend on this ordering:
-        // (1) an admitted /refine apply runs to completion and can write
-        //     project skills into the CHECKOUT — draining after
-        //     runtime.deleteWorkspace() let that write race checkout
-        //     deletion (recreating .mux/skills in a deleted tree, or failing
-        //     midway with the failure swallowed);
-        // (2) a draining producer records headless usage as it settles, so
-        //     the usage rollup below must read its snapshot only after both
-        //     drains (spend landing later is lost — the child is deleted
-        //     with no second rollup).
+        // Cancel and drain the background producers BEFORE any disk
+        // mutation below: a draining producer records headless usage as it
+        // settles, so the usage rollup below must read its snapshot only
+        // after the drains (spend landing later is lost — the child is
+        // deleted with no second rollup).
         // Trade-off: a force=false deletion failure below keeps the
         // workspace but its producers were already drained. That loss is
-        // recoverable (rerun /refine, refork); a checkout write racing
-        // deletion is not. Both calls are idempotent; they run again later
-        // for the phantom-metadata path.
-        // Dream/harvest consolidation is a third producer (r60): its runs
+        // recoverable (refork). The calls are idempotent; they run again
+        // later for the phantom-metadata path.
+        // Dream/harvest consolidation is another producer (r60): its runs
         // ride only a hard timeout, so removal must abort them explicitly or
         // a detached run could mutate memory and journal into the deleted
-        // session directory. Cancel BEFORE clearPendingBranchSummary so
+        // session directory. Cancel BEFORE drainPendingUsageWrites so
         // residual wedged runs it hands to the usage-write registry get that
         // drain's bounded second chance.
         await this.memoryConsolidationService?.cancelInFlightConsolidation(workspaceId);
-        await clearPendingBranchSummary(workspaceId);
-        await this.refinePassCanceller?.cancelInFlightRefinePass(workspaceId);
+        await drainPendingUsageWrites(workspaceId);
         await this.statusPageAgentCanceller.cancelInFlightPass(workspaceId);
 
         // Shared workspace memory, BEFORE any destructive step — so a failure
@@ -8390,53 +8953,7 @@ export class WorkspaceService
         // rollups keeps config + session files, and retrying removal re-runs deletion (a no-op
         // for an already-missing checkout) before rolling up, so drained spend is not lost.
         // Both producer drains above already ran, so the snapshots read here are complete.
-        if (parentWorkspaceId && this.sessionTimingService) {
-          try {
-            // Flush any last timing write (e.g. from stream-abort) before reading.
-            await this.sessionTimingService.waitForIdle(workspaceId);
-            await this.sessionTimingService.rollUpTimingIntoParent(parentWorkspaceId, workspaceId);
-          } catch (error: unknown) {
-            log.error("Failed to roll up child session timing into parent", {
-              workspaceId,
-              parentWorkspaceId,
-              error: getErrorMessage(error),
-            });
-          }
-        }
-
-        if (parentWorkspaceId && this.sessionUsageService) {
-          try {
-            const childUsage = await this.sessionUsageService.getSessionUsage(workspaceId);
-            if (childUsage && Object.keys(childUsage.byModel).length > 0) {
-              const rollup = await this.sessionUsageService.rollUpUsageIntoParent(
-                parentWorkspaceId,
-                workspaceId,
-                childUsage.byModel,
-                {
-                  agentType: metadata.agentType,
-                  model: metadata.taskModelString,
-                }
-              );
-
-              if (rollup.didRollUp) {
-                // Live UI update (best-effort): only emit if the parent session is already active.
-                this.sessions.get(parentWorkspaceId)?.emitChatEvent({
-                  type: "session-usage-delta",
-                  workspaceId: parentWorkspaceId,
-                  sourceWorkspaceId: workspaceId,
-                  byModelDelta: childUsage.byModel,
-                  timestamp: Date.now(),
-                });
-              }
-            }
-          } catch (error: unknown) {
-            log.error("Failed to roll up child session usage into parent", {
-              workspaceId,
-              parentWorkspaceId,
-              error: getErrorMessage(error),
-            });
-          }
-        }
+        await this.rollUpRemovedWorkspace(workspaceId, metadata);
 
         // #5174: mark an SSH row migrated before the session directory, which holds the
         // migration lock, goes and before the plan is deleted below, so no migration (in this or
@@ -8466,31 +8983,17 @@ export class WorkspaceService
       // already cancelled before the usage rollup above).
       await this.memoryConsolidationService?.cancelInFlightConsolidation(workspaceId);
 
-      // Cancel and drain any background branch-summary writer BEFORE deleting
-      // the session directory: a mid-flight append could otherwise recreate
-      // the directory after removal, leaving an orphaned session. This also
-      // drops the retained registration a fork that never sent would leak.
-      // Normally already drained before the usage rollup above (idempotent);
-      // this covers the phantom-metadata path, which skips that block.
-      await clearPendingBranchSummary(workspaceId);
-
-      // Same posture for a running /refine pass: abort + drain so its
-      // tool-driven memory/skill writes and summary-row append cannot land
-      // after the session directory is deleted.
-      await this.refinePassCanceller?.cancelInFlightRefinePass(workspaceId);
+      // Drain side-channel usage writes BEFORE deleting the session directory:
+      // a late write could otherwise recreate the directory after removal,
+      // leaving an orphaned session. Normally already drained before the usage
+      // rollup above (idempotent); this covers the phantom-metadata path,
+      // which skips that block.
+      await drainPendingUsageWrites(workspaceId);
       // A status page agent pass writes status.html and session usage; abort it too.
       await this.statusPageAgentCanceller.cancelInFlightPass(workspaceId);
 
-      // Drop any persistent sandbox mount BEFORE deleting the session
-      // directory: dropScope disposes the runtime without disk writes and
-      // waits for in-flight evaluation, so a late vars snapshot cannot
-      // recreate the directory (and the QuickJS runtime is not leaked in the
-      // process-wide singleton). The removal variant also refuses a later
-      // mount: a code_execution of the aborted turn can reach the scope lock
-      // after this drop (#7484).
-      await sandboxHostService.dropScopeForRemoval(workspaceId);
       // Plugin hook mounts live under their own scope keys; unregister their
-      // spine middleware and drop their runtimes too. Never throws.
+      // spine middleware and drop their runtimes. Never throws.
       await agentPluginHookService.disposeWorkspace(workspaceId);
       await codexPluginHookService.disposeWorkspace(workspaceId);
       try {
@@ -8644,9 +9147,10 @@ export class WorkspaceService
       if (removedMetadata)
         await this.deleteRuntimeScratchOfRemovedWorkspace(workspaceId, removedMetadata);
 
-      // Remove from config
+      // Remove from config. The workspaces it created move up to its creator in the same write.
+      let movedWorkspaceIds: string[];
       try {
-        await (pendingRemovalId != null
+        movedWorkspaceIds = await (pendingRemovalId != null
           ? this.config.removeWorkspace(workspaceId, { removalId: pendingRemovalId })
           : this.config.removeWorkspace(workspaceId));
       } catch (error) {
@@ -8724,6 +9228,7 @@ export class WorkspaceService
         metadata: null,
         ...(parentWorkspaceId ? { removedParentWorkspaceId: parentWorkspaceId } : {}),
       });
+      await this.publishMovedWorkspaces(movedWorkspaceIds);
 
       return {
         ...Ok(undefined),
@@ -8763,7 +9268,6 @@ export class WorkspaceService
           }
         }
         this.memoryConsolidationService?.releaseRemovalCancellation(workspaceId);
-        sandboxHostService.reinstateScope(workspaceId);
         if (pendingRemovalId != null) {
           await this.releasePendingRemoval(workspaceId, pendingRemovalId);
         }
@@ -10058,6 +10562,21 @@ export class WorkspaceService
     } catch (error) {
       const message = getErrorMessage(error);
       return Err(`Failed to set workspace goal defaults: ${message}`);
+    }
+  }
+
+  /**
+   * The workspaces a removal moved up to its creator (Config.removeWorkspace): their new nesting
+   * reaches the sidebar. Best-effort: the removal is committed.
+   */
+  private async publishMovedWorkspaces(workspaceIds: readonly string[]): Promise<void> {
+    for (const workspaceId of workspaceIds) {
+      await this.refreshAndEmitMetadata(workspaceId).catch((error: unknown) => {
+        log.warn("Failed to publish a moved workspace's creator after removal", {
+          workspaceId,
+          error: getErrorMessage(error),
+        });
+      });
     }
   }
 
@@ -11443,19 +11962,32 @@ export class WorkspaceService
       ) {
         return Err(ACTIVE_DESCENDANT_ARCHIVE_ERROR);
       }
+    } catch (error) {
+      return Err(`Failed to preflight archive: ${getErrorMessage(error)}`);
+    }
+    const loss = await this.previewArchiveLoss(
+      workspaceId,
+      options?.worktreeArchiveBehaviorOverride
+    );
+    return loss.success
+      ? Ok(archivePreflightResult({ targetPaths: loss.data, subagents: [] }))
+      : Err(loss.error);
+  }
 
+  /** The untracked files that this workspace's own snapshot archive would lose. */
+  private async previewArchiveLoss(
+    workspaceId: string,
+    worktreeArchiveBehavior = this.getWorktreeArchiveBehavior()
+  ): Promise<Result<string[]>> {
+    try {
       const workspace = this.config.findWorkspace(workspaceId);
       if (!workspace) {
         return Err(this.workspaceNotFoundError());
       }
-
-      const snapshotBehaviorEnabled = this.isSnapshotArchiveEligibilityMutationSensitive(
-        workspaceId,
-        options?.worktreeArchiveBehaviorOverride ?? this.getWorktreeArchiveBehavior()
-      );
-
-      if (!snapshotBehaviorEnabled) {
-        return Ok({ kind: "ready" as const });
+      if (
+        !this.isSnapshotArchiveEligibilityMutationSensitive(workspaceId, worktreeArchiveBehavior)
+      ) {
+        return Ok([]);
       }
 
       const metadataResult = await this.aiService.getWorkspaceMetadata(workspaceId);
@@ -11467,20 +11999,10 @@ export class WorkspaceService
       if (isWorktreeRuntime(metadata.runtimeConfig)) {
         await this.backfillStagedAttachmentMirrorBeforeSnapshot(workspaceId, metadata);
       }
-
-      const confirmationResult = await this.getArchiveUntrackedFilesConfirmation({
+      return await this.getCurrentArchiveUntrackedPaths({
         workspaceId,
         workspaceMetadata: metadata,
       });
-      if (!confirmationResult.success) {
-        return Err(confirmationResult.error);
-      }
-
-      if (confirmationResult.data) {
-        return Ok(confirmationResult.data);
-      }
-
-      return Ok({ kind: "ready" as const });
     } catch (error) {
       return Err(`Failed to preflight archive: ${getErrorMessage(error)}`);
     }
@@ -11587,6 +12109,40 @@ export class WorkspaceService
     return await this.externalEditors.hasExternalEditorOpen(workspaceId);
   }
 
+  listRunningExitWakeProcesses(
+    workspaceId: string,
+    scope?: ExitWakeScope
+  ): RunningExitWakeProcess[] {
+    return this.backgroundProcessManager.listRunningExitWakeProcesses(workspaceId, scope);
+  }
+
+  /**
+   * What the workspace's background processes show now (readJobActivity). Their PIDs and log
+   * paths name the runtime's namespace (spawnRecordsAreHostLocal): an SSH, Docker or
+   * devcontainer job's are not this host's, so Xum reads nothing for them.
+   */
+  async readProcessActivity(
+    workspaceId: string,
+    processes: readonly RunningExitWakeProcess[]
+  ): Promise<JobActivity[]> {
+    const metadata = await this.getInfo(workspaceId);
+    if (metadata == null || !spawnRecordsAreHostLocal(createRuntimeForWorkspace(metadata))) {
+      return processes.map(() => NO_JOB_ACTIVITY);
+    }
+    return await readJobActivity(
+      processes.map((process) => ({ pgid: process.pid, logPath: process.logPath }))
+    );
+  }
+
+  retireExitWakes(workspaceId: string, scope?: ExitWakeScope): RetiredExitWake[] {
+    return this.bashMonitorWakeReconciler.retireExitWakes(
+      workspaceId,
+      scope != null
+        ? this.backgroundProcessManager.listExitWakeScopeProcessIds(workspaceId, scope)
+        : undefined
+    );
+  }
+
   /**
    * Fresh background-bash check: refreshes exit statuses first so a long-exited process cannot
    * hold an archive refusal open. Pre-gates use this; the synchronous snapshot in
@@ -11631,11 +12187,7 @@ export class WorkspaceService
       backgroundProcesses: "refuse" | "allow";
     },
     acknowledgedUnknownProcessRecords?: readonly string[]
-  ): Promise<
-    Result<() => Promise<void>> & {
-      backgroundProcesses?: WorkspaceBackgroundProcessBlocker[];
-    }
-  > {
+  ): Promise<StructuralMutationGate> {
     const targets = new Set(typeof workspaceId === "string" ? [workspaceId] : workspaceId);
     const workspaceIds = [...targets];
     const config = this.config.loadConfigOrDefault();
@@ -11659,7 +12211,7 @@ export class WorkspaceService
         ...(own.backgroundProcesses === "allow"
           ? {
               getBackgroundProcessBlockers: (id: string) =>
-                this.getRemovalBackgroundProcessBlockers(
+                this.getMutationBackgroundProcessBlockers(
                   id,
                   targets,
                   acknowledgedUnknownProcessRecords
@@ -11697,12 +12249,24 @@ export class WorkspaceService
     return Ok(release);
   }
 
-  private async getRemovalBackgroundProcessBlockers(
+  private acquireArchiveGate(
+    targets: string | readonly string[],
+    options: ArchiveWorkspaceOptions | undefined,
+    own: typeof ARCHIVE_OWN_ACTIVITY_POLICY | typeof STOPS_OWN_ACTIVITY_POLICY
+  ): Promise<StructuralMutationGate> {
+    return this.acquireStructuralMutationGate(
+      targets,
+      own,
+      options?.acknowledgedUnknownProcessRecords
+    );
+  }
+
+  private async getMutationBackgroundProcessBlockers(
     workspaceId: string,
     targets: ReadonlySet<string>,
     acknowledgedUnknownProcessRecords?: readonly string[]
   ): Promise<WorkspaceBackgroundProcessBlocker[]> {
-    // Shared-checkout siblings are not removal targets. Their tracked processes still block removal.
+    // Shared-checkout siblings are not mutation targets. Their tracked processes still block.
     if (!targets.has(workspaceId) && (await this.hasRunningBackgroundBashProcesses(workspaceId))) {
       throw new WorkspaceBusyError(
         `Workspace ${workspaceId} has a running background process; stop it and try again.`
@@ -11713,7 +12277,7 @@ export class WorkspaceService
       { extraRecordDirs: this.extraBgRecordDirsForWorkspace(workspaceId) }
     );
     const acknowledged = new Set(acknowledgedUnknownProcessRecords);
-    // Force never authorizes this bypass. Consent applies only to exact unknown records in removal targets.
+    // Force never authorizes this bypass. Consent applies only to exact unknown records in mutation targets.
     return blockers.filter(
       (record) =>
         record.state !== "unknown" ||
@@ -11908,11 +12472,13 @@ export class WorkspaceService
     workspaceId: string,
     acknowledgedUntrackedPaths?: string[],
     options?: ArchiveWorkspaceOptions
-  ): Promise<Result<ArchiveWorkspaceResult>> {
+  ): Promise<ArchiveWorkspaceResponse> {
     const result = await this.withTaskTreeLifecycleLock(workspaceId, async () =>
       this.archiveWithDescendants(workspaceId, acknowledgedUntrackedPaths, options)
     );
-    await this.removeSideChatsAfterArchive(workspaceId, result);
+    // A single-workspace archive already ruled out side chats under the fence. Never discard
+    // a new one created after a concurrent unarchive once the lock above has been released.
+    if (!options?.singleWorkspaceOnly) await this.removeSideChatsAfterArchive(workspaceId, result);
     return result;
   }
 
@@ -11922,7 +12488,7 @@ export class WorkspaceService
    */
   private async removeSideChatsAfterArchive(
     workspaceId: string,
-    result: Result<ArchiveWorkspaceResult>,
+    result: ArchiveWorkspaceResponse,
     taskTreeLockHeld = false
   ): Promise<void> {
     if (result.success && result.data.kind === "archived") {
@@ -11930,21 +12496,14 @@ export class WorkspaceService
     }
   }
 
-  /** Unarchived sub-agents of a workspace, deepest-first: the ones its archive cascades over. */
+  /**
+   * Unarchived creator descendants of a workspace, deepest-first: the ones its archive cascades
+   * over. Sub-agents and the workspaces task(kind: "workspace") created, with theirs, read from
+   * the creator tree, where a creator cycle in damaged config reads as top level.
+   */
   private listUnarchivedDescendants(workspaceId: string): WorkspaceRemovalDescendant[] {
     const config = this.config.loadConfigOrDefault();
-    let listed: WorkspaceRemovalDescendant[];
-    try {
-      listed = this.agentTaskIntegration?.listWorkspaceRemovalDescendants(workspaceId) ?? [];
-    } catch (error) {
-      // Malformed persisted ancestry (a parentWorkspaceId cycle) must not make the workspace
-      // impossible to archive: archive it alone, as before the cascade existed.
-      log.warn("Archiving without sub-agents: their ancestry could not be read", {
-        workspaceId,
-        error: getErrorMessage(error),
-      });
-      listed = [];
-    }
+    const listed = this.agentTaskIntegration?.listArchiveCascadeDescendants(workspaceId) ?? [];
     return listed.filter((descendant) => {
       const row = findWorkspaceEntry(config, descendant.workspaceId)?.workspace;
       return row != null && !isWorkspaceArchived(row.archivedAt, row.unarchivedAt);
@@ -11959,73 +12518,165 @@ export class WorkspaceService
    * sub-agents, it also lists the target's own lossy paths: the cascade archives the sub-agents
    * first, so the target's refusal at the sink would come after they were archived. The sink
    * rechecks each workspace, so a file created after this scan still refuses.
+   * A forced archive lists the sub-agents whose checkout the "delete" policy deletes in
+   * deletedCheckouts instead of refusing. It also refuses here, before anything is archived, a
+   * sub-agent that the sink would refuse later (live activity, an external editor or terminal),
+   * because the cascade archives the deeper sub-agents first and their deletions cannot be undone.
    */
   async preflightArchiveCascade(
     workspaceId: string,
-    worktreeArchiveBehavior: WorktreeArchiveBehavior
+    worktreeArchiveBehavior: WorktreeArchiveBehavior,
+    options?: { forced?: boolean }
   ): Promise<Result<ArchiveCascadePreflight>> {
     const descendants = this.listUnarchivedDescendants(workspaceId);
     if (descendants.length === 0) return Ok({ targetPaths: [], subagents: [] });
-    if (descendants.some((descendant) => descendant.active)) {
-      return Err(ACTIVE_DESCENDANT_ARCHIVE_ERROR);
-    }
-    const subagents: ArchiveCascadePreflight["subagents"] = [];
-    for (const descendant of descendants) {
-      const label = `sub-agent ${descendant.title} (${descendant.workspaceId})`;
-      if (worktreeArchiveBehavior === "delete") {
-        const metadata = await this.aiService.getWorkspaceMetadata(descendant.workspaceId);
-        if (!metadata.success) return Err(`Cannot archive ${label}: ${metadata.error}`);
-        if (archiveDeletesManagedWorktree(metadata.data, worktreeArchiveBehavior)) {
-          return Err(
-            `Worktree archive behavior is set to "Delete checkout", which would irreversibly delete the checkout of ${label} without user confirmation. Ask the user to archive this workspace manually or switch the archive behavior to "Keep" or "Snapshot".`
-          );
+    const blocked = await this.refuseBlockedCascade(descendants, worktreeArchiveBehavior, options);
+    if (blocked != null) return Err(blocked);
+    const deletedCheckouts: NonNullable<ArchiveCascadePreflight["deletedCheckouts"]> = [];
+    if (worktreeArchiveBehavior === "delete") {
+      for (const descendant of descendants) {
+        const deletion = await this.preflightCascadeCheckoutDeletion(descendant, options);
+        if (!deletion.success) return Err(deletion.error);
+        if (deletion.data != null) {
+          const { workspaceId: id, title } = descendant;
+          deletedCheckouts.push({ workspaceId: id, title, branch: deletion.data });
         }
-        continue;
-      }
-      const preflight = await this.preflightArchive(descendant.workspaceId, {
-        worktreeArchiveBehaviorOverride: worktreeArchiveBehavior,
-      });
-      if (!preflight.success) return Err(`Cannot archive ${label}: ${preflight.error}`);
-      if (preflight.data.kind === "confirm-lossy-untracked-files") {
-        subagents.push({
-          workspaceId: descendant.workspaceId,
-          title: descendant.title,
-          paths: preflight.data.paths,
-        });
       }
     }
-    const target = await this.preflightArchive(workspaceId, {
-      worktreeArchiveBehaviorOverride: worktreeArchiveBehavior,
+    const loss = await this.previewCascadeLoss(workspaceId, descendants, worktreeArchiveBehavior);
+    return loss.success ? Ok({ ...loss.data, deletedCheckouts }) : loss;
+  }
+
+  /** The untracked files that the snapshot archives of a whole cascade would lose. */
+  private async previewCascadeLoss(
+    workspaceId: string,
+    descendants: readonly WorkspaceRemovalDescendant[],
+    worktreeArchiveBehavior: WorktreeArchiveBehavior
+  ): Promise<Result<ArchiveCascadePreflight>> {
+    const subagents: ArchiveCascadePreflight["subagents"] = [];
+    for (const { workspaceId: id, title } of descendants) {
+      const loss = await this.previewArchiveLoss(id, worktreeArchiveBehavior);
+      if (!loss.success) return Err(`Cannot archive sub-agent ${title} (${id}): ${loss.error}`);
+      if (loss.data.length > 0) subagents.push({ workspaceId: id, title, paths: loss.data });
+    }
+    const target = await this.previewArchiveLoss(workspaceId, worktreeArchiveBehavior);
+    return target.success ? Ok({ targetPaths: target.data, subagents }) : Err(target.error);
+  }
+
+  /**
+   * Under the "delete" behavior: the branch of this sub-agent when archiving deletes its
+   * checkout, which keeps the commits (null when it deletes nothing). It refuses when it would,
+   * unless the caller is a forced archive.
+   */
+  private async preflightCascadeCheckoutDeletion(
+    descendant: WorkspaceRemovalDescendant,
+    options: { forced?: boolean } | undefined
+  ): Promise<Result<string | null>> {
+    const label = `sub-agent ${descendant.title} (${descendant.workspaceId})`;
+    const metadata = await this.aiService.getWorkspaceMetadata(descendant.workspaceId);
+    if (!metadata.success) return Err(`Cannot archive ${label}: ${metadata.error}`);
+    if (!archiveDeletesManagedWorktree(metadata.data, "delete")) return Ok(null);
+    if (options?.forced !== true) {
+      return Err(
+        `Worktree archive behavior is set to "Delete checkout", which would irreversibly delete the checkout of ${label} without user confirmation. Ask the user to archive this workspace manually or switch the archive behavior to "Keep" or "Snapshot".`
+      );
+    }
+    return Ok(metadata.data.name);
+  }
+
+  /**
+   * Why a cascade cannot start, or null: a sub-agent is active, or (a forced archive) one that
+   * the sink would refuse later is busy.
+   */
+  private async refuseBlockedCascade(
+    descendants: WorkspaceRemovalDescendant[],
+    worktreeArchiveBehavior: WorktreeArchiveBehavior,
+    options: { forced?: boolean } | undefined
+  ): Promise<string | null> {
+    if (descendants.some((descendant) => descendant.active)) return ACTIVE_DESCENDANT_ARCHIVE_ERROR;
+    if (options?.forced !== true) return null;
+    for (const descendant of descendants) {
+      const refusal = await this.refuseBusyCascadeSubagent(descendant, worktreeArchiveBehavior);
+      if (refusal != null) return refusal;
+    }
+    return null;
+  }
+
+  /** What a cascaded sub-agent still runs that its archive would terminate, as the sink words it. */
+  private async liveSubagentActivity(workspaceId: string): Promise<string[]> {
+    const labels = liveActivityLabels(this.listLiveWorkspaceActivity(workspaceId));
+    if (await this.hasRunningBackgroundBashProcesses(workspaceId)) {
+      labels.push("running background bash processes");
+    }
+    const integration = this.agentTaskIntegration;
+    // mutation-equivalent: a cascade has sub-agents only when the task integration is set
+    const durable = await integration?.hasActiveTopLevelWorkflowRunsForWorkspace(workspaceId);
+    if (hasInProcessWorkflowWork(workspaceId) || durable === true) {
+      labels.push("a workflow run starting or running");
+    }
+    return labels;
+  }
+
+  /**
+   * The sink's refusals for a cascaded sub-agent that do not depend on a race: live activity
+   * (including workflow runs) that archiving would terminate, and a native terminal or external
+   * editor whose lifetime cannot be tracked while the archive removes the checkout.
+   */
+  private async refuseBusyCascadeSubagent(
+    descendant: WorkspaceRemovalDescendant,
+    worktreeArchiveBehavior: WorktreeArchiveBehavior
+  ): Promise<string | null> {
+    const id = descendant.workspaceId;
+    const label = `sub-agent ${descendant.title} (${id})`;
+    const activity = await this.liveSubagentActivity(id);
+    if (activity.length > 0) {
+      return `Cannot archive ${label}: it has live activity (${activity.join(", ")}) that archiving would terminate. Wait for it to finish or ask the user to archive manually.`;
+    }
+    const metadata = await this.aiService.getWorkspaceMetadata(id);
+    if (!metadata.success) return `Cannot archive ${label}: ${metadata.error}`;
+    const removesEnvironment = archiveRemovesExternalAppEnvironment({
+      needsSnapshotCapture: this.isSnapshotArchiveEligibilityMutationSensitive(
+        id,
+        worktreeArchiveBehavior,
+        metadata.data
+      ),
+      remoteBoxBehavior: "keep",
+      worktreeArchiveBehavior,
+      metadata: metadata.data,
     });
-    if (!target.success) return Err(target.error);
-    return Ok({
-      targetPaths: target.data.kind === "confirm-lossy-untracked-files" ? target.data.paths : [],
-      subagents,
-    });
+    if (removesEnvironment && (await this.hasUntrackableExternalAppOpen(id))) {
+      return `Cannot archive ${label}: ${EXTERNAL_APP_ARCHIVE_REFUSAL}`;
+    }
+    return null;
   }
 
   /**
    * The user's archive preflight. It adds the untracked files each sub-agent's snapshot archive
    * would lose to the target's own, so one dialog confirms the whole cascade: without them the
-   * archive refuses at the first lossy sub-agent and the user has no way to confirm it.
+   * archive refuses at the first lossy sub-agent and the user has no way to confirm it. It also
+   * names the descendants that still run, because the user's archive stops them.
    */
   async preflightArchiveWithSubagents(
     workspaceId: string
   ): Promise<Result<ArchivePreflightResult>> {
-    const worktreeArchiveBehavior = this.getWorktreeArchiveBehavior();
-    // A "delete" archive snapshots nothing, and the cascade preflight refuses it for the
-    // model-facing caller only.
-    if (
-      worktreeArchiveBehavior === "delete" ||
-      this.listUnarchivedDescendants(workspaceId).length === 0
-    ) {
-      return await this.preflightArchive(workspaceId);
+    const descendants = this.listUnarchivedDescendants(workspaceId);
+    const runningSubagents = descendants
+      .filter((descendant) => descendant.active)
+      .map(({ workspaceId: id, title }) => ({ workspaceId: id, title }));
+    if (runningSubagents.length > 0) {
+      const workflowRefusal = await this.archiveWorkflowRefusal(workspaceId, descendants);
+      if (workflowRefusal != null) return Err(workflowRefusal);
     }
-    const cascade = await this.preflightArchiveCascade(workspaceId, worktreeArchiveBehavior);
-    if (!cascade.success) return Err(cascade.error);
-    const { targetPaths, subagents } = cascade.data;
-    if (targetPaths.length === 0 && subagents.length === 0) return Ok({ kind: "ready" });
-    return Ok({ kind: "confirm-lossy-untracked-files", paths: targetPaths, subagents });
+    const loss = await this.previewCascadeLoss(
+      workspaceId,
+      descendants,
+      this.getWorktreeArchiveBehavior()
+    );
+    if (!loss.success) return Err(loss.error);
+    return Ok({
+      ...archivePreflightResult(loss.data),
+      ...(runningSubagents.length > 0 ? { runningSubagents } : {}),
+    });
   }
 
   /**
@@ -12041,7 +12692,7 @@ export class WorkspaceService
     workspaceId: string,
     acknowledgedUntrackedPaths?: string[],
     options?: ArchiveWorkspaceOptions
-  ): Promise<Result<ArchiveWorkspaceResult>> {
+  ): Promise<ArchiveWorkspaceResponse> {
     // #4928: fence sub-agent creation before the listing below and before any destructive step.
     let claim: Result<string | undefined>;
     try {
@@ -12167,17 +12818,39 @@ export class WorkspaceService
     }
   }
 
+  /**
+   * Why this caller's archive must not cover what it would. Checked after claiming pendingArchive,
+   * so another backend cannot add a child or side chat between this check and the archive.
+   */
+  private archiveScopeRefusal(
+    workspaceId: string,
+    descendants: readonly WorkspaceRemovalDescendant[],
+    options: ArchiveWorkspaceOptions | undefined
+  ): string | undefined {
+    if (options?.singleWorkspaceOnly) {
+      if (descendants.length > 0) {
+        return "Archiving would also archive other workspaces. Review them in the Xum archive dialog.";
+      }
+      if (this.sideChatIdsOf(workspaceId).length > 0) {
+        return "Archiving would discard side chats. Review them in Xum before archiving.";
+      }
+    }
+    return options?.stopActiveDescendants !== true &&
+      descendants.some((descendant) => descendant.active)
+      ? ACTIVE_DESCENDANT_ARCHIVE_ERROR
+      : undefined;
+  }
+
   private async archiveWithDescendantsFenced(
     workspaceId: string,
     acknowledgedUntrackedPaths?: string[],
     options?: ArchiveWorkspaceOptions
-  ): Promise<Result<ArchiveWorkspaceResult>> {
+  ): Promise<ArchiveWorkspaceResponse> {
     const descendants = this.listUnarchivedDescendants(workspaceId);
+    const scopeRefusal = this.archiveScopeRefusal(workspaceId, descendants, options);
+    if (scopeRefusal != null) return Err(scopeRefusal);
     if (descendants.length === 0) {
       return await this.archiveUnlocked(workspaceId, acknowledgedUntrackedPaths, options);
-    }
-    if (descendants.some((descendant) => descendant.active)) {
-      return Err(ACTIVE_DESCENDANT_ARCHIVE_ERROR);
     }
     // One read of each policy for the whole tree, pinned for every archive below.
     const worktreeArchiveBehavior =
@@ -12186,33 +12859,97 @@ export class WorkspaceService
       options?.coderWorkspaceArchiveBehaviorOverride ??
       this.config.loadConfigOrDefault().coderWorkspaceArchiveBehavior ??
       DEFAULT_CODER_ARCHIVE_BEHAVIOR;
-    const parentMetadata = await this.aiService.getWorkspaceMetadata(workspaceId);
+    const parentMetadata = await this.cascadeArchivePreflight({
+      workspaceId,
+      descendantIds: descendants.map((descendant) => descendant.workspaceId),
+      worktreeArchiveBehavior,
+      coderWorkspaceArchiveBehavior,
+    });
     if (!parentMetadata.success) return Err(parentMetadata.error);
     const parentGated = archiveTakesMutationGate(
       parentMetadata.data,
       worktreeArchiveBehavior,
       coderWorkspaceArchiveBehavior
     );
-    let gate: Result<() => Promise<void>>;
+    // Even keep-mode descendants must refuse another backend's activity (#4923). A missing
+    // record could be temp cleanup or a crashed migration, so require review, not a gate bypass.
+    const targets = [
+      ...descendants.map((descendant) => descendant.workspaceId),
+      ...(parentGated ? [workspaceId] : []),
+    ];
+    let gate: StructuralMutationGate;
     try {
-      gate = await this.acquireStructuralMutationGate(
-        [
-          ...descendants.map((descendant) => descendant.workspaceId),
-          ...(parentGated ? [workspaceId] : []),
-        ],
-        ARCHIVE_OWN_ACTIVITY_POLICY
+      gate = await this.acquireArchiveGate(
+        targets,
+        options,
+        options?.stopActiveDescendants === true
+          ? STOPS_OWN_ACTIVITY_POLICY
+          : ARCHIVE_OWN_ACTIVITY_POLICY
       );
     } catch (error) {
       return Err(`Failed to archive workspace: ${getErrorMessage(error)}`);
     }
-    if (!gate.success) return Err(`Cannot archive workspace: ${gate.error}`);
+    if (!gate.success) return { ...gate, error: `Cannot archive workspace: ${gate.error}` };
+    return await this.archiveTreeUnderGate({
+      workspaceId,
+      descendants,
+      worktreeArchiveBehavior,
+      acknowledgedUntrackedPaths,
+      options: {
+        ...options,
+        worktreeArchiveBehaviorOverride: worktreeArchiveBehavior,
+        coderWorkspaceArchiveBehaviorOverride: coderWorkspaceArchiveBehavior,
+        mutationGateHeld: parentGated,
+      },
+      releaseGate: gate.data,
+    });
+  }
+
+  /**
+   * Refuses new sends, wakes, commands and workflow runs in a tree that a cascade is about to stop,
+   * from before its first check until it ends. Each archive or removal of its own refuses them only
+   * once it starts, which leaves the stops before it open: a workflow run admitted there would lose
+   * its step agents, or its workspace.
+   */
+  private refuseNewWork(workspaceIds: readonly string[]): Disposable {
+    for (const id of workspaceIds) this.archivingWorkspaces.add(id);
+    return {
+      [Symbol.dispose]: () => {
+        for (const id of workspaceIds) this.archivingWorkspaces.delete(id);
+      },
+    };
+  }
+
+  /**
+   * The cascade itself, once the policies and the tree's gate let it run: an archive they refuse
+   * stops nothing. Releases the gate, then runs what each archive left for after it.
+   */
+  private async archiveTreeUnderGate(tree: {
+    workspaceId: string;
+    descendants: readonly WorkspaceRemovalDescendant[];
+    worktreeArchiveBehavior: WorktreeArchiveBehavior;
+    acknowledgedUntrackedPaths: string[] | undefined;
+    options: ArchiveWorkspaceOptions;
+    releaseGate: () => Promise<void>;
+  }): Promise<ArchiveWorkspaceResponse> {
+    const { workspaceId, descendants, options } = tree;
+    using _fence = this.refuseNewWork([
+      workspaceId,
+      ...descendants.map((descendant) => descendant.workspaceId),
+    ]);
     const archivedDescendantIds: string[] = [];
+    const deferredCleanup: Array<() => Promise<void>> = [];
     try {
+      if (options.stopActiveDescendants === true) {
+        const refusal = await this.stopTreeForArchive(workspaceId, descendants);
+        if (refusal != null) return Err(refusal);
+      }
       for (const descendant of descendants) {
         const failure = await this.archiveCascadeDescendant(
           descendant.workspaceId,
-          worktreeArchiveBehavior,
-          options
+          tree.worktreeArchiveBehavior,
+          options,
+          deferredCleanup
         );
         if (failure != null) {
           return Err(
@@ -12221,24 +12958,167 @@ export class WorkspaceService
         }
         archivedDescendantIds.push(descendant.workspaceId);
       }
-      return await this.archiveUnlocked(workspaceId, acknowledgedUntrackedPaths, {
-        ...options,
-        worktreeArchiveBehaviorOverride: worktreeArchiveBehavior,
-        coderWorkspaceArchiveBehaviorOverride: coderWorkspaceArchiveBehavior,
-        mutationGateHeld: parentGated,
-      });
+      return await this.archiveUnlocked(
+        workspaceId,
+        tree.acknowledgedUntrackedPaths,
+        options,
+        deferredCleanup
+      );
     } finally {
-      await gate.data().catch((error: unknown) => {
+      await tree.releaseGate().catch((error: unknown) => {
         log.warn("Failed to release the sub-agent tree's mutation gate after archive", {
           workspaceId,
           error: getErrorMessage(error),
         });
       });
-      // Descendants bypass archive(). Clean their side chats even if a later archive failed,
-      // after releasing the shared-checkout mutation gates that removal needs to acquire.
-      // The task-tree lock remains held, so nested removal must not reacquire that lock.
-      for (const id of archivedDescendantIds) await this.removeSideChatsOf(id, true);
+      await this.finishArchiveCascade(archivedDescendantIds, deferredCleanup);
     }
+  }
+
+  /**
+   * Stop what still runs below a workspace the user archives, or say why the archive must not go
+   * on. Runs under the tree's gate, which refuses for reasons that no preflight sees.
+   */
+  private async stopTreeForArchive(
+    workspaceId: string,
+    descendants: readonly WorkspaceRemovalDescendant[]
+  ): Promise<string | undefined> {
+    const ids = new Set(descendants.map((descendant) => descendant.workspaceId));
+    const listActive = () =>
+      this.listUnarchivedDescendants(workspaceId).filter(
+        (descendant) => descendant.active && ids.has(descendant.workspaceId)
+      );
+    if (listActive().length === 0) return undefined;
+    const workflowRefusal = await this.archiveWorkflowRefusal(workspaceId, descendants);
+    if (workflowRefusal != null) return workflowRefusal;
+    // A workspace that streams stops first, as its Stop button does it: its turn can wait on the
+    // sub-agents, and would otherwise read their stop and work on while they are archived. That
+    // Stop ends the tree too. An idle workspace gets none: it would pause the workspace's goal.
+    const treeStopped =
+      this.aiService.isStreaming(workspaceId) &&
+      (await this.interruptForArchive(
+        workspaceId,
+        TASK_TERMINATION_STOP_STREAM_AGGREGATE_TIMEOUT_MS
+      ));
+    if (!treeStopped) {
+      await this.agentTaskIntegration?.terminateAllDescendantAgentTasks(workspaceId, {
+        quietStoppedOwners: true,
+      });
+    }
+    await this.interruptStreamingCreatedWorkspaces(listActive());
+    return stillRunningRefusal(listActive(), "archived");
+  }
+
+  /**
+   * A tree's stop ends sub-agents and delegated turns. A workspace that task(kind: "workspace")
+   * created can also stream a turn its user started.
+   */
+  private async interruptStreamingCreatedWorkspaces(
+    active: readonly WorkspaceRemovalDescendant[]
+  ): Promise<void> {
+    const config = this.config.loadConfigOrDefault();
+    const created = active.filter(
+      ({ workspaceId: id }) =>
+        this.aiService.isStreaming(id) &&
+        findWorkspaceEntry(config, id)?.workspace.parentWorkspaceId == null
+    );
+    await Promise.all(
+      created.map(({ workspaceId: id }) =>
+        this.interruptForArchive(id, TASK_TERMINATION_STOP_STREAM_TIMEOUT_MS)
+      )
+    );
+  }
+
+  /** Whether the Stop took. Bounded, because the archive holds the task-tree lock meanwhile. */
+  private async interruptForArchive(workspaceId: string, timeoutMs: number): Promise<boolean> {
+    const stopped = await raceWithAbortAndTimeout(this.interruptStream(workspaceId), { timeoutMs });
+    if (stopped.kind === "ok" && stopped.value.success) return true;
+    log.warn("Stop before an archive did not finish cleanly", {
+      workspaceId,
+      reason: stopped.kind === "ok" && !stopped.value.success ? stopped.value.error : stopped.kind,
+    });
+    return false;
+  }
+
+  /** Why the user's archive must not stop this tree: see activeWorkflowRunRefusal. */
+  private archiveWorkflowRefusal(
+    workspaceId: string,
+    descendants: readonly WorkspaceRemovalDescendant[]
+  ): Promise<string | undefined> {
+    return activeWorkflowRunRefusal(
+      workspaceId,
+      descendants,
+      async (id) =>
+        (await this.agentTaskIntegration?.hasActiveTopLevelWorkflowRunsForWorkspace(id)) === true
+    );
+  }
+
+  private async finishArchiveCascade(
+    archivedDescendantIds: string[],
+    deferredCleanup: Array<() => Promise<void>>
+  ) {
+    // Descendants bypass archive(). Clean their side chats even if a later archive failed,
+    // after releasing the shared-checkout mutation gates that removal needs to acquire.
+    // The task-tree lock remains held, so nested removal must not reacquire that lock.
+    for (const id of archivedDescendantIds) await this.removeSideChatsOf(id, true);
+    // Cleanup takes its own stricter gate, including shared borrowers held by this cascade.
+    for (const cleanup of deferredCleanup) {
+      await cleanup().catch((error: unknown) => {
+        log.warn("Kept-worktree cleanup after cascade failed", { error: getErrorMessage(error) });
+      });
+    }
+  }
+
+  /**
+   * The cascade root's metadata, or why the cascade must not start. A cascade archives the
+   * workspaces a workspace created before it (#8700), so a shared workspace among them would stop
+   * counting as living before its lender's archive deletes the checkout it works in. The
+   * lent-checkout refusal therefore runs here, over the borrowers living before the cascade
+   * archives anything, for each workspace whose archive deletes its checkout.
+   */
+  private async cascadeArchivePreflight(cascade: {
+    workspaceId: string;
+    descendantIds: readonly string[];
+    worktreeArchiveBehavior: WorktreeArchiveBehavior;
+    coderWorkspaceArchiveBehavior: CoderWorkspaceArchiveBehavior;
+  }): Promise<Result<WorkspaceMetadata>> {
+    const metadata = await this.aiService.getWorkspaceMetadata(cascade.workspaceId);
+    if (!metadata.success) return Err(metadata.error);
+    const refusal = await this.cascadeLentCheckoutRefusal({ ...cascade, metadata: metadata.data });
+    return refusal == null ? Ok(metadata.data) : Err(refusal);
+  }
+
+  private async cascadeLentCheckoutRefusal(cascade: {
+    workspaceId: string;
+    metadata: WorkspaceMetadata;
+    descendantIds: readonly string[];
+    worktreeArchiveBehavior: WorktreeArchiveBehavior;
+    coderWorkspaceArchiveBehavior: CoderWorkspaceArchiveBehavior;
+  }): Promise<string | undefined> {
+    const rootRefusal = this.archiveDeletionRefusal({
+      workspaceId: cascade.workspaceId,
+      metadata: cascade.metadata,
+      worktreeArchiveBehavior: cascade.worktreeArchiveBehavior,
+      remoteBoxBehavior: remoteBoxArchiveBehavior(
+        cascade.metadata,
+        cascade.coderWorkspaceArchiveBehavior
+      ),
+      forbidCoderWorkspaceDeletion: false,
+    });
+    if (rootRefusal != null) return rootRefusal;
+    for (const descendantId of cascade.descendantIds) {
+      const metadata = await this.aiService.getWorkspaceMetadata(descendantId);
+      // archiveCascadeDescendant keeps every descendant's Coder workspace.
+      const refusal = this.archiveDeletionRefusal({
+        workspaceId: descendantId,
+        metadata: metadata.success ? metadata.data : undefined,
+        worktreeArchiveBehavior: cascade.worktreeArchiveBehavior,
+        remoteBoxBehavior: "keep",
+        forbidCoderWorkspaceDeletion: false,
+      });
+      if (refusal != null) return refusal;
+    }
+    return undefined;
   }
 
   /**
@@ -12248,7 +13128,8 @@ export class WorkspaceService
   private async archiveCascadeDescendant(
     descendantId: string,
     worktreeArchiveBehavior: WorktreeArchiveBehavior,
-    options: ArchiveWorkspaceOptions | undefined
+    options: ArchiveWorkspaceOptions | undefined,
+    deferredCleanup: Array<() => Promise<void>>
   ): Promise<string | null> {
     const result = await this.archiveUnlocked(
       descendantId,
@@ -12256,19 +13137,22 @@ export class WorkspaceService
       {
         // A model-facing caller's fail-closed checks apply to every sub-agent (#4930); the
         // user-facing archive passes none of them.
-        forbidWorktreeCheckoutDeletion: options?.forbidWorktreeCheckoutDeletion,
+        forbidWorktreeCheckoutDeletion: forbidsSubagentCheckoutDeletion(options, descendantId),
         refuseLiveUserActivity: options?.refuseLiveUserActivity,
         forbidCoderWorkspaceDeletion: options?.forbidCoderWorkspaceDeletion,
         worktreeArchiveBehaviorOverride: worktreeArchiveBehavior,
         coderWorkspaceArchiveBehaviorOverride: "keep",
         mutationGateHeld: true,
-      }
+      },
+      deferredCleanup
     );
     if (!result.success) return result.error;
+    if (result.data.kind === "archived") return null;
     // Untracked files that the user did not confirm (or that appeared after the confirmation)
-    // refuse; the dialog's retry preflights again and lists them.
-    return result.data.kind === "archived"
-      ? null
+    // refuse; the dialog's retry preflights again and lists them. A forced archive has no dialog:
+    // it lists the files itself, so a file that changed since means someone still works there.
+    return options?.acknowledgedSubagentCheckoutDeletions != null
+      ? FORCED_ARCHIVE_SUBAGENT_CHANGED_REFUSAL
       : "its untracked files would be lost by the snapshot archive and were not confirmed; archive again to review them";
   }
 
@@ -12283,13 +13167,14 @@ export class WorkspaceService
     workspaceId: string,
     acknowledgedUntrackedPaths?: string[],
     options?: ArchiveWorkspaceOptions
-  ): Promise<Result<ArchiveWorkspaceResult>> {
+  ): Promise<ArchiveWorkspaceResponse> {
     const result = await this.archiveWithDescendants(
       workspaceId,
       acknowledgedUntrackedPaths,
       options
     );
-    await this.removeSideChatsAfterArchive(workspaceId, result, true);
+    if (!options?.singleWorkspaceOnly)
+      await this.removeSideChatsAfterArchive(workspaceId, result, true);
     return result;
   }
 
@@ -12306,8 +13191,9 @@ export class WorkspaceService
   private async archiveUnlocked(
     workspaceId: string,
     acknowledgedUntrackedPaths?: string[],
-    options?: ArchiveWorkspaceOptions
-  ): Promise<Result<ArchiveWorkspaceResult>> {
+    options?: ArchiveWorkspaceOptions,
+    deferredCleanup?: Array<() => Promise<void>>
+  ): Promise<ArchiveWorkspaceResponse> {
     if (this.shuttingDown) return Err("Server is shutting down");
     this.archivingWorkspaces.add(workspaceId);
     let admissionHold: Disposable | undefined;
@@ -12491,11 +13377,14 @@ export class WorkspaceService
         beforeArchiveMetadata,
         coderWorkspaceArchiveBehavior
       );
-      if (options?.forbidCoderWorkspaceDeletion === true && remoteBoxBehavior === "delete") {
-        return Err(
-          'Coder workspace archive behavior is set to "Delete", which would permanently delete the dedicated remote Coder workspace without user confirmation (unarchive cannot recreate it). Ask the user to archive this workspace manually or change the Coder archive behavior.'
-        );
-      }
+      const deletionRefusal = this.archiveDeletionRefusal({
+        workspaceId,
+        metadata: beforeArchiveMetadata,
+        worktreeArchiveBehavior,
+        remoteBoxBehavior,
+        forbidCoderWorkspaceDeletion: options?.forbidCoderWorkspaceDeletion === true,
+      });
+      if (deletionRefusal != null) return Err(deletionRefusal);
 
       const canSnapshotManagedWorktree =
         snapshotBehaviorEnabled &&
@@ -12513,17 +13402,21 @@ export class WorkspaceService
       // the managed worktree — or stop a dedicated remote Coder workspace the user may still
       // be connected to through such an app — a model-driven archive must not pull the
       // environment out from under a user's live shell or editor. Mirrors the lifecycle
-      // caller's early refusal against the same pinned behavior reads. ("delete" for a
-      // dedicated Coder workspace is refused outright above, so non-"keep" here means stop.)
-      const stopsDedicatedCoderWorkspace = remoteBoxBehavior !== "keep";
+      // caller's early refusal against the same pinned behavior reads. Only a caller that does
+      // not forbid the "delete" behaviors (a forced archive) reaches this check under them, and
+      // a live external app must still stop it: non-"keep" for a dedicated Coder workspace
+      // means stop or delete.
       if (
         options?.refuseLiveUserActivity === true &&
-        (needsSnapshotCapture || stopsDedicatedCoderWorkspace) &&
+        archiveRemovesExternalAppEnvironment({
+          needsSnapshotCapture,
+          remoteBoxBehavior,
+          worktreeArchiveBehavior,
+          metadata: beforeArchiveMetadata,
+        }) &&
         (await this.hasUntrackableExternalAppOpen(workspaceId))
       ) {
-        return Err(
-          "A native terminal or external editor was opened for this workspace and its lifetime cannot be tracked; the archive policy would remove the checkout or stop the dedicated remote Coder workspace under it. Ask the user to archive this workspace manually."
-        );
+        return Err(EXTERNAL_APP_ARCHIVE_REFUSAL);
       }
 
       // #4476: an archive that deletes the checkout (snapshot or delete behavior) refuses while
@@ -12544,16 +13437,20 @@ export class WorkspaceService
         )
       ) {
         if (options?.mutationGateHeld !== true) {
-          const gate = await this.acquireStructuralMutationGate(
+          const gate = await this.acquireArchiveGate(
             workspaceId,
+            options,
             ARCHIVE_OWN_ACTIVITY_POLICY
           );
-          if (!gate.success) return Err(`Cannot archive workspace: ${gate.error}`);
+          if (!gate.success) return { ...gate, error: `Cannot archive workspace: ${gate.error}` };
           releaseMutationGate = gate.data;
         }
-        // A rename by another backend that finished before the gate was taken would leave the
-        // paths read above stale; the gate now excludes renames, so this read stays current.
-        const reloaded = await this.aiService.getWorkspaceMetadata(workspaceId);
+        const reloaded = await this.archiveMetadataUnderGate({
+          workspaceId,
+          worktreeArchiveBehavior,
+          remoteBoxBehavior,
+          forbidCoderWorkspaceDeletion: options?.forbidCoderWorkspaceDeletion === true,
+        });
         if (!reloaded.success) return Err(reloaded.error);
         beforeArchiveMetadata = reloaded.data;
       }
@@ -12590,6 +13487,8 @@ export class WorkspaceService
       // running in a deleted checkout. stopLiveWorkspaceActivityForArchive cleans up again
       // once the stream is stopped.
       backgroundAdmissionSeal = this.backgroundProcessManager.sealAdmissions(workspaceId);
+      // A process that outlives the archive (setsid, tmux) keeps no bridge.
+      this.xumToolBridge.revokeWorkspace(workspaceId);
       await this.backgroundProcessManager.cleanup(workspaceId, {
         failClosedAfterDrainTimeout: true,
       });
@@ -12669,33 +13568,32 @@ export class WorkspaceService
         capturedWorktreeSnapshot = captureResult.data;
       }
 
-      // Let borrowed viewers release input before archivedAt revokes their bridge identity.
-      if (!needsSnapshotCapture) await this.closeDesktopSessionBestEffort(workspaceId, "archive");
+      await this.endActivityBeforeArchiveWrite(workspaceId, {
+        desktopSessionClosed: needsSnapshotCapture,
+      });
 
       // Set when this archive's write interrupted a shared-desktop child task.
       let interruptedSharedDesktopTask = false;
       await this.config.editConfig((config) => {
-        const projectConfig = config.projects.get(projectPath);
-        if (projectConfig) {
-          const workspaceEntry =
-            projectConfig.workspaces.find((w) => w.id === workspaceId) ??
-            projectConfig.workspaces.find((w) => w.path === workspacePath);
-          if (workspaceEntry) {
-            // Just set archivedAt - archived state is derived from archivedAt > unarchivedAt.
-            workspaceEntry.archivedAt = new Date().toISOString();
-            // This archive's sub-agent fence (#4928, claimPendingArchive) ends with it.
-            if (workspaceEntry.pendingArchive?.instanceId === this.removalInstanceId) {
-              delete workspaceEntry.pendingArchive;
-            }
-            // A shared-desktop child releases the owner's desktop in the same edit.
-            interruptedSharedDesktopTask = settleArchivedSharedDesktopTask(workspaceEntry);
-            // Archiving clears the pin; unarchive does not restore it.
-            delete workspaceEntry.pinnedAt;
-            if (capturedWorktreeSnapshot) {
-              workspaceEntry.worktreeArchiveSnapshot = capturedWorktreeSnapshot;
-            } else {
-              delete workspaceEntry.worktreeArchiveSnapshot;
-            }
+        const workspaceEntry = findWorkspaceByIdOrPath(config, workspaceId, {
+          projectPath,
+          workspacePath,
+        });
+        if (workspaceEntry) {
+          workspaceEntry.archivedAt = nextArchiveTimestamp(workspaceEntry.unarchivedAt);
+          workspaceEntry.workspaceCliGeneration = null;
+          // This archive's sub-agent fence (#4928, claimPendingArchive) ends with it.
+          if (workspaceEntry.pendingArchive?.instanceId === this.removalInstanceId) {
+            delete workspaceEntry.pendingArchive;
+          }
+          // A shared-desktop child releases the owner's desktop in the same edit.
+          interruptedSharedDesktopTask = settleArchivedSharedDesktopTask(workspaceEntry);
+          // Archiving clears the pin; unarchive does not restore it.
+          delete workspaceEntry.pinnedAt;
+          if (capturedWorktreeSnapshot) {
+            workspaceEntry.worktreeArchiveSnapshot = capturedWorktreeSnapshot;
+          } else {
+            delete workspaceEntry.worktreeArchiveSnapshot;
           }
         }
         return config;
@@ -12782,6 +13680,7 @@ export class WorkspaceService
           await this.workspaceLifecycleHooks.runAfterArchive({
             workspaceId,
             workspaceMetadata: hookMetadata,
+            deferredCleanup,
             // Same read that decided snapshot capture above; keeps the deletion decision
             // consistent with the capture decision under concurrent settings changes.
             worktreeArchiveBehavior,
@@ -12794,10 +13693,6 @@ export class WorkspaceService
       // promote durable workspace-scope lessons to the narrowest available scope
       // before the workspace's memory dies with it. Fire-and-forget; never blocks archive.
       this.memoryConsolidationService?.triggerInBackground(workspaceId, "archive");
-
-      // Dispose the workspace's persistent sandbox mount (snapshot-then-dispose
-      // inside disposeScope keeps vars recoverable on un-archive).
-      await sandboxHostService.disposeScope(workspaceId);
 
       // Plugin hooks re-register lazily on the next send after un-archive, so
       // disposal here only frees runtimes and spine middleware. Never throws.
@@ -12830,13 +13725,13 @@ export class WorkspaceService
   /**
    * Unarchive a workspace. Restores it to the main sidebar view.
    */
-  async unarchive(workspaceId: string): Promise<Result<void>> {
+  async unarchive(workspaceId: string, options?: UnarchiveWorkspaceOptions): Promise<Result<void>> {
     // Serialize with archive under the same task-tree lifecycle lock: an unarchive admitted
     // while an archive is still running its post-persist cleanup (e.g. worktree deletion after
     // a snapshot) could restore a checkout the archive hook then removes, leaving a visible
     // workspace with a missing checkout.
     return await this.withTaskTreeLifecycleLock(workspaceId, async () =>
-      this.unarchiveUnlocked(workspaceId)
+      this.unarchiveUnlocked(workspaceId, options)
     );
   }
 
@@ -12870,6 +13765,7 @@ export class WorkspaceService
           projectConfig?.workspaces.find((w) => w.id === workspaceId) ??
           projectConfig?.workspaces.find((w) => w.path === workspacePath);
         if (workspaceEntry?.unarchivedAt === persistedUnarchivedAt) {
+          workspaceEntry.workspaceCliGeneration = null;
           if (previousUnarchivedAt === undefined) {
             delete workspaceEntry.unarchivedAt;
           } else {
@@ -12932,24 +13828,86 @@ export class WorkspaceService
   }
 
   /**
-   * Admission for committing an unarchive. Returns the release for whichever guard it took:
-   * a workspace use lease for a keep-mode unarchive (#4871), or the structural mutation gate
-   * when a snapshot must be restored (#4476).
+   * A shared task target works in another workspace's checkout, so it unarchives only into one
+   * that is there. While the owner is archived or gone the checkout may not be (an archive
+   * snapshots or deletes it once no living target borrows it). An owner unarchived after a delete
+   * archive, or whose archived worktree was deleted, has none either, so the checkout itself is
+   * checked, on the target's own runtime (an SSH checkout on its host).
+   */
+  private async unarchiveCheckoutRefusal(workspaceId: string): Promise<string | undefined> {
+    const lent = sharedCheckoutOwner(this.config.loadConfigOrDefault().projects, workspaceId);
+    if (lent == null) return undefined;
+    const { owner } = lent;
+    if (owner == null) {
+      return 'Cannot unarchive: this workspace works in another workspace\'s checkout (isolation "none"), and that workspace was removed with its checkout. Remove this workspace instead.';
+    }
+    if (isWorkspaceArchived(owner.archivedAt, owner.unarchivedAt)) {
+      return `Cannot unarchive: this workspace works in the checkout of ${describeWorkspaceRow(owner)}, which is archived. Unarchive that workspace first.`;
+    }
+    const missing = await this.missingCheckout(workspaceId);
+    return missing == null
+      ? undefined
+      : `Cannot unarchive: this workspace works in the checkout of ${describeWorkspaceRow(owner)} at ${missing.path}, which is missing or unreachable (${missing.error}). Restore that checkout first, or remove this workspace.`;
+  }
+
+  /** This workspace's checkout and the error, when the workspace's own runtime cannot stat it. */
+  private async missingCheckout(
+    workspaceId: string
+  ): Promise<{ path: string; error: string } | undefined> {
+    const metadata = await this.config.findWorkspaceMetadata(workspaceId);
+    if (metadata?.namedWorkspacePath == null) return undefined;
+    try {
+      await createRuntimeForWorkspace(metadata).stat(metadata.namedWorkspacePath);
+      return undefined;
+    } catch (error) {
+      return { path: metadata.namedWorkspacePath, error: getErrorMessage(error) };
+    }
+  }
+
+  /**
+   * Admission for committing an unarchive: the shared-checkout check, the guard, and that check
+   * again under the guard. Another backend's archive that deletes the owner's checkout gates this
+   * workspace too (acquireStructuralMutationGate covers the shared workspaces in that checkout),
+   * so it refuses this guard, or sees it and refuses, or finished first and is seen by the second
+   * check. The first one gives the reason before a busy guard could hide it.
    */
   private async acquireUnarchiveAdmission(
     workspaceId: string
   ): Promise<Result<() => Promise<void>>> {
-    const hasSnapshot = () =>
-      findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace
-        .worktreeArchiveSnapshot != null;
+    const checkoutRefusal = await this.unarchiveCheckoutRefusal(workspaceId);
+    if (checkoutRefusal != null) return Err(checkoutRefusal);
+    const guard = await this.acquireUnarchiveGuard(workspaceId);
+    if (!guard.success) return guard;
+    let lateRefusal: string | undefined;
+    try {
+      lateRefusal = await this.unarchiveCheckoutRefusal(workspaceId);
+    } catch (error) {
+      await guard.data();
+      throw error;
+    }
+    if (lateRefusal == null) return guard;
+    await guard.data();
+    return Err(lateRefusal);
+  }
 
-    // #4871: a keep-mode unarchive restores no checkout, so the other backend's ordinary
+  /**
+   * The guard an unarchive commits under. Returns the release for whichever it took: a workspace
+   * use lease for a keep-mode unarchive (#4871), or the structural mutation gate when a snapshot
+   * must be restored (#4476) or project initialization must rebuild generated files.
+   */
+  private async acquireUnarchiveGuard(workspaceId: string): Promise<Result<() => Promise<void>>> {
+    const needsCheckoutMutation = () => {
+      const entry = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace;
+      return entry?.worktreeArchiveSnapshot != null || entry?.cleanupStatus === PENDING_REINIT;
+    };
+
+    // #4871: an untouched keep-mode unarchive restores no checkout, so the other backend's ordinary
     // activity must not refuse it. It must still not mark the workspace active while the other
     // backend deletes the worktree (or otherwise mutates it) under the gate: a use lease held
     // from before the commit to the end (through lifecycle startup, e.g. starting a Coder
     // workspace) either sees that gate (refuse) or is seen by its scan (Dekker ordering in
     // workspaceUseLeases.ts), where a bare gate probe could race the mutator's archived check.
-    if (!hasSnapshot()) {
+    if (!needsCheckoutMutation()) {
       let unarchiveLease: WorkspaceUseLease;
       try {
         unarchiveLease = await workspaceUseLeasesFor(this.config).hold(workspaceId, "unarchive");
@@ -12963,25 +13921,23 @@ export class WorkspaceService
             error: getErrorMessage(error),
           });
         });
-      // A snapshot archive the other backend finished before the lease is visible now, and no
-      // new one can start while it is held: restoring that snapshot needs the gate below. The
-      // lease is released if this check throws, as the caller's finally did before.
-      let snapshotAppeared: boolean;
+      // A snapshot or cleanup completed before the lease is now visible. Neither can
+      // start while it is held. Restoring either requires the gate below.
+      let mutationNeeded: boolean;
       try {
-        snapshotAppeared = hasSnapshot();
+        mutationNeeded = needsCheckoutMutation();
       } catch (error) {
         await releaseUnarchiveLease();
         throw error;
       }
-      if (!snapshotAppeared) {
+      if (!mutationNeeded) {
         return Ok(releaseUnarchiveLease);
       }
       await releaseUnarchiveLease();
     }
 
-    // #4476: restoring a snapshot rewrites the checkout, so it refuses (before unarchiving)
-    // while another backend uses the workspace or its shared sub-agents.
-    // Nothing here stops this backend's own background processes, so they refuse too.
+    // #4476: snapshot restore and re-init rewrite the checkout. Refuse while another
+    // backend uses it or one of its shared sub-agents, or a background process is running.
     const gate = await this.acquireStructuralMutationGate(workspaceId, {
       ignoreKinds: new Set(),
       backgroundProcesses: "refuse",
@@ -12998,7 +13954,46 @@ export class WorkspaceService
     );
   }
 
-  private async unarchiveUnlocked(workspaceId: string): Promise<Result<void>> {
+  private async persistUnarchive(
+    workspaceId: string,
+    projectPath: string,
+    workspacePath: string,
+    initializedPath: string | undefined
+  ) {
+    let transition:
+      | { previousUnarchivedAt: string | undefined; persistedUnarchivedAt: string }
+      | undefined;
+    await this.config.editConfig((config) => {
+      const project = config.projects.get(projectPath);
+      if (!project) return config;
+      const entry =
+        project.workspaces.find((w) => w.id === workspaceId) ??
+        project.workspaces.find((w) => w.path === workspacePath);
+      if (!entry || !isWorkspaceArchived(entry.archivedAt, entry.unarchivedAt)) return config;
+      if (entry.cleanupStatus === PENDING_REINIT) {
+        if (entry.path !== initializedPath || entry.id !== workspaceId) {
+          throw new Error("The checkout changed during unarchive; retry unarchiving");
+        }
+        delete entry.cleanupStatus;
+      }
+      transition = {
+        previousUnarchivedAt: entry.unarchivedAt,
+        persistedUnarchivedAt: nextArchiveTimestamp(entry.archivedAt),
+      };
+      entry.workspaceCliGeneration = crypto.randomUUID();
+      entry.unarchivedAt = transition.persistedUnarchivedAt;
+      // Records archived before archive-time settlement must reappear as interrupted,
+      // never as a competing active desktop controller.
+      settleArchivedSharedDesktopTask(entry);
+      return config;
+    });
+    return transition;
+  }
+
+  private async unarchiveUnlocked(
+    workspaceId: string,
+    { forbidCoderWorkspaceStart }: UnarchiveWorkspaceOptions = {}
+  ): Promise<Result<void>> {
     let releaseAdmission: (() => Promise<void>) | undefined;
     try {
       const workspace = this.config.findWorkspace(workspaceId);
@@ -13018,41 +14013,26 @@ export class WorkspaceService
       if (!admission.success) return Err(admission.error);
       releaseAdmission = admission.data;
 
-      let didUnarchive = false;
-      let previousUnarchivedAt: string | undefined;
-      let persistedUnarchivedAt: string | undefined;
-
-      await this.config.editConfig((config) => {
-        const projectConfig = config.projects.get(projectPath);
-        if (projectConfig) {
-          const workspaceEntry =
-            projectConfig.workspaces.find((w) => w.id === workspaceId) ??
-            projectConfig.workspaces.find((w) => w.path === workspacePath);
-          if (workspaceEntry) {
-            const wasArchived = isWorkspaceArchived(
-              workspaceEntry.archivedAt,
-              workspaceEntry.unarchivedAt
-            );
-            if (wasArchived) {
-              // Just set unarchivedAt - archived state is derived from archivedAt > unarchivedAt.
-              // This also bumps workspace to top of recency.
-              previousUnarchivedAt = workspaceEntry.unarchivedAt;
-              persistedUnarchivedAt = new Date().toISOString();
-              workspaceEntry.unarchivedAt = persistedUnarchivedAt;
-              // Records archived before archive-time settlement must reappear as interrupted,
-              // never as a competing active desktop controller.
-              settleArchivedSharedDesktopTask(workspaceEntry);
-              didUnarchive = true;
-            }
-          }
+      // Best-effort after-unarchive hooks run too late: the checkout must stay archived
+      // across failures and crashes until init succeeds and we clear the marker atomically.
+      const guarded = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace;
+      let initializedPath: string | undefined;
+      if (guarded?.cleanupStatus === PENDING_REINIT) {
+        const initialized = await this.reinitKeptWorkspace(workspaceId);
+        if (!initialized.success) {
+          return Err(
+            `Could not initialize this checkout: ${initialized.error}. Fix the problem and retry unarchiving.`
+          );
         }
-        return config;
-      });
-
-      // Only run hooks when the workspace is transitioning from archived → unarchived.
-      if (!didUnarchive) {
-        return Ok(undefined);
+        initializedPath = initialized.data;
       }
+      const transition = await this.persistUnarchive(
+        workspaceId,
+        projectPath,
+        workspacePath,
+        initializedPath
+      );
+      if (!transition) return Ok(undefined);
 
       this.workflowRuns.invalidateActiveWorkflowRunIds(workspaceId);
 
@@ -13085,8 +14065,7 @@ export class WorkspaceService
             projectPath,
             workspacePath,
             hookMetadata,
-            previousUnarchivedAt,
-            persistedUnarchivedAt,
+            ...transition,
           }
         );
         if (!restored.success) {
@@ -13097,7 +14076,7 @@ export class WorkspaceService
       // Restoration succeeded, so the unarchive is final from here: monitor attention held while
       // archived (see dispatchBashMonitorWake) wakes after lifecycle startup below, and still
       // wakes when a follow-up step throws, since a retried unarchive would take the
-      // !didUnarchive exit and never reach this point again.
+      // no-transition exit and never reach this point again.
       try {
         // Lifecycle hooks run *after* we persist unarchivedAt.
         //
@@ -13107,6 +14086,7 @@ export class WorkspaceService
           await this.workspaceLifecycleHooks.runAfterUnarchive({
             workspaceId,
             workspaceMetadata: hookMetadata,
+            forbidCoderWorkspaceStart,
           });
         }
 
@@ -13144,6 +14124,92 @@ export class WorkspaceService
     }
   }
 
+  /**
+   * Why deleting this workspace's checkout would delete another workspace's: a
+   * task(kind: "workspace") target with isolation "none" lives in it. Removal and a worktree
+   * deletion count every such target, archived or not: an archived target unarchives into this
+   * checkout, and a removal would also leave its creator link pointing at a removed row (#8700's
+   * keep cascade archives the targets of an archived owner, so a worktree deletion meets only
+   * archived ones). An archive counts only living targets, since an archived one unarchives only
+   * after this workspace, into a checkout that is there (unarchiveCheckoutRefusal). The checks sit
+   * at the sinks, so no forced or cascading removal, and no startup cleanup, gets past them.
+   */
+  private lentCheckoutRefusal(
+    workspaceId: string,
+    deletion: { action: string; counts: "every" | "living" }
+  ): string | undefined {
+    const borrowers = listCheckoutBorrowers(
+      this.config.loadConfigOrDefault().projects,
+      workspaceId
+    ).filter(
+      (row) => deletion.counts === "every" || !isWorkspaceArchived(row.archivedAt, row.unarchivedAt)
+    );
+    if (borrowers.length === 0) return undefined;
+    const [works, them] =
+      borrowers.length === 1 ? ["works", "that workspace"] : ["work", "those workspaces"];
+    const advice =
+      deletion.counts === "every"
+        ? `Remove ${them} first; archiving is not enough.`
+        : `Remove or archive ${them} first.`;
+    return `Cannot ${deletion.action}: ${describeBorrowers(borrowers)} ${works} in its checkout (isolation "none") and would lose it. ${advice}`;
+  }
+
+  /** A removal's refusals that depend on the workspaces around it, after its pendingRemoval claim. */
+  private removalTreeRefusal(workspaceId: string): string | undefined {
+    if (this.agentTaskIntegration?.hasDescendantAgentTasks(workspaceId) === true) {
+      return DESCENDANT_WORKSPACE_REMOVE_ERROR;
+    }
+    return this.lentCheckoutRefusal(workspaceId, {
+      action: "remove this workspace",
+      counts: "every",
+    });
+  }
+
+  /**
+   * An archive's metadata read again under its mutation gate, or why it must stop there. What
+   * another backend finished before the gate is visible now, and the gate refuses what it starts
+   * later: a rename would leave the paths read before stale, and a shared workspace unarchived
+   * into this checkout would live in it (the gate covers the workspaces in this checkout, so a
+   * later unarchive refuses on it).
+   */
+  private async archiveMetadataUnderGate(
+    archive: Omit<ArchiveDeletion, "metadata">
+  ): Promise<Result<WorkspaceMetadata>> {
+    const reloaded = await this.aiService.getWorkspaceMetadata(archive.workspaceId);
+    if (!reloaded.success) return Err(reloaded.error);
+    const refusal = this.archiveDeletionRefusal({ ...archive, metadata: reloaded.data });
+    return refusal == null ? Ok(reloaded.data) : Err(refusal);
+  }
+
+  /** An archive that would delete what it must not: a lent checkout, or a forbidden Coder box. */
+  private archiveDeletionRefusal(archive: ArchiveDeletion): string | undefined {
+    if (archive.forbidCoderWorkspaceDeletion && archive.remoteBoxBehavior === "delete") {
+      return 'Coder workspace archive behavior is set to "Delete", which would permanently delete the dedicated remote Coder workspace without user confirmation (unarchive cannot recreate it). Ask the user to archive this workspace manually or change the Coder archive behavior.';
+    }
+    // Without metadata no lifecycle hook runs, so nothing is deleted.
+    const deletesCheckout =
+      archive.metadata != null &&
+      (archiveDeletesManagedWorktree(archive.metadata, archive.worktreeArchiveBehavior) ||
+        archive.remoteBoxBehavior === "delete");
+    return deletesCheckout
+      ? this.lentCheckoutRefusal(archive.workspaceId, {
+          action: "archive this workspace and delete its checkout",
+          counts: "living",
+        })
+      : undefined;
+  }
+
+  /** Why an archived workspace's managed worktree must stay: it is borrowed, or it is lent. */
+  private managedWorktreeDeletionRefusal(metadata: WorkspaceMetadata): string | undefined {
+    if (metadata.taskIsolation === "none") {
+      return "Shared-checkout sub-agents do not own a managed worktree";
+    }
+    return this.lentCheckoutRefusal(metadata.id, {
+      action: "delete this workspace's checkout",
+      counts: "every",
+    });
+  }
+
   async deleteWorktree(workspaceId: string): Promise<Result<void>> {
     let releaseMutationGate: (() => Promise<void>) | undefined;
     try {
@@ -13166,16 +14232,14 @@ export class WorkspaceService
         return Err("Only archived workspaces can delete their managed worktree");
       }
 
-      if (workspaceMetadata.taskIsolation === "none") {
-        return Err("Shared-checkout sub-agents do not own a managed worktree");
-      }
+      const checkoutRefusal = this.managedWorktreeDeletionRefusal(workspaceMetadata);
+      if (checkoutRefusal != null) return Err(checkoutRefusal);
 
       if (!isWorktreeRuntime(workspaceMetadata.runtimeConfig)) {
         return Err("Deleting a managed worktree is only supported for worktree runtimes");
       }
 
-      const managedPath = workspaceMetadata.namedWorkspacePath;
-      await removeManagedGitWorktree(workspaceMetadata.projectPath, managedPath);
+      await this.removeArchivedCheckout(workspaceMetadata);
       await this.emitCurrentWorkspaceMetadata(workspaceId);
       return Ok(undefined);
     } catch (error) {
@@ -13189,6 +14253,316 @@ export class WorkspaceService
         });
       });
     }
+  }
+
+  private async removeArchivedCheckout(workspaceMetadata: FrontendWorkspaceMetadata) {
+    const managedPath = workspaceMetadata.namedWorkspacePath;
+    await removeManagedGitWorktree(workspaceMetadata.projectPath, managedPath);
+    if (workspaceMetadata.cleanupStatus === PENDING_REINIT) {
+      await this.config.editConfig((config) => {
+        const entry = findWorkspaceEntry(config, workspaceMetadata.id)?.workspace;
+        if (entry?.path === managedPath) delete entry.cleanupStatus;
+        return config;
+      });
+    }
+  }
+
+  async cleanupForArchivedWorkspace(
+    workspaceId: string,
+    metadata: WorkspaceMetadata
+  ): Promise<void> {
+    // Keep-mode archive holds no mutation gate. Avoid even probing the checkout unless opted in.
+    const project = this.config.loadConfigOrDefault().projects.get(metadata.projectPath);
+    if (
+      !project?.trusted ||
+      resolveWorktreeCleanupMode(project.worktreeCleanupMode) !== "on-archive" ||
+      projectAutomationDisabled() ||
+      !decideKeptWorktreeCleanup(metadata).eligible
+    ) {
+      return;
+    }
+    const result = await this.runKeptWorktreeCleanup(workspaceId, "on-archive");
+    if (!result.success) {
+      log.warn("Kept-worktree cleanup after archive failed", { workspaceId, error: result.error });
+    }
+  }
+
+  async runKeptWorktreeCleanup(
+    workspaceId: string,
+    trigger: WorktreeCleanupMode = "manual"
+  ): Promise<Result<{ ran: boolean; skipped?: boolean }>> {
+    let releaseMutationGate: (() => Promise<void>) | undefined;
+    try {
+      const gate = await this.acquireStructuralMutationGate(workspaceId, {
+        ignoreKinds: new Set(),
+        backgroundProcesses: "refuse",
+      });
+      if (!gate.success) return Err(`Cannot clean this workspace: ${gate.error}`);
+      releaseMutationGate = gate.data;
+      const metadata = await this.archivedCleanupTarget(workspaceId);
+      const runner = new KeptWorktreeCleanupRunner(this.config, this.secretsStore);
+      const probe = await runner.probe(metadata);
+      if (probe.failedProjects.length > 0) return Err("Could not verify the cleanup hook");
+      if (probe.ranProjects.length === 0) return Ok({ ran: false, skipped: true });
+      await this.requireIdleKeptCheckout(metadata);
+      await this.markPendingReinit(metadata, trigger);
+      const result = await runner.run(metadata);
+      await this.emitCurrentWorkspaceMetadata(workspaceId);
+      if (result.failedProjects.length > 0 || result.ranProjects.length === 0) {
+        return Err(`Cleanup hook failed for ${metadata.projectPath}`);
+      }
+      return Ok({ ran: true });
+    } catch (error) {
+      return Err(`Failed to clean workspace: ${getErrorMessage(error)}`);
+    } finally {
+      await releaseMutationGate?.().catch((error: unknown) => {
+        log.warn("Failed to release the mutation gate after kept-worktree cleanup", {
+          workspaceId,
+          error: getErrorMessage(error),
+        });
+      });
+    }
+  }
+
+  private cleanupAllowed(
+    project: ProjectConfig,
+    entry: Workspace,
+    trigger: WorktreeCleanupMode,
+    lastUse: number | undefined
+  ): boolean {
+    if (projectAutomationDisabled() || !project.trusted) return false;
+    if (trigger === "manual") return true;
+    if (entry.cleanupStatus === PENDING_REINIT) return false;
+    if (resolveWorktreeCleanupMode(project.worktreeCleanupMode) !== trigger) return false;
+    return trigger !== "idle" || idleCleanupDue(project.idleCleanupHours, lastUse, Date.now());
+  }
+
+  private archivedCleanupEntry(
+    project: ProjectConfig,
+    metadata: FrontendWorkspaceMetadata
+  ): Workspace {
+    const entry = project.workspaces.find((workspace) => workspace.id === metadata.id);
+    if (
+      !entry ||
+      entry.path !== metadata.namedWorkspacePath ||
+      entry.pendingRemoval != null ||
+      entry.pendingArchive != null ||
+      !isWorkspaceArchived(entry.archivedAt, entry.unarchivedAt)
+    ) {
+      throw new Error("The archived checkout changed before cleanup");
+    }
+    return entry;
+  }
+
+  // Re-check policy in the serialized edit. A failed or interrupted cleanup may already
+  // have removed generated files by the time we see its exit code.
+  private async markPendingReinit(
+    metadata: FrontendWorkspaceMetadata,
+    trigger: WorktreeCleanupMode
+  ) {
+    const snapshot =
+      trigger === "idle"
+        ? await this.extensionMetadata.getSnapshot(metadata.id, { throwOnError: true })
+        : null;
+    if (snapshot?.streaming) throw new Error("The workspace is streaming");
+    await this.config.editConfig((config) => {
+      const project = config.projects.get(metadata.projectPath);
+      if (!project) throw new Error("The project was removed before cleanup");
+      const entry = this.archivedCleanupEntry(project, metadata);
+      if (!this.cleanupAllowed(project, entry, trigger, snapshot?.recency)) {
+        throw new Error("Project policy or a pending initialization prevents cleanup");
+      }
+      entry.cleanupStatus = PENDING_REINIT;
+      return config;
+    });
+  }
+
+  private keptProjectAllowsAutomation(
+    metadata: WorkspaceMetadata,
+    config: ProjectsConfig
+  ): boolean {
+    return (
+      !projectAutomationDisabled() &&
+      isWorkspaceTrustedForSharedExecution(metadata, config.projects)
+    );
+  }
+
+  private async archivedCleanupTarget(workspaceId: string): Promise<FrontendWorkspaceMetadata> {
+    const metadata = await this.config.getWorkspaceMetadataById(workspaceId, {
+      probeCheckouts: false,
+    });
+    if (!metadata) throw new Error(this.workspaceNotFoundError());
+    if (!isWorkspaceArchived(metadata.archivedAt, metadata.unarchivedAt)) {
+      throw new Error("Only archived workspaces can run a kept-worktree cleanup");
+    }
+    const decision = decideKeptWorktreeCleanup(metadata);
+    if (!decision.eligible) throw new Error(decision.reason);
+    const config = this.config.loadConfigOrDefault();
+    if (!this.keptProjectAllowsAutomation(metadata, config)) {
+      throw new Error("Project automation is disabled or the project is not trusted");
+    }
+    if (findWorkspaceEntry(config, workspaceId)?.workspace.worktreeArchiveSnapshot != null) {
+      throw new Error("Cannot clean a snapshot archive");
+    }
+    const ownership = await verifyCleanupCheckoutOwnership(metadata);
+    if (!ownership.success) throw new Error(ownership.error);
+    return metadata;
+  }
+
+  private async requireIdleKeptCheckout(metadata: FrontendWorkspaceMetadata) {
+    const config = this.config.loadConfigOrDefault({ throwOnError: true });
+    const otherPaths = new Set<string>();
+    const gated = new Set([metadata.id]);
+    for (const project of config.projects.values()) {
+      for (const row of project.workspaces) {
+        if (row.id === metadata.id) continue;
+        if (this.isGatedCheckoutBorrower(row, metadata.namedWorkspacePath)) {
+          gated.add(row.id);
+        } else if (
+          row.runtimeConfig == null ||
+          ["local", "worktree"].includes(row.runtimeConfig.type)
+        ) {
+          otherPaths.add(row.path);
+        }
+      }
+    }
+    await this.checkCheckoutAliases(metadata.namedWorkspacePath, otherPaths);
+    for (const id of gated) await this.requireIdleWorkspace(id);
+  }
+
+  // Only the owner's archived, gated borrowers can safely share its pending-init marker.
+  // Other aliases can become active independently, bypassing the owner's unarchive.
+  private isGatedCheckoutBorrower(
+    row: Workspace,
+    checkout: string
+  ): row is Workspace & { id: string } {
+    return (
+      row.id != null &&
+      row.taskIsolation === "none" &&
+      row.path === checkout &&
+      isWorkspaceArchived(row.archivedAt, row.unarchivedAt)
+    );
+  }
+
+  private async checkCheckoutAliases(checkoutPath: string, otherPaths: Set<string>) {
+    const checkout = await realpathKeepingBackslash(checkoutPath);
+    const signal = AbortSignal.timeout(2_000);
+    const scan = forEachWithConcurrencyLimit([...otherPaths], 8, async (candidate) => {
+      signal.throwIfAborted();
+      try {
+        if (isPathInsideDir(checkout, await realpathKeepingBackslash(expandTilde(candidate)))) {
+          throw new Error("This checkout is shared with another workspace");
+        }
+      } catch (error) {
+        if (!isErrnoWithCode(error, "ENOENT")) throw error;
+      }
+    });
+    if ((await raceWithAbortAndTimeout(scan, { signal })).kind !== "ok") {
+      throw new Error("Could not verify whether the checkout is shared");
+    }
+  }
+
+  private async requireIdleWorkspace(id: string) {
+    const session = this.sessions.get(id) ?? this.transientStartupRecoverySessions.get(id);
+    const activity = {
+      ...this.listLiveWorkspaceActivity(id),
+      pendingTurn: session?.hasActiveOrPendingTurnWork(),
+      preflight: this.sendPreflight.hasSendInPreflight(id),
+      operations: this.operationAdmission.inFlightOperationLabels(id).length,
+      initializing: this.initStateManager.getInitState(id)?.status === "running",
+      activeDescendant: this.agentTaskIntegration?.hasActiveDescendantAgentTasksForWorkspace(id),
+      workflow: hasInProcessWorkflowWork(id),
+      durableWorkflow:
+        await this.agentTaskIntegration?.hasActiveTopLevelWorkflowRunsForWorkspace(id),
+    };
+    if (Object.values(activity).some(Boolean) || (await this.hasUntrackableExternalAppOpen(id))) {
+      throw new Error(`The checkout is busy in workspace ${id}`);
+    }
+  }
+
+  private async reinitKeptWorkspace(workspaceId: string): Promise<Result<string>> {
+    try {
+      const metadata = await this.archivedCleanupTarget(workspaceId);
+      await this.requireIdleKeptCheckout(metadata);
+      const { projectPath, namedWorkspacePath: workspacePath, runtimeConfig } = metadata;
+      const runtime = createRuntime(runtimeConfig, {
+        projectPath,
+        workspaceName: metadata.name,
+        workspacePath,
+      });
+      const env = await secretsToRecord(
+        secretsForWorkspace(this.secretsStore, this.config, projectPath, runtimeConfig)
+      );
+      const hook = await resolveKeptWorktreeHook(workspacePath, "init");
+      const trusted = this.keptProjectAllowsAutomation(metadata, this.config.loadConfigOrDefault());
+      if (!trusted) {
+        return Err("Project automation is disabled or the project is not trusted");
+      }
+      this.initStateManager.startInit(workspaceId, projectPath);
+      const controller = new AbortController();
+      const settled = this.runKeptInitUnderGate(workspaceId, runtime, {
+        projectPath,
+        branchName: metadata.name,
+        trunkBranch: metadata.taskTrunkBranch ?? "main",
+        workspacePath,
+        initLogger: this.createInitLogger(workspaceId),
+        env,
+        abortSignal: AbortSignal.any([controller.signal, AbortSignal.timeout(5 * 60 * 1000)]),
+        trusted,
+        skipInitHook: hook == null,
+      });
+      this.registerExternalBackgroundInit(workspaceId, controller, settled);
+      await settled;
+      const { status, exitCode } = this.initStateManager.getInitState(workspaceId) ?? {};
+      if (status !== "success") {
+        return Err(`Project initialization failed (exit code ${exitCode ?? "unknown"})`);
+      }
+      return Ok(workspacePath);
+    } catch (error) {
+      return Err(getErrorMessage(error));
+    }
+  }
+
+  // The mutation gate already excludes other uses. runBackgroundInit would take an
+  // incompatible init lease and discard the actual hook exit status.
+  private async runKeptInitUnderGate(
+    workspaceId: string,
+    runtime: Runtime,
+    params: WorkspaceInitParams
+  ): Promise<void> {
+    let exitCode: number | undefined;
+    try {
+      const result = await runFullInit(runtime, {
+        ...params,
+        initLogger: {
+          ...params.initLogger,
+          // A nonzero local hook exit is reported only here, not in WorkspaceInitResult.
+          logComplete: (code) => {
+            exitCode ??= code;
+          },
+        },
+      });
+      if (!result.success) throw new Error(result.error);
+      if (
+        !params.skipInitHook &&
+        this.initStateManager.getInitState(workspaceId)?.phase !== "init_hook"
+      ) {
+        throw new Error("The init hook did not run");
+      }
+    } catch (error) {
+      exitCode = -1;
+      params.initLogger.logStderr(getErrorMessage(error));
+    } finally {
+      await this.initStateManager.endInit(workspaceId, exitCode ?? -1);
+    }
+  }
+
+  async getStorageStatuses(
+    workspaceIds: readonly string[],
+    signal?: AbortSignal
+  ): Promise<Record<string, WorkspaceStorageInfo>> {
+    const metadata = await this.config.getAllWorkspaceMetadata({ probeCheckouts: false });
+    return measureWorkspaceBatch(metadata, workspaceIds, signal);
   }
 
   async stopRuntime(workspaceId: string): Promise<Result<void>> {
@@ -14230,10 +15604,6 @@ export class WorkspaceService
 
       // Removed tail captured inside the try, summarized only after setup
       // survives the rollback window (see the comment at the capture site).
-      let abandonedBranchMessages: MuxMessage[] | null = null;
-      // The source's rejected-turn quarantine (live set ∪ durable record),
-      // applied to the copied rows below and to the abandoned tail's summary.
-      let sourceRejectedQuarantine: ReadonlySet<string> = new Set();
       // Held from the partial read through the quarantine propagation, so no
       // turn starts preparing (and no routed turn is refused) between them.
       let sourceTurnHold: Disposable | null = null;
@@ -14264,6 +15634,9 @@ export class WorkspaceService
           // Preserve the enabled/disabled toggle when forking so the fork
           // behaves identically to its source from the very first turn.
           ADDITIONAL_SYSTEM_CONTEXT_DISABLED_FILENAME,
+          // The `xum tool` calls of the copied bash calls; a fork at a message then drops the
+          // calls of the messages it cuts (HistoryService.truncateAfterMessage).
+          BRIDGE_CALL_LOG_FILE,
         ] as const;
         for (const fileName of sessionFiles) {
           await copyIfExists(
@@ -14298,16 +15671,6 @@ export class WorkspaceService
           } else {
             await fsPromises.rm(path.join(newSessionDir, "session-timing.json"), { force: true });
           }
-
-          // The abandoned tail is summarized in the background — but only
-          // AFTER the failure-prone fork setup below completes (see the
-          // startAbandonedBranchSummaryInBackground call past the catch).
-          // Starting the writer here let a setup failure delete newSessionDir
-          // without cancelling the registration: a racing append could
-          // recreate the failed fork's session dir, and an early-settling
-          // summary left its map entry permanently unconsumed because the
-          // fork never returned.
-          abandonedBranchMessages = truncateResult.data.removedMessages;
         }
 
         await materializeForkedPartialSnapshot({
@@ -14332,7 +15695,6 @@ export class WorkspaceService
         if (!quarantinePropagated.success) {
           throw new Error(quarantinePropagated.error);
         }
-        sourceRejectedQuarantine = quarantinePropagated.data;
         sourceTurnHold?.[Symbol.dispose]();
         sourceTurnHold = null;
 
@@ -14747,78 +16109,14 @@ export class WorkspaceService
       }
       await this.workspaceGoalService?.inheritFromFork(sourceWorkspaceId, newWorkspaceId);
 
-      if (sourceMessageId && abandonedBranchMessages !== null) {
-        // RLM mode: summarize the abandoned tail into a durable labeled row on
-        // the fork. Runs in the BACKGROUND so the user-facing fork returns
-        // immediately (a synchronous wait stalled forks for the full deadline
-        // when generation missed it). Ordering stays safe: the fork's first
-        // send awaits the pending summary before building its request, and
-        // the tail guard drops the row if anything else landed first.
-        // Deliberately started only AFTER every failure-prone setup step and
-        // config registration: a rollback can no longer race the writer, and
-        // once the workspace is in config, removal can always cancel + drain
-        // the registration. Also keeps the summary's recorded usage from
-        // being wiped by resetForkedSessionUsage above. Best-effort — never
-        // fails the fork (the promise never rejects). Awaited so the cross-process pending marker is
-        // stat-visible before the fork IPC returns (r55): an immediate first
-        // send handled by another backend must find it; generation itself
-        // still runs in the background.
-        // The removed tail can hold the source's refused turn (rows still
-        // unstamped there): the summarizer, possibly on another provider,
-        // must not read it any more than the fork's request may.
-        const abandonedForSummary = excludeRejectedTurnRows(
-          abandonedBranchMessages,
-          sourceRejectedQuarantine
-        );
-        const abandonedRowIds = abandonedForSummary.map((row) => row.id);
-        // The abandoned replies were generated with the RETAINED context (the
-        // fork's history up to the branch point) in the model's context; a
-        // project skill there taints them even though its row stays behind.
-        const retainedForkRows =
-          await this.historyService.getHistoryFromLatestBoundary(newWorkspaceId);
-        const priorContextCarriesProjectSkillContent =
-          !retainedForkRows.success || messagesCarryProjectSkillContent(retainedForkRows.data);
-        await startAbandonedBranchSummaryInBackground({
-          priorContextCarriesProjectSkillContent,
-          // Same trust rule as the edit path: the summarizer may run on another provider.
-          projectTrusted: isProjectTrusted(this.config, sourceMetadata.projectPath),
-          recheckProjectTrust: () =>
-            Promise.resolve(isProjectTrusted(this.config, sourceMetadata.projectPath)),
-          historyService: this.historyService,
-          aiService: this.aiService,
-          workspaceId: newWorkspaceId,
-          // Cross-process pending marker home (r48): lets a first send served
-          // by another backend wait for the in-flight summary.
-          marker: {
-            sessionDir: path.join(this.config.sessionsDir, newWorkspaceId),
-            locks: this.historyService.locks,
-          },
-          abandonedMessages: abandonedForSummary,
-          // The source hold is released by now and the tail was read under
-          // it: re-verify the rows against the source's CURRENT history and
-          // quarantine right before the summarizer's request (a Retry can
-          // refuse and stamp a source turn meanwhile).
-          beforeDispatch: () => this.abandonedRowsStillEligible(sourceWorkspaceId, abandonedRowIds),
-          isExperimentEnabled: (experimentId) => this.isExperimentEnabled(experimentId),
-          guardTailMessageId: sourceMessageId,
-          // The fork target's metadata carries no model settings yet (its
-          // first send would populate them, but that send awaits this very
-          // summary), so candidates must be snapshotted from the SOURCE
-          // workspace or generation silently no-ops on an empty list.
-          modelCandidates: deriveSideChannelModelCandidates(sourceMetadata),
-          // Side-channel spend must reach session usage / the cost UI.
-          ...(this.sessionUsageService ? { sessionUsageService: this.sessionUsageService } : {}),
-        });
-      }
-      // The background summary writes into this fork's session from here, so a rollback would
-      // race it; the remaining steps do not throw (the grant fails closed, code-workspace sync
-      // never throws).
+      // The fork is committed from here: the remaining steps do not throw (the grant fails
+      // closed, code-workspace sync never throws).
       rollBackForkRegistration = undefined;
 
       // A fork is a new root workspace: opted in with its OWN generation (the metadata above
       // never copies the source's, so revoking one cannot be bypassed through the other). Granted
-      // last, once sanitization, goal inheritance and the pending branch-summary marker are all in
-      // place, so an unrelated agent's first send cannot race any of that setup.
+      // last, once sanitization and goal inheritance are in place, so an unrelated agent's first
+      // send cannot race any of that setup.
       metadata.unrelatedWorkspaceConsent = await this.grantCreationUnrelatedWorkspaceConsent(
         foundProjectPath,
         newWorkspaceId,
@@ -14849,6 +16147,86 @@ export class WorkspaceService
         await this.clearPendingDefaultUnrelatedConsent(forkWorkspaceId);
       }
     }
+  }
+
+  /**
+   * A workspace turn's new workspace with isolation "none" (WorkspaceHost.createSharedCheckout).
+   * Like a side chat, the row persists the owner's checkout path with taskIsolation "none", which
+   * every removal path treats as "never delete this directory", and skips init, which the owner's
+   * checkout already ran. Unlike a side chat it is a persistent workspace with its own history.
+   */
+  async createSharedCheckout(
+    ownerWorkspaceId: string,
+    options: Omit<Parameters<WorkspaceHost["createSharedCheckout"]>[1], "delegatedCreation"> & {
+      delegatedCreation?: CreationSource["delegatedCreation"];
+    }
+  ): Promise<Result<{ metadata: FrontendWorkspaceMetadata }>> {
+    const ownerMetadataResult = await this.aiService.getWorkspaceMetadata(ownerWorkspaceId);
+    if (!ownerMetadataResult.success) {
+      return Err(`Failed to get workspace metadata: ${ownerMetadataResult.error}`);
+    }
+    const ownerMetadata = ownerMetadataResult.data;
+    const owner = this.config.findWorkspace(ownerWorkspaceId);
+    if (owner == null) {
+      return Err(`Workspace not found: ${ownerWorkspaceId}`);
+    }
+
+    const workspaceId = this.config.generateStableId();
+    const projectPath = ownerMetadata.projectPath;
+    this.getOrCreateSession(workspaceId);
+    this.initStateManager.startInit(workspaceId, projectPath);
+    const initLogger = this.createInitLogger(workspaceId);
+    const initAbortController = new AbortController();
+    this.initAbortControllers.set(workspaceId, initAbortController);
+    initLogger.logStep("Sharing the creator's checkout (isolation: none) — skipping init");
+    initLogger.logComplete(0);
+
+    const metadata: FrontendWorkspaceMetadata = {
+      id: workspaceId,
+      // Unique, so the plan path and runtime identity never collide with the owner's.
+      name: `shared-${workspaceId}`,
+      title: options.title,
+      projectName: ownerMetadata.projectName,
+      projectPath,
+      projects: ownerMetadata.projects,
+      createdAt: new Date().toISOString(),
+      runtimeConfig: borrowedCheckoutRuntimeConfig(ownerMetadata.runtimeConfig),
+      namedWorkspacePath: owner.workspacePath,
+      subProjectPath: ownerMetadata.subProjectPath,
+      tags: options.tags,
+      taskIsolation: "none",
+      // The checkout stays on the owner's branch; children of this workspace branch from it.
+      taskTrunkBranch: options.trunkBranch,
+    };
+    try {
+      await this.config.addWorkspace(projectPath, metadata, {
+        refuseTakenName: true,
+        requireActiveParent: { workspaceId: ownerWorkspaceId, workspacePath: owner.workspacePath },
+        // The checkout lender is also the source. A CLI run has no delegated turn handle.
+        delegation: {
+          creatorWorkspaceId: ownerWorkspaceId,
+          ...(options.delegatedCreation
+            ? { delegatedCreation: options.delegatedCreation }
+            : { bornWithoutDelegation: true as const }),
+        },
+        admit: (config) =>
+          assertParentAdmitsChild(config, ownerWorkspaceId, { requireRow: true, role: "creator" }),
+        ...(options.defaultUnrelatedConsent === "caller-finalizes"
+          ? { unrelatedWorkspaceConsentPending: true as const }
+          : {}),
+      });
+    } catch (error) {
+      await this.discardCreationStateAfterRollback(workspaceId, initAbortController, true);
+      return Err(`Failed to create a workspace in the shared checkout: ${getErrorMessage(error)}`);
+    }
+
+    const registered = (await this.config.getAllWorkspaceMetadata()).find(
+      (candidate) => candidate.id === workspaceId
+    );
+    const enrichedMetadata = this.enrichFrontendMetadata(registered ?? metadata);
+    this.getOrCreateSession(workspaceId).emitMetadata(enrichedMetadata);
+    eventSpine.emit("workspace.created", { workspaceId });
+    return Ok({ metadata: enrichedMetadata });
   }
 
   /**
@@ -15019,6 +16397,14 @@ export class WorkspaceService
     }
   }
 
+  private sideChatIdsOf(parentWorkspaceId: string): string[] {
+    return [...this.config.loadConfigOrDefault().projects.values()]
+      .flatMap((project) => project.workspaces)
+      .flatMap((ws) =>
+        ws.sideChatParentWorkspaceId === parentWorkspaceId && ws.id != null ? [ws.id] : []
+      );
+  }
+
   /**
    * Discard the `/side` chats of a workspace. Side chats are ephemeral and share the parent's
    * checkout, so parent removal/archive discards all of them. A failure leaves a hidden row
@@ -15028,12 +16414,7 @@ export class WorkspaceService
     parentWorkspaceId: string,
     taskTreeLockHeld = false
   ): Promise<void> {
-    const sideChatIds = [...this.config.loadConfigOrDefault().projects.values()]
-      .flatMap((project) => project.workspaces)
-      .flatMap((ws) =>
-        ws.sideChatParentWorkspaceId === parentWorkspaceId && ws.id != null ? [ws.id] : []
-      );
-    for (const sideChatId of sideChatIds) {
+    for (const sideChatId of this.sideChatIdsOf(parentWorkspaceId)) {
       const result = await (
         taskTreeLockHeld
           ? this.removeWhileTaskTreeLocked(sideChatId, true)
@@ -15283,7 +16664,8 @@ export class WorkspaceService
         muxMetadata: prepared.data.muxMetadata,
       },
       // Never queue feedback (see above): requireIdle refuses instead of queueing when busy.
-      { requireIdle: true, planReviewFeedback: true }
+      // The user's own send, so it launches its turn with the agent they chose.
+      { requireIdle: true, planReviewFeedback: true, launchesTurn: true }
     );
     if (!sent.success) {
       return Err({
@@ -15926,10 +17308,94 @@ export class WorkspaceService
       return Err({ type: "unknown", raw: SEND_ID_REFUSED_MESSAGE });
     }
     using _inFlightSendIds = this.sendPreflight.trackInFlightSendIds(key, sendIds);
-    return await this.sendMessageWithIds(workspaceId, message, optionsWithoutSendId, {
-      ...internal,
-      sendIdentities,
-    });
+    return await this.sendManualMessage(
+      workspaceId,
+      message,
+      optionsWithoutSendId,
+      internal,
+      sendIdentities
+    );
+  }
+
+  /**
+   * A user's send under the ids sendMessage gave it. A user's answer to the question of a
+   * sub-agent that already reported can change that report, so it runs as a late turn of the
+   * parent when it can (sendQuestionAnswerAsLateTurn); every other send takes the plain path.
+   */
+  private async sendManualMessage(
+    workspaceId: string,
+    message: string,
+    options: SendMessageOptions & { fileParts?: FilePart[] },
+    internal: SendMessageInternalOptions | undefined,
+    sendIdentities: SendIdentity[]
+  ): Promise<Result<SendMessageAccepted | undefined, SendMessageError>> {
+    const lateTurn = (await this.answersReportedTask(workspaceId, options, sendIdentities))
+      ? await this.sendQuestionAnswerAsLateTurn(workspaceId, message, options, sendIdentities)
+      : undefined;
+    return (
+      lateTurn ??
+      (await this.sendMessageWithIds(workspaceId, message, options, {
+        ...internal,
+        sendIdentities,
+      }))
+    );
+  }
+
+  /** Whether a send is a new answer to the question of a sub-agent that already reported. */
+  private async answersReportedTask(
+    workspaceId: string,
+    options: SendMessageOptions,
+    sendIdentities: readonly SendIdentity[]
+  ): Promise<boolean> {
+    if (
+      parseAskUserQuestionAnswerMetadata(options.muxMetadata) == null ||
+      this.agentTaskIntegration?.getAgentTaskStatus(workspaceId) !== "reported"
+    ) {
+      return false;
+    }
+    // A resent answer that history already holds adds nothing: the plain path settles it with no
+    // turn, while a late turn would leave a continuation that no stream ever ends.
+    const sendIds = sendIdentities.map((identity) => identity.id);
+    return (await this.acceptedSendIds(workspaceId, sendIds)).size === 0;
+  }
+
+  /**
+   * Runs the answer as a late turn of the parent (TaskService
+   * reactivateReportedAgentTaskForQuestionAnswer), whose reply reaches the parent the way a
+   * monitor wake's does. The user's own send starts that turn under the turn's correlation, and
+   * its row keeps the answer metadata the question card reads. Undefined when the reactivation
+   * refused before the send ran, so the answer takes the plain path.
+   */
+  private async sendQuestionAnswerAsLateTurn(
+    workspaceId: string,
+    message: string,
+    options: SendMessageOptions & { fileParts?: FilePart[] },
+    sendIdentities: SendIdentity[]
+  ): Promise<Result<SendMessageAccepted | undefined, SendMessageError> | undefined> {
+    let sent: Result<SendMessageAccepted | undefined, SendMessageError> | undefined;
+    await this.agentTaskIntegration?.reactivateReportedAgentTaskForQuestionAnswer(
+      workspaceId,
+      message,
+      async (targetId, prompt, turnOptions, turnInternal) => {
+        const correlation = parseWorkspaceTurnTaskCorrelation(turnOptions.muxMetadata);
+        assert(
+          targetId === workspaceId && correlation != null,
+          "a question answer's late turn must be correlated and target the answered workspace"
+        );
+        sent = await this.sendMessageWithIds(
+          workspaceId,
+          prompt,
+          {
+            ...options,
+            muxMetadata: { ...options.muxMetadata, type: "workspace-turn-task", ...correlation },
+          },
+          // The user's input: a manual send under the ids its client gave it.
+          { ...turnInternal, acceptanceOrigin: "manual", sendIdentities }
+        );
+        return sent;
+      }
+    );
+    return sent;
   }
 
   /**
@@ -16184,11 +17650,11 @@ export class WorkspaceService
       const admissionEpochStale = () =>
         compactionAdmissionStale() ||
         this.contextMutationGate.epoch(workspaceId) !== admissionEpoch;
-      // r41: count this send as in-preflight until it settles so refine
-      // publication refuses to interleave with its pre-admission window
-      // (context mutations instead refuse the send itself via the epoch
-      // probe above). Released on every exit path; admitted sends have set
-      // PREPARING (busy) by the time sendMessage returns.
+      // r41: count this send as in-preflight until it settles: a context
+      // mutation refuses while it is counted (r42), and the epoch probe
+      // above refuses the send when a mutation lands first. Released on
+      // every exit path; admitted sends have set PREPARING (busy) by the
+      // time sendMessage returns.
       using _preflightSend = this.sendPreflight.sends.acquire(workspaceId);
       // Maintenance sends that yield to user input: requireIdle skips and queue-mode
       // heartbeats. Both must yield to a manual send in preflight rather than race it.
@@ -16357,10 +17823,12 @@ export class WorkspaceService
         // Dropping callbacks on a superseded correlation protects the delegated-turn OWNER
         // (its onCanceled settles the owner's handle, which the superseded entry no longer
         // represents).
+        // A CLI send's callbacks settle the sender's receipt, not the delegated owner.
+        const keepCallbacks = preserveCorrelation || internal?.cliReceipt != null;
         return {
           options: preserveCorrelation ? sendOptions : stripWorkspaceTurnCorrelation(sendOptions),
-          onCanceled: preserveCorrelation ? internal?.onCanceled : undefined,
-          onAcceptedPreStreamFailure: preserveCorrelation
+          onCanceled: keepCallbacks ? internal?.onCanceled : undefined,
+          onAcceptedPreStreamFailure: keepCallbacks
             ? internal?.onAcceptedPreStreamFailure
             : undefined,
         };
@@ -16456,15 +17924,12 @@ export class WorkspaceService
           // settles) so a completing goal-scoped follow-up cannot be admitted
           // ahead of the user's intervention while the fallback persists the
           // rejected row and applies goal safety.
+          internal?.assertSubmissionActive?.();
           return await session.sendMessage(message, normalizedOptions, {
-            acceptanceOrigin: internal?.acceptanceOrigin ?? "manual",
-            sendIdentities: internal?.sendIdentities,
+            ...sendProvenance(internal),
             readCompactionAdmission,
-            synthetic: internal?.synthetic,
-            agentInitiated: internal?.agentInitiated,
             goalKind: internal?.goalKind,
             goalId: internal?.goalId,
-            taskTurnKind: internal?.taskTurnKind,
             cancelState: internal?.cancelState,
             cancelSignal: internal?.cancelSignal,
             withdrawAcceptedOnCancel: internal?.withdrawAcceptedOnCancel,
@@ -16484,10 +17949,9 @@ export class WorkspaceService
         return Err(pricingGate.error);
       }
 
-      // Synthetic turns must not replace the user's remembered model and mode.
       // Skill sends persist on session acceptance instead (see mayRouteViaSkill
       // above), after the routing-aware gates validated the send.
-      if (internal?.synthetic !== true && !mayRouteViaSkill) {
+      if (remembersSendSettings(internal) && !mayRouteViaSkill) {
         await this.maybePersistAISettingsFromOptions(workspaceId, normalizedOptions);
       }
 
@@ -16680,22 +18144,17 @@ export class WorkspaceService
         // we must not cancel foreground waits. Use the queue's effective dispatch mode
         // (not incoming options) because MessageQueue makes tool-end sticky.
         const continuationSendState = getContinuationSendState();
+        internal?.assertSubmissionActive?.();
         sessionInvisiblePreflight.release();
         const effectiveQueueDispatchMode = session.queueMessage(
           message,
           continuationSendState.options,
           {
-            acceptanceOrigin: internal?.acceptanceOrigin ?? "manual",
-            sendIdentities: internal?.sendIdentities,
+            ...sendProvenance(internal),
             ...(internal?.resendsHeldInput === true ? { sealed: true } : {}),
             readCompactionAdmission,
-            synthetic: internal?.synthetic,
-            agentInitiated: internal?.agentInitiated,
             authoredAtMs,
             workspaceTurnContinuation: internal?.workspaceTurnContinuation,
-            // A turn-end task prompt (required report) queues behind the live turn; its
-            // provenance must reach the dispatched send.
-            taskTurnKind: internal?.taskTurnKind,
             dedupeKey: internal?.queueDedupeKey,
             promoteAheadOfHiddenTurnEnd: internal?.promoteAheadOfHiddenTurnEnd,
             cancelState: internal?.cancelState,
@@ -16870,9 +18329,9 @@ export class WorkspaceService
       // cancelBeforeAcceptance yield observable as idle, letting follow-up
       // recovery admit an exec turn ahead of the accepted manual send. Refusal
       // paths never fire the callback; the scoped disposal releases on return.
+      internal?.assertSubmissionActive?.();
       const result = await session.sendMessage(message, continuationSendState.options, {
-        acceptanceOrigin: internal?.acceptanceOrigin ?? "manual",
-        sendIdentities: internal?.sendIdentities,
+        ...sendProvenance(internal),
         readCompactionAdmission,
         onTurnAdmissionCommitted: () => sessionInvisiblePreflight.release(),
         onContextWindowRollover: () => {
@@ -16880,11 +18339,8 @@ export class WorkspaceService
           this.forgetPromptCachePrefix(workspaceId);
           admissionEpoch = this.contextMutationGate.epoch(workspaceId);
         },
-        synthetic: internal?.synthetic,
-        agentInitiated: internal?.agentInitiated,
         goalKind: internal?.goalKind,
         goalId: internal?.goalId,
-        taskTurnKind: internal?.taskTurnKind,
         goalContinuation: internal?.goalContinuation,
         startStreamInBackground: internal?.startStreamInBackground,
         cancelState: internal?.cancelState,
@@ -17381,10 +18837,11 @@ export class WorkspaceService
    * when the retirement, or a withdrawn wake's startup abandon marker, is not recorded.
    */
   private async retireStoppedDescendantBashMonitorAttention(workspaceId: string): Promise<boolean> {
+    this.xumToolBridge.revokeWorkspace(workspaceId);
     const withdrawnWakeSend = this.inFlightBashMonitorWakeSendsByOwner.get(workspaceId);
     let recorded = true;
     try {
-      await this.bashMonitorWakeReconciler.consumeCurrent(workspaceId);
+      await this.bashMonitorWakeReconciler.consumeForStop(workspaceId);
     } catch (error: unknown) {
       recorded = false;
       log.warn("Failed to retire a stopped descendant's bash monitor attention", {
@@ -17400,6 +18857,38 @@ export class WorkspaceService
     return recorded;
   }
 
+  /**
+   * Whether an interrupt is the user's Stop (it carries `retireBashMonitorAttention`). A Stop
+   * also ends the `xum tool` bridge of everything this workspace's bash calls started; the
+   * descendants it stops lose theirs in the cascade. Other interrupts keep the bridge.
+   */
+  private beginUserStop(
+    workspaceId: string,
+    options: { retireBashMonitorAttention?: boolean } | undefined
+  ): boolean {
+    const userStop = options?.retireBashMonitorAttention === true;
+    if (userStop) this.xumToolBridge.revokeWorkspace(workspaceId);
+    return userStop;
+  }
+
+  /**
+   * The hard Stop's mark: synchronous in memory, then the row write it returns. Persisted after
+   * the mark, against the persist-first default: a result that lands during the row write already
+   * reads the creator stopped and joins its history quietly, so the order fails closed.
+   * interruptStream returns only once the write settled, and a restart reads the stop back from
+   * the row (Workspace.hardStoppedAt).
+   */
+  private markHardStop(workspaceId: string): Promise<void> | undefined {
+    this.agentTaskIntegration?.markParentWorkspaceInterrupted(workspaceId);
+    return this.agentTaskIntegration?.persistHardStop(workspaceId);
+  }
+
+  /** A hard Stop that did not take: clears the mark, and the row write it returns lifts it. */
+  private undoHardStop(workspaceId: string): Promise<void> | undefined {
+    this.agentTaskIntegration?.resetAutoResumeCount(workspaceId);
+    return this.agentTaskIntegration?.liftHardStop(workspaceId);
+  }
+
   async interruptStream(
     workspaceId: string,
     options?: {
@@ -17411,6 +18900,7 @@ export class WorkspaceService
     }
   ): Promise<Result<void>> {
     let releaseHardStopLatch: (() => void) | undefined;
+    let hardStopStamp: Promise<void> | undefined;
     let finalizeCompactionStop:
       | ((cleanupSucceeded: boolean | Promise<boolean>) => Promise<Result<void>>)
       | undefined;
@@ -17419,7 +18909,7 @@ export class WorkspaceService
       if (!options?.soft) {
         // Mark before attempting the session interrupt to close races where a child
         // could report between stop initiation and descendant cascade termination.
-        this.agentTaskIntegration?.markParentWorkspaceInterrupted(workspaceId);
+        hardStopStamp = this.markHardStop(workspaceId);
         // Latch synchronously at the request boundary, BEFORE the session-interrupt await
         // below: the suppression mark above is level-triggered (a user resume clears it), so
         // a peer send from a still-running descendant entering during that await — or during
@@ -17433,16 +18923,17 @@ export class WorkspaceService
       const session = this.getOrCreateSession(workspaceId);
       // Only a user Stop dismisses owed attention; internal interrupts (goal promotion, archive,
       // ACP disconnect, send-now) must not lose monitor output. Start retiring before the abort:
-      // consumeCurrent withdraws an in-flight dispatch synchronously and reserves the reconciler
+      // consumeForStop withdraws an in-flight dispatch synchronously and reserves the reconciler
       // lock ahead of the reconcile this abort's idle transition triggers, so the abort itself
       // never waits behind acceptance I/O. The durable consumption commits only once the stop
       // succeeded: a failed stop leaves the agent running, so its output stays owed. Monitors stay
-      // armed for new output. Retirement I/O that fails keeps the frontier owed in memory (the
-      // reconciler retries it before any dispatch, as does the next Stop) but fails this Stop
-      // below: that obligation is not durable, so a restart before the retry could wake the agent
-      // on the dismissed output. Never behind the history lock (a wake admission holds it across
-      // stream construction).
-      const retiring = options?.retireBashMonitorAttention === true;
+      // armed for new output, but the exit wakes of processes running at the Stop end for good:
+      // they were the attention of the turn the user stopped. Retirement I/O that fails keeps the
+      // frontier owed in memory (the reconciler retries it before any dispatch, as does the next
+      // Stop) but fails this Stop below: that obligation is not durable, so a restart before the
+      // retry could wake the agent on the dismissed output. Never behind the history lock (a wake
+      // admission holds it across stream construction).
+      const retiring = this.beginUserStop(workspaceId, options);
       const withdrawnWakeSend = retiring
         ? this.inFlightBashMonitorWakeSendsByOwner.get(workspaceId)
         : undefined;
@@ -17455,7 +18946,7 @@ export class WorkspaceService
       if (!retiring) retirementSettled.resolve();
       const retirement = retiring
         ? this.bashMonitorWakeReconciler
-            .consumeCurrent(
+            .consumeForStop(
               workspaceId,
               () => stopSettled,
               () => retirementSettled.resolve()
@@ -17539,13 +19030,16 @@ export class WorkspaceService
           try {
             const interruptedTaskIds = await (retiring
               ? this.agentTaskIntegration?.terminateAllDescendantAgentTasks(workspaceId, {
+                  quietStoppedOwners: true,
                   retireBashMonitorAttention: (taskId) => {
                     descendantRetirements.push(
                       this.retireStoppedDescendantBashMonitorAttention(taskId)
                     );
                   },
                 })
-              : this.agentTaskIntegration?.terminateAllDescendantAgentTasks(workspaceId));
+              : this.agentTaskIntegration?.terminateAllDescendantAgentTasks(workspaceId, {
+                  quietStoppedOwners: true,
+                }));
             if (interruptedTaskIds && interruptedTaskIds.length > 0) {
               log.debug("Cascade-interrupted descendant tasks on interrupt", {
                 workspaceId,
@@ -17624,7 +19118,7 @@ export class WorkspaceService
         }
         // Interrupt failed, so clear hard-interrupt suppression we set above.
         if (!options?.soft) {
-          this.agentTaskIntegration?.resetAutoResumeCount(workspaceId);
+          hardStopStamp = this.undoHardStop(workspaceId);
         }
         log.error("Failed to stop stream:", stopResult.error);
         return Err(stopResult.error);
@@ -17650,7 +19144,7 @@ export class WorkspaceService
     } catch (error) {
       if (!options?.soft) {
         // Keep suppression state consistent if interrupt setup/stop throws.
-        this.agentTaskIntegration?.resetAutoResumeCount(workspaceId);
+        hardStopStamp = this.undoHardStop(workspaceId);
       }
       const errorMessage = getErrorMessage(error);
       log.error("Unexpected error in interruptStream handler:", error);
@@ -17659,6 +19153,7 @@ export class WorkspaceService
       // Every early return/throw abandons V2 qualification while still joining the exact Stop.
       await finalizeCompactionStop?.(false);
       releaseHardStopLatch?.();
+      await hardStopStamp;
     }
   }
 
@@ -17816,14 +19311,14 @@ export class WorkspaceService
 
   clearQueue(
     workspaceId: string,
-    options?: { cancelReason?: string; preserveUserInput?: boolean }
+    options?: { cancelReason?: string; preserveUserInput?: boolean; composerOnly?: boolean }
   ): Result<void> {
     try {
       const session = this.sessions.get(workspaceId.trim());
       // Stop cascades revoke execution, not the user's input: queued manual sends are handed back
       // (held input + composer restore, as the workspace's own Stop does) instead of discarded.
       if (options?.preserveUserInput === true) session?.restoreQueueToInput();
-      else session?.clearQueue(options?.cancelReason);
+      else session?.clearQueue(options?.cancelReason, options?.composerOnly);
       return Ok(undefined);
     } catch (error) {
       const errorMessage = getErrorMessage(error);
@@ -17874,6 +19369,9 @@ export class WorkspaceService
       const result = await this.sendMessage(workspaceId, claim.send.message, claim.send.options, {
         ...(identities != null && identities.length > 0 ? { sendIdentities: identities } : {}),
         resendsHeldInput: true,
+        // The user re-sends it as a new manual send with the agent it names: a launch
+        // (launchToolPolicy.ts), so the automatic sends after it run within that agent's tools.
+        launchesTurn: true,
       });
       if (!result.success) return result;
       session.removeHeldInput(heldInputId);
@@ -18138,6 +19636,14 @@ export class WorkspaceService
 
   getActiveTurnGeneration(workspaceId: string): symbol | undefined {
     return this.sessions.get(workspaceId.trim())?.getActiveTurnGeneration();
+  }
+
+  getContextMutationEpoch(workspaceId: string): number {
+    return this.contextMutationGate.epoch(workspaceId);
+  }
+
+  isContextMutating(workspaceId: string): boolean {
+    return this.contextMutationGate.isMutating(workspaceId);
   }
 
   onWorkspaceTurnSettled(
@@ -18541,17 +20047,17 @@ export class WorkspaceService
   }
 
   /**
-   * Full-clear precondition, run under the admission guard and refine lock: refuse while a
+   * Full-clear precondition, run under the admission guard: refuse while a
    * turn is active, and discard any pending auto-retry so it cannot replay the cleared context.
    */
   private async settleTurnWorkBeforeFullClear(
     workspaceId: string,
     session: AgentSession | undefined
   ): Promise<Result<void>> {
-    // Recheck under the guard + lock: the admission block refuses ordinary
-    // turn starts during truncateHistory's earlier awaits (scope preflight,
-    // refine drain and lock), but in-turn compaction retries bypass admission
-    // gating when they cross a transient idle gap.
+    // Recheck under the guard: the admission block refuses ordinary turn
+    // starts during truncateHistory's earlier awaits (scope preflight), but
+    // in-turn compaction retries bypass admission gating when they cross a
+    // transient idle gap.
     if (session?.hasActiveOrPendingTurnWork() || this.aiService.isStreaming(workspaceId)) {
       return Err(
         "Cannot truncate history while a turn is active. Press Esc to stop the stream first."
@@ -18573,7 +20079,7 @@ export class WorkspaceService
 
   /**
    * After a full clear: require goal acknowledgment and durably discard the context derived
-   * from the cleared transcript (file state, post-compaction carryover, sandbox kernel state).
+   * from the cleared transcript (file state, post-compaction carryover, saved bash outputs).
    */
   private async discardContextStateAfterFullClear(workspaceId: string): Promise<Result<void>> {
     // A full chat clear removes the context the goal loop was using; require
@@ -18597,26 +20103,20 @@ export class WorkspaceService
           `be re-injected after a restart; retry once the session storage is writable.`
       );
     }
-    // The persistent RLM sandbox holds context DERIVED from the cleared
-    // transcript (vars populated by code execution), and its latest durable
-    // snapshot would restore it after a restart — later turns could read
-    // data from the supposedly cleared context through the kernel. Same
-    // durable invalidation + partial-failure posture as resetContext.
+    // Saved bash outputs hold context DERIVED from the cleared transcript,
+    // and the agent sandbox opens them to later calls. Same partial-failure
+    // posture as resetContext.
     try {
-      await sandboxHostService.discardScope(
-        workspaceId,
-        path.join(this.config.sessionsDir, workspaceId)
-      );
+      await discardDerivedContextState(path.join(this.config.sessionsDir, workspaceId));
     } catch (error) {
       log.error(
-        `Failed to durably invalidate sandbox state for ${workspaceId} after history clear; ` +
-          `the sandbox kernel stays unavailable until invalidation succeeds`,
+        `Failed to delete saved bash outputs for ${workspaceId} after history clear`,
         error
       );
       return Err(
-        `History was cleared, but the sandbox kernel state could not be durably invalidated ` +
-          `(${getErrorMessage(error)}). The sandbox stays unavailable and cleared variables ` +
-          `may reappear after a restart; retry once the session storage is writable.`
+        `History was cleared, but the saved bash outputs could not be deleted ` +
+          `(${getErrorMessage(error)}). Later commands may still read output from the cleared ` +
+          `context; retry once the session storage is writable.`
       );
     }
     return Ok(undefined);
@@ -18645,25 +20145,6 @@ export class WorkspaceService
     const isFullClear = truncationScope === "all";
     const session = this.sessions.get(workspaceId);
 
-    // A full clear discards the transcript a streaming refine pass may be
-    // distilling — and unlike a reset it appends NO boundary marker, so the
-    // pass's boundary identity stays null-to-null; only its segment-anchor
-    // recheck (first-row identity) catches the mutation. Drain the pass and
-    // hold the shared refine lock across the truncation so the recheck and
-    // this mutation cannot interleave (see acquireRefineSerializationLock).
-    let refineLock: AsyncDisposable | null = null;
-    if (isFullClear) {
-      await this.refinePassCanceller?.cancelInFlightRefinePass(workspaceId);
-      const refineLockResult = await this.acquireRefineSerializationLock(
-        workspaceId,
-        "clear history"
-      );
-      if (!refineLockResult.success) {
-        return Err(refineLockResult.error);
-      }
-      refineLock = refineLockResult.data;
-    }
-    await using _refineLock = refineLock;
     if (isFullClear) {
       const ready = await this.settleTurnWorkBeforeFullClear(workspaceId, session);
       if (!ready.success) {
@@ -18744,21 +20225,6 @@ export class WorkspaceService
       this.contextMutationGate.advanceContextMutationEpoch(workspaceId);
       this.emit("history-reset", { workspaceId });
     }
-    // r43: a fork's settled branch-summary registration stays consumable
-    // until the first send; its row was just deleted, so drop the
-    // registration too or the next send would re-emit the discarded summary
-    // into the live transcript (resurfacing pre-clear content that is absent
-    // from history after reload). Only AFTER the truncation commits (r44): a
-    // failed clear keeps the row in history, and dropping the registration
-    // first would leave that never-emitted row with nothing to emit it —
-    // hidden assistant context the user cannot see until a reload. Late
-    // in-flight writer appends stay safe either way via the compare-and-
-    // append tail guard, and the admission guard blocks consuming sends for
-    // this whole window.
-    if (isFullClear) {
-      await clearPendingBranchSummary(workspaceId);
-    }
-
     // The first rows of the prompt changed (or all of it went): the old prefix is stale.
     this.forgetPromptCachePrefix(workspaceId);
     const deletedSequences = truncateResult.data;
@@ -18789,9 +20255,8 @@ export class WorkspaceService
     }
     // Admission guard (r40): rejects duplicate mutations and new sends at the
     // door, blocks turn admission inside the session, and verifies idleness —
-    // held across the refine drain/lock awaits below so a send admitted
-    // mid-reset cannot snapshot the pre-reset transcript and stream across
-    // the boundary.
+    // held across the awaits below so a send admitted mid-reset cannot
+    // snapshot the pre-reset transcript and stream across the boundary.
     const guardResult = this.contextMutationGate.acquireContextMutationAdmissionGuard(
       workspaceId,
       "reset context"
@@ -18809,37 +20274,6 @@ export class WorkspaceService
         );
       }
 
-      // A refine pass distills the PRE-reset transcript. Letting it stream on
-      // and publish AFTER the boundary lands would make its proposal the
-      // newest hashed row of the post-reset segment — approvable edits
-      // derived from the very context this reset discards. Cancel and drain
-      // it first (never rejects): a pass already in its write section
-      // finishes before the boundary is appended, leaving its proposal
-      // pre-boundary where the approval-hash scan refuses it.
-      await this.refinePassCanceller?.cancelInFlightRefinePass(workspaceId);
-      // The one-shot drain cannot exclude a pass admitted right after it, so
-      // the rest of the reset runs under the SAME per-workspace lockfile the
-      // refine staging/apply write sections hold. That forces an ordering: a
-      // pass that wins the lock publishes BEFORE the boundary lands (its
-      // proposal stays pre-boundary, refused by the approval-hash scan), and
-      // a pass that loses rechecks the boundary/anchor identity after
-      // release and fails closed. The drain stays BEFORE acquisition —
-      // draining while holding the lock would deadlock against a pass
-      // waiting for it.
-      const refineLockResult = await this.acquireRefineSerializationLock(workspaceId, "reset");
-      if (!refineLockResult.success) {
-        return Err(refineLockResult.error);
-      }
-      await using _refineLock = refineLockResult.data;
-
-      // Recheck under the guard + lock: the admission block refuses ordinary
-      // turn starts during the awaits above, but in-turn compaction retries
-      // bypass admission gating when they cross a transient idle gap.
-      if (session?.hasActiveOrPendingTurnWork() || this.aiService.isStreaming(workspaceId)) {
-        return Err(
-          "Cannot reset context while a turn is active. Press Esc to stop the stream first."
-        );
-      }
       // r41: a retry scheduled before this reset would commit the pre-reset
       // partial past the boundary and replay the discarded context after the
       // guard releases — cancel it and drop the partial durably first.
@@ -18871,15 +20305,12 @@ export class WorkspaceService
           );
         }
         try {
-          await sandboxHostService.discardScope(
-            workspaceId,
-            path.join(this.config.sessionsDir, workspaceId)
-          );
+          await discardDerivedContextState(path.join(this.config.sessionsDir, workspaceId));
         } catch (error) {
           return Err(
-            `Nothing to reset, but the sandbox kernel state could not be durably invalidated ` +
-              `(${getErrorMessage(error)}). The sandbox stays unavailable and cleared variables ` +
-              `may reappear after a restart; retry once the session storage is writable.`
+            `Nothing to reset, but the saved bash outputs could not be deleted ` +
+              `(${getErrorMessage(error)}). Later commands may still read output from the ` +
+              `cleared context; retry once the session storage is writable.`
           );
         }
         return Ok("noop");
@@ -18905,17 +20336,6 @@ export class WorkspaceService
       // context).
       this.contextMutationGate.advanceContextMutationEpoch(workspaceId);
       this.forgetPromptCachePrefix(workspaceId);
-      // r43: drop any settled-but-unconsumed branch-summary registration —
-      // its row now sits behind the new boundary, and the next send would
-      // otherwise re-emit that pre-reset summary into the live transcript.
-      // Only AFTER the boundary append commits (r44): a reset failing before
-      // the boundary lands keeps the row in the active context, and dropping
-      // the registration first would leave that never-emitted row invisible
-      // to the user until a reload while the provider still sees it. The
-      // later cleanup steps may still Err, but the discard itself is durable
-      // by this point, so the registration goes regardless.
-      await clearPendingBranchSummary(workspaceId);
-
       session?.clearUsageState();
 
       const typedBoundaryMessage = { ...boundaryMessage, type: "message" as const };
@@ -18956,12 +20376,6 @@ export class WorkspaceService
     options?: {
       mode?: "destructive" | "append-compaction-boundary" | null;
       deletePlanFile?: boolean;
-      /**
-       * append-compaction-boundary only: the boundary is appended only while this returns true,
-       * checked under the history write lock right before the append (see
-       * HistoryService.appendToHistoryIf for the contract). A refusal returns Err.
-       */
-      admitsAppend?: () => boolean;
     }
   ): Promise<Result<void>> {
     // Perf harness replay mode (XUM_REPLAY_TAPES): see truncateHistory. Checked first: compaction
@@ -18999,9 +20413,9 @@ export class WorkspaceService
     // Support both new enum ("user"|"idle") and legacy boolean (true)
     const isCompaction = !!summaryMessage.metadata?.compacted;
     // Non-compaction replaces hold the admission guard (r40): the destructive
-    // path awaits the refine drain/lock below, and a send admitted during
-    // those awaits could snapshot the pre-replace transcript and stream
-    // across the mutation. Compaction replaces preserve context and run
+    // path awaits before it commits, and a send admitted during those awaits
+    // could snapshot the pre-replace transcript and stream across the
+    // mutation. Compaction replaces preserve context and run
     // inside an active turn, so they stay unguarded.
     let admissionGuard: Disposable | null = null;
     if (!isCompaction) {
@@ -19091,36 +20505,6 @@ export class WorkspaceService
           `replaceHistory received unsupported replace mode: ${String(replaceMode)}`
         );
 
-        // Same context-discard boundary as a full clear: drain + serialize
-        // with refine so a mid-pass proposal cannot publish into the
-        // replaced history (compaction replaces are exempt — they preserve
-        // context and the compaction boundary flips the recheck identity).
-        let refineLock: AsyncDisposable | null = null;
-        if (!isCompaction) {
-          await this.refinePassCanceller?.cancelInFlightRefinePass(workspaceId);
-          const refineLockResult = await this.acquireRefineSerializationLock(
-            workspaceId,
-            "replace history"
-          );
-          if (!refineLockResult.success) {
-            return Err(refineLockResult.error);
-          }
-          refineLock = refineLockResult.data;
-        }
-        await using _refineLock = refineLock;
-        // Recheck under the guard + lock: the admission block refuses
-        // ordinary turn starts during the awaits above, but in-turn
-        // compaction retries bypass admission gating when they cross a
-        // transient idle gap.
-        if (
-          !isCompaction &&
-          (this.sessions.get(workspaceId)?.hasActiveOrPendingTurnWork() ||
-            this.aiService.isStreaming(workspaceId))
-        ) {
-          return Err(
-            "Cannot replace history while a turn is active. Press Esc to stop the stream first."
-          );
-        }
         // r41: same retry hygiene as full clear — a pending retry would
         // replay the replaced context after the guard releases.
         const replaceSession = this.sessions.get(workspaceId);
@@ -19172,10 +20556,6 @@ export class WorkspaceService
           // entered before it (see ContextMutationGate.contextMutationEpochs).
           this.contextMutationGate.advanceContextMutationEpoch(workspaceId);
           this.emit("history-reset", { workspaceId });
-          // r43: same branch-summary hygiene as full clear, and same r44
-          // ordering — drop the registration only after the clear commits
-          // (see truncateHistory).
-          await clearPendingBranchSummary(workspaceId);
           // A destructive non-compaction replace (e.g. "start here") begins a
           // new context segment: discard pre-boundary post-compaction
           // carryover like resetContext does, durable-or-fail for the same
@@ -19192,26 +20572,20 @@ export class WorkspaceService
             );
           }
           // Same boundary as the full-clear path above: a destructive
-          // non-compaction replace discards the transcript, so kernel vars
-          // derived from it must not stay readable (or restorable from the
-          // durable snapshot) afterwards. Compaction replaces instead KEEP
-          // sandbox state — surviving compaction is the kernel's purpose.
+          // non-compaction replace discards the transcript, so outputs saved
+          // from it must not stay readable afterwards.
           try {
-            await sandboxHostService.discardScope(
-              workspaceId,
-              path.join(this.config.sessionsDir, workspaceId)
-            );
+            await discardDerivedContextState(path.join(this.config.sessionsDir, workspaceId));
           } catch (error) {
             log.error(
-              `Failed to durably invalidate sandbox state for ${workspaceId} after destructive ` +
-                `history replace; the sandbox kernel stays unavailable until invalidation succeeds`,
+              `Failed to delete saved bash outputs for ${workspaceId} after destructive ` +
+                `history replace`,
               error
             );
             return Err(
-              `History was replaced, but the sandbox kernel state could not be durably ` +
-                `invalidated (${getErrorMessage(error)}). The sandbox stays unavailable and ` +
-                `cleared variables may reappear after a restart; retry once the session storage ` +
-                `is writable.`
+              `History was replaced, but the saved bash outputs could not be deleted ` +
+                `(${getErrorMessage(error)}). Later commands may still read output from the ` +
+                `cleared context; retry once the session storage is writable.`
             );
           }
         }
@@ -19230,20 +20604,9 @@ export class WorkspaceService
         }
       }
 
-      const admitsAppend = options?.admitsAppend;
-      assert(
-        admitsAppend == null || replaceMode === "append-compaction-boundary",
-        "replaceHistory: admitsAppend applies to append-compaction-boundary mode only"
-      );
-      const appendResult =
-        admitsAppend != null
-          ? await this.historyService.appendToHistoryIf(workspaceId, messageToAppend, admitsAppend)
-          : await this.historyService.appendToHistory(workspaceId, messageToAppend);
+      const appendResult = await this.historyService.appendToHistory(workspaceId, messageToAppend);
       if (!appendResult.success) {
         return Err(`Failed to append summary message: ${appendResult.error}`);
-      }
-      if (appendResult.data === "refused") {
-        return Err("History append refused: its precondition no longer holds.");
       }
 
       this.forgetPromptCachePrefix(workspaceId);
@@ -19612,7 +20975,7 @@ export class WorkspaceService
         Array.from(
           workspaceIds,
           async (workspaceId): Promise<readonly [string, WorkspaceActivitySnapshot] | null> => {
-            const snapshot = snapshots.get(workspaceId) ?? null;
+            const snapshot = mergePendingQuestion(workspaceId, snapshots.get(workspaceId) ?? null);
             // Nonzero-observation signal, NOT cache presence: the probe below
             // installs an empty cache for every scoped id, which would turn
             // every idle config-known workspace into a fabricated recency:0
@@ -19627,8 +20990,8 @@ export class WorkspaceService
             const activeWorkflowRunIds =
               await this.workflowRuns.getActiveWorkflowRunIds(workspaceId);
             const activeWorkflowRunCount = activeWorkflowRunIds.size;
-            const activeBashMonitorCount = this.getActiveBashMonitorCount(workspaceId);
-            if (activeBashMonitorCount > 0) {
+            const bashWakeCounts = this.getBashWakeCounts(workspaceId);
+            if (hasBashWakes(bashWakeCounts)) {
               // A list-delivered non-zero count is a renderer-visible observation too:
               // remember it so the eventual stop always yields a tombstone entry.
               this.bashMonitorActivity.markSeen(workspaceId);
@@ -19639,7 +21002,7 @@ export class WorkspaceService
               snapshot == null &&
               activeWorkflowRunCount === 0 &&
               !hadWorkflowActivity &&
-              activeBashMonitorCount === 0 &&
+              !hasBashWakes(bashWakeCounts) &&
               !hadBashMonitorActivityCache
             ) {
               return null;
@@ -19652,13 +21015,12 @@ export class WorkspaceService
               // still-pre-stream persisted goal. Without this, a reconnect/reload
               // during a mid-stream goal set would seed the UI with the stale
               // goal until the next live emit or goal read.
-              mergeActiveCount(
+              mergeBashWakeCounts(
                 mergeActiveWorkflowRuns(
                   this.overlayPendingGoal(workspaceId, snapshot),
                   activeWorkflowRunIds
                 ),
-                "activeBashMonitorCount",
-                activeBashMonitorCount
+                bashWakeCounts
               ),
             ] as const;
           }
@@ -20285,13 +21647,13 @@ export class WorkspaceService
               // never removal proof, so no cache eviction.
               (lateSnapshot == null &&
                 activeWorkflowRunIds.size === 0 &&
-                this.getActiveBashMonitorCount(workspaceId) === 0) ||
+                !hasBashWakes(this.getBashWakeCounts(workspaceId))) ||
               this.extensionMetadata.isWorkspaceDeleted(workspaceId)
             ) {
               continue;
             }
             // Same overlay path emitWorkspaceActivity uses.
-            const merged = this.mergeCurrentActiveBashMonitorCount(
+            const merged = this.mergeCurrentBashWakeCounts(
               workspaceId,
               mergeActiveWorkflowRuns(
                 this.overlayPendingGoal(workspaceId, lateSnapshot),
@@ -20327,7 +21689,7 @@ export class WorkspaceService
         ) {
           continue;
         }
-        const merged = this.mergeCurrentActiveBashMonitorCount(
+        const merged = this.mergeCurrentBashWakeCounts(
           workspaceId,
           mergeActiveWorkflowRuns(
             this.overlayPendingGoal(workspaceId, snapshots.get(workspaceId) ?? null),
@@ -20399,6 +21761,37 @@ export class WorkspaceService
     }
 
     return found;
+  }
+
+  /**
+   * getHistoryLoadMore with the side-log records of the page's bash-only rows, so the bash cards
+   * an older page loads show the files their `xum tool attach_file` calls attached. A page with no
+   * bash-only row reads
+   * no side log; an unreadable side log gives the page without records.
+   */
+  async getHistoryLoadMoreWithBridgeCalls(
+    workspaceId: string,
+    cursor: WorkspaceHistoryLoadMoreCursor | null | undefined,
+    options?: { windowed?: boolean }
+  ): Promise<WorkspaceHistoryLoadMoreResult> {
+    const page = await this.getHistoryLoadMore(workspaceId, cursor, options);
+    const bashOnlyRows = new Set(
+      page.messages.flatMap((row) =>
+        row.type === "message" && row.metadata?.toolMode === "bashOnly" ? [row.id] : []
+      )
+    );
+    if (bashOnlyRows.size === 0) return page;
+    const records = await readBridgeCalls(path.join(this.config.sessionsDir, workspaceId)).catch(
+      (error: unknown) => {
+        log.warn("workspace.history.loadMore: could not read the xum tool side log", {
+          workspaceId,
+          error: getErrorMessage(error),
+        });
+        return [];
+      }
+    );
+    const bridgeCalls = records.filter((record) => bashOnlyRows.has(record.messageId));
+    return bridgeCalls.length === 0 ? page : { ...page, bridgeCalls };
   }
 
   async getHistoryLoadMore(
@@ -21063,6 +22456,10 @@ export class WorkspaceService
       return Err(`Process ${processId} does not belong to workspace ${workspaceId}`);
     }
 
+    // The banner's Terminate is the user's per-call stop: it ends that call's bridge token too.
+    this.xumToolBridge.revokeProcess(workspaceId, processId);
+    // Xum restarts a killed watcher run, so stopping it ends its watcher (which kills the run).
+    if ((await endWatcherOfRun(this.durableWatchers, proc)) != null) return Ok(undefined);
     const result = await this.backgroundProcessManager.terminate(processId, {
       monitorDisposition: "discard",
     });
@@ -21178,6 +22575,27 @@ export class WorkspaceService
   }
 
   /**
+   * Send options for a turn that continues a background job's work: the saved selection, or the
+   * selection of the one-shot turn that started the job (findOneShotJobTurnSelection).
+   */
+  private async getJobContinuationSendOptions(
+    workspaceId: string,
+    jobStartedAtMs: number | undefined
+  ): Promise<SendMessageOptions | null> {
+    const saved = await this.getWorkflowContinuationSendOptions(workspaceId);
+    if (saved == null || jobStartedAtMs == null) return saved;
+    const oneShot = await findOneShotJobTurnSelection(
+      this.historyService,
+      workspaceId,
+      jobStartedAtMs,
+      saved.agentId
+    );
+    if (oneShot == null) return saved;
+    // The wake's row keeps the one-shot mark, so a job the wake itself starts continues on it.
+    return { agentId: saved.agentId, ...oneShot, skipAiSettingsPersistence: true };
+  }
+
+  /**
    * Send options for continuing a STILL-OPEN delegated workspace turn. The delegated
    * prompt's persisted retrySendOptions carry the turn's own settings — including
    * per-turn overrides (agentId, model, strictAgentResolution) that are deliberately NOT
@@ -21187,8 +22605,12 @@ export class WorkspaceService
    * (inheritOpenWorkspaceTurnMetadata): only a correlated assistant cut with
    * finishReason "tool-calls" leaves the turn open. Once a terminal assistant
    * response closed the turn (or any other user send took over the conversation),
-   * a late monitor match is a NEW synthetic turn and resolves from the target's
-   * persisted defaults instead of resurrecting stale per-turn overrides.
+   * this returns null and a late monitor match is a NEW synthetic turn
+   * (getJobContinuationSendOptions): its agent comes from the target's saved
+   * selection, so a closed turn's agent override and strictAgentResolution never come
+   * back, while its model, thinking level, reasoning mode and speed follow the turn
+   * that started the job, this delegated turn included, unless a later send saved a
+   * selection.
    *
    * Carrier rows for the open turn's options, newest first: the correlated
    * workspace-turn user row itself, and this mechanism's own wake continuations
@@ -21810,40 +23232,64 @@ export class WorkspaceService
       agentId: heartbeatRequest.sendOptions.agentId,
     });
 
-    switch (heartbeatRequest.contextMode) {
-      case "normal":
-        await this.dispatchHeartbeatMessage(workspaceId, heartbeatRequest);
-        return;
+    if (heartbeatRequest.contextMode === "normal") {
+      await this.dispatchHeartbeatMessage(workspaceId, heartbeatRequest);
+      return;
+    }
+    await this.dispatchWithContextMode(workspaceId, heartbeatRequest.contextMode, {
+      label: "heartbeat",
+      followUp: heartbeatRequest.followUp,
+      resetBoundaryText: HEARTBEAT_RESET_BOUNDARY_MESSAGE,
+      compactingStatus: { emoji: "💓", message: "Compacting before heartbeat..." },
+      // The compaction or the reset boundary is the heartbeat's work: refuse it once the
+      // heartbeat is off. A compaction's follow-up turn is re-checked at its own dispatch.
+      admissionStale: heartbeatRequest.firingStale,
+      onAccepted: heartbeatRequest.onAccepted,
+    });
+  }
+
+  /**
+   * Sends a follow-up after shrinking the context: "compact" summarizes the history first,
+   * "reset" appends a boundary the model sees as the start of the context. Shared by
+   * heartbeats and durable watcher wakes; both refuse a busy workspace and never queue.
+   */
+  private async dispatchWithContextMode(
+    workspaceId: string,
+    mode: Exclude<HeartbeatContextMode, "normal">,
+    dispatch: ContextModeDispatch
+  ): Promise<void> {
+    switch (mode) {
       case "compact":
-        await this.dispatchHeartbeatCompactionRequest(workspaceId, heartbeatRequest);
+        await this.dispatchCompactionBeforeFollowUp(workspaceId, dispatch);
         return;
       case "reset": {
+        const session = this.getOrCreateSession(workspaceId);
         const appendResult = await session.appendHeartbeatContextResetBoundary({
-          boundaryText: HEARTBEAT_RESET_BOUNDARY_MESSAGE,
-          pendingFollowUp: heartbeatRequest.followUp,
+          boundaryText: dispatch.resetBoundaryText,
+          pendingFollowUp: dispatch.followUp,
           // Re-checked across the append's awaits, up to the boundary's publication.
-          heartbeatOff: heartbeatRequest.firingStale,
+          heartbeatOff: dispatch.admissionStale,
         });
         if (!appendResult.success) {
-          throw new Error(`Failed to execute heartbeat: ${appendResult.error}`);
+          throw new Error(`Failed to execute ${dispatch.label}: ${appendResult.error}`);
         }
-        // The published boundary is this heartbeat's first effect.
-        heartbeatRequest.onAccepted();
+        // The published boundary is the send's first effect.
+        await dispatch.onAccepted();
 
         const dispatched = await session.dispatchPendingCompactionFollowUpIfNeeded(
           appendResult.data.summaryMessageId
         );
         if (!dispatched) {
-          log.info("Skipped heartbeat follow-up after reset boundary", {
+          log.info(`Skipped ${dispatch.label} follow-up after reset boundary`, {
             workspaceId,
-            contextMode: heartbeatRequest.contextMode,
+            contextMode: mode,
           });
         }
         return;
       }
       default: {
-        const exhaustiveContextMode: never = heartbeatRequest.contextMode;
-        throw new Error(`Unhandled heartbeat context mode: ${String(exhaustiveContextMode)}`);
+        const exhaustiveContextMode: never = mode;
+        throw new Error(`Unhandled context mode: ${String(exhaustiveContextMode)}`);
       }
     }
   }
@@ -22020,9 +23466,9 @@ export class WorkspaceService
     }
   }
 
-  private async dispatchHeartbeatCompactionRequest(
+  private async dispatchCompactionBeforeFollowUp(
     workspaceId: string,
-    heartbeatRequest: HeartbeatExecutionRequest
+    dispatch: ContextModeDispatch
   ): Promise<void> {
     const compactionSendOptions = await this.buildIdleCompactionSendOptions(workspaceId);
     const compactionMuxMetadata: MuxMessageMetadata = {
@@ -22031,16 +23477,16 @@ export class WorkspaceService
       commandPrefix: "/compact",
       parsed: {
         model: compactionSendOptions.model,
-        followUpContent: heartbeatRequest.followUp,
+        followUpContent: dispatch.followUp,
       },
       requestedModel: compactionSendOptions.model,
       source: "idle-compaction",
-      displayStatus: { emoji: "💓", message: "Compacting before heartbeat..." },
+      displayStatus: dispatch.compactingStatus,
     };
 
     const sendResult = await this.sendMessage(
       workspaceId,
-      buildCompactionMessageText({ followUpContent: heartbeatRequest.followUp }),
+      buildCompactionMessageText({ followUpContent: dispatch.followUp }),
       {
         ...compactionSendOptions,
         muxMetadata: compactionMuxMetadata,
@@ -22050,16 +23496,14 @@ export class WorkspaceService
         skipAutoResumeReset: true,
         synthetic: true,
         requireIdle: true,
-        // The compaction itself is the heartbeat's work: refuse it once the heartbeat is off.
-        // Its follow-up heartbeat turn is re-checked at its own dispatch (AgentSession).
-        admissionStale: heartbeatRequest.firingStale,
-        onAccepted: heartbeatRequest.onAccepted,
+        admissionStale: dispatch.admissionStale,
+        onAccepted: dispatch.onAccepted,
       }
     );
 
     if (!sendResult.success) {
       throw new Error(
-        `Failed to execute heartbeat: ${this.formatSendMessageError(sendResult.error)}`
+        `Failed to execute ${dispatch.label}: ${this.formatSendMessageError(sendResult.error)}`
       );
     }
   }
@@ -22081,11 +23525,17 @@ export class WorkspaceService
    * interactions): the workspace's selected agent and its resolved model, without persisting AI
    * settings. Same resolution as heartbeats.
    */
-  async getDefaultSendOptions(workspaceId: string): Promise<SendMessageOptions> {
-    return (await this.buildHeartbeatSendOptions(workspaceId)).sendOptions;
+  async getDefaultSendOptions(
+    workspaceId: string,
+    defaults?: { agentId?: string; defaultModel?: string }
+  ): Promise<SendMessageOptions> {
+    return (await this.buildHeartbeatSendOptions(workspaceId, defaults)).sendOptions;
   }
 
-  private async buildHeartbeatSendOptions(workspaceId: string): Promise<{
+  private async buildHeartbeatSendOptions(
+    workspaceId: string,
+    defaults?: { agentId?: string; defaultModel?: string }
+  ): Promise<{
     sendOptions: SendMessageOptions;
     heartbeatMessage: string | undefined;
     contextMode: HeartbeatContextMode;
@@ -22095,20 +23545,15 @@ export class WorkspaceService
     const config = this.config.loadConfigOrDefault();
     const workspaceMatch = this.config.findWorkspace(workspaceId);
 
-    const workspaceEntry = workspaceMatch
-      ? (() => {
-          const project = config.projects.get(workspaceMatch.projectPath);
-          return (
-            project?.workspaces.find((workspace) => workspace.id === workspaceId) ??
-            project?.workspaces.find((workspace) => workspace.path === workspaceMatch.workspacePath)
-          );
-        })()
-      : undefined;
+    const workspaceEntry = findWorkspaceByIdOrPath(config, workspaceId, workspaceMatch);
 
     const activity = await this.extensionMetadata.getSnapshot(workspaceId);
 
-    const rawAgentId = workspaceEntry?.agentId;
-    const agentId = normalizeAgentId(rawAgentId, WORKSPACE_DEFAULTS.agentId);
+    const { agentId: requestedAgent, defaultModel } = defaults ?? {};
+    const agentId = normalizeAgentId(
+      requestedAgent ?? workspaceEntry?.agentId,
+      WORKSPACE_DEFAULTS.agentId
+    );
     const agentSettings = workspaceEntry?.aiSettingsByAgent?.[agentId];
 
     // Unified interactive resolution for the workspace's selected agent: its
@@ -22140,7 +23585,7 @@ export class WorkspaceService
           thinkingLevel: coerceThinkingLevel(activity?.lastThinkingLevel),
         },
       ],
-      defaultModel: WORKSPACE_DEFAULTS.model,
+      defaultModel: defaultModel ?? WORKSPACE_DEFAULTS.model,
       definitionContext: await this.getAgentDefinitionContext(workspaceId, config),
     });
 

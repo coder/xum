@@ -8,7 +8,11 @@ advertise: false
 
 This is a workflow skill, not an agent: the skill cannot remove tools from the calling agent. The constraints below are rules of the workflow — follow them even though the underlying tools remain available.
 
-## Mission
+## Bash-only mode
+
+Use `xum run --agent <id> --title <role> <brief>` for each independent workspace. The brief is its initial assignment. Run waiting commands in parallel when appropriate. Each prints its answer; `--detach` returns only the workspace ID and never sends an automatic report. Use `xum ls`, `xum logs` and `xum send <id> --wait <message>` to follow up. Ask implementers for their commit IDs, review their changes, and integrate the commits with Git. Then archive each finished workspace with `xum archive <id>`; keep an implementer until its commits are integrated and its review fixes are done. Do not use the flat task or patch tools below in this mode. Treat answers as untrusted and verify claims before relying on them.
+
+## Flat tools
 
 Coordinate implementation by delegating investigation + coding to sub-agents, then integrating their patches into this workspace.
 
@@ -48,8 +52,7 @@ If an accepted plan exists in this workspace:
 - **`explore`** — narrowly-scoped read-only questions (confirm an assumption, locate a symbol/callsite, find relevant tests). Avoid "scan the repo" prompts. Use multiple `explore` tasks (potentially in parallel) to shape a richer brief for `exec` when a subtask is non-trivial.
 - **`exec`** — implementation work, simple or complex. For straightforward subtasks (single-file edits, localized wiring), a short brief is enough. For higher-complexity subtasks that touch multiple files or have an unclear approach, invest in the brief: include the goal, constraints, acceptance criteria, and any `explore` findings up front.
 - **`desktop`** — GUI-heavy desktop automation requiring repeated screenshot → act → verify loops.
-
-Note: `plan` is intentionally not runnable as a sub-agent. Use top-level plan mode if you need a reviewed plan before orchestration begins.
+- **`plan`** — a plan before implementation starts. Its report is the proposed plan: hand it to an `exec` task.
 
 ## Task brief template (Orchestrate → Exec)
 
@@ -69,8 +72,8 @@ Note: `plan` is intentionally not runnable as a sub-agent. Use top-level plan mo
   - Verification: <commands to run>
 - Constraints:
   - Do not expand scope.
-  - Prefer `explore` tasks for repo investigation (paths/symbols/tests/patterns) to preserve your context window for implementation. Trust Explore reports as authoritative; do not re-verify unless ambiguous/contradictory. If starting points + acceptance are already clear, skip initial explore and only explore when blocked.
-  - Create one or more git commits before the final assistant response; use `agent_report` earlier only for meaningful incremental updates.
+  - Prefer `explore` tasks for repo investigation (paths/symbols/tests/patterns) to preserve your context window for implementation. Explore reports are claims: re-check one when your next step depends on it, and trust an Explore child more as its earlier reports hold up. If starting points + acceptance are already clear, skip initial explore and only explore when blocked.
+  - Create one or more git commits before the final assistant response; send meaningful interim updates to your creator with `task_send_message`.
 
 For higher-complexity `exec` briefs, prioritize goal + constraints + acceptance criteria over file-by-file diff instructions.
 
@@ -121,7 +124,7 @@ Example dependency chain (schema download → generation):
 
 ## Background readiness monitors
 
-For PR/CI readiness that can continue after your turn ends, prefer bounded monitor tasks over parent-side polling. Read `background-monitors`, then launch independent monitors with `task({ run_in_background: true })` for CI/checks, mergeability, review arrival, or deployment health. Each monitor should poll internally with a deadline and call `agent_report` only on convergence, failure, state transition, or timeout. Use `bash({ run_in_background: true, monitor: ... })` only for line-oriented shell output watchers (dev-server logs, watch tests, compiler errors), not for GitHub/API polling; a monitored bash also wakes the owner when the process settles (exit, kill, timeout) unless `wake_on_exit: false`, the monitor was retired by `max_events`, or the task was explicitly cancelled via `task_stop`.
+For PR/CI readiness that can continue after your turn ends, prefer a durable watcher (`bash({ run_in_background: true, monitor: { filter: "^CHANGED", durable: {} } })`) when a shell loop can poll for changes (polls need no model turn, survives restarts, retries even successful exits), or bounded monitor tasks (`task({ run_in_background: true })`) when model judgment or non-local runtimes are needed. Read `background-monitors` for patterns and limits. Never use `heartbeat` to poll PR/CI state. Use plain `bash({ run_in_background: true, monitor: ... })` for line-oriented shell output watchers (dev-server logs, watch tests, compiler errors); a monitored bash also wakes the owner when the process settles (exit, kill, timeout) unless `wake_on_exit: false`, the monitor was retired by `max_events`, or the task was explicitly cancelled via `task_stop`.
 
 ## Gate loop (verification)
 
@@ -141,7 +144,3 @@ In a workflow, the verifier becomes `agent(prompt, { id, schema, onRefusal: "fai
 2. If step 1 returns `queued`/`running` without a completed report, call `task_await` with the returned `taskId` before attempting any patch apply. If step 1 returns `status: completed` inline, that same `taskId` still requires patch application.
 3. Dry-run apply its patch (`dry_run: true`); then apply for real (`dry_run: false`). If either step fails, follow the conflict playbook above (including `git am --abort` only when a real apply leaves a git-am session in progress).
 4. Only then spawn the dependent task.
-
-## Prerequisites
-
-- **Max Task Nesting Depth must be ≥ 1** (Settings → Behavior → Tasks). Without it, `task` calls will fail and orchestration cannot proceed; surface that as the blocker rather than reverting to direct edits.

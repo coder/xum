@@ -96,7 +96,12 @@ describe("pinned workspace files", () => {
     const read = await readPinnedFile(context, { workspaceId: "ws", path: "README.md" });
     expect(read).toMatchObject({ success: true, data: { status: "ok", content: "# Changed" } });
 
+    const download = { workspaceId: "ws", path: "README.md", downloadChunk: 0 };
+    expect(await readPinnedFile(context, download)).toMatchObject({
+      data: { downloadOffset: 0, content: Buffer.from("# Changed").toString("base64") },
+    });
     await unpinFile(context, { workspaceId: "ws", path: "README.md" });
+    expect(await readPinnedFile(context, download)).toMatchObject({ success: false });
     const after = await listPinnedFiles(context, { workspaceId: "ws" });
     expect(after.success && after.data.available && after.data.files.map((f) => f.path)).toEqual([
       ".github/ci.yml",

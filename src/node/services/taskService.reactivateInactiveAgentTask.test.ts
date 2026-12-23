@@ -10,7 +10,7 @@
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { MINTED_SEND_ID_PREFIX } from "@/common/orpc/schemas/stream";
-import { createMuxMessage } from "@/common/types/message";
+import { createMuxMessage, type MuxMessage } from "@/common/types/message";
 import { Err, Ok, type Result } from "@/common/types/result";
 import {
   pendingRemovalAdmissionMessage,
@@ -334,7 +334,7 @@ describe("TaskService.reactivateInactiveAgentTask", () => {
         return override?.() === true || original(...args);
       };
     };
-    tap(svc, "appendFamilyPayloadRows", "append");
+    tap(svc, "appendAgentMessagePayloadRows", "append");
     tap(svc, "settleChildGoalPause", "goal-pause");
     tap(svc, "reawakeningOvertakenByStop", "overtaken", () => hooks.overtaken === true);
     tap(ledger, "hasLiveReawakening", "live?", () => hooks.live === true);
@@ -375,8 +375,15 @@ describe("TaskService.reactivateInactiveAgentTask", () => {
       unarchive,
       row: () => findWorkspaceInConfig(config, CHILD),
       firstRead: () => firstRead,
-      send: (options?: Parameters<TaskService["sendMessageToDescendantAgentTask"]>[4]) =>
-        taskService.sendMessageToDescendantAgentTask(PARENT, CHILD, MESSAGE, "turn-end", options),
+      // The lifecycle path itself, with the pre-turn rows its callers pass.
+      send: (options?: { preTurnMessages?: MuxMessage[] }) =>
+        (
+          taskService as unknown as {
+            dispatchTrustedDescendantMessage(
+              ...args: [string, string, string, "turn-end", typeof options]
+            ): ReturnType<TaskService["sendMessageToDescendantAgentTask"]>;
+          }
+        ).dispatchTrustedDescendantMessage(PARENT, CHILD, MESSAGE, "turn-end", options),
       wakeSend,
       wake: () =>
         taskService.reactivateInactiveAgentTaskFromBashMonitorWake(CHILD, MESSAGE, wakeSend),
@@ -384,7 +391,7 @@ describe("TaskService.reactivateInactiveAgentTask", () => {
   }
 
   const preTurnRow = () =>
-    createMuxMessage("pre-turn-row", "assistant", "Sibling note", { synthetic: true });
+    createMuxMessage("pre-turn-row", "assistant", "Agent message", { synthetic: true });
 
   test("a removal marker read at the decision refuses before the unarchive", async () => {
     const h = await setup({ pendingRemoval: MARKER });
@@ -597,6 +604,8 @@ describe("TaskService.reactivateInactiveAgentTask", () => {
       workspace: { mode: "existing", workspaceId: CHILD, queueDispatchMode: "turn-end" },
       allowAgentWorkspace: true,
       attentionPolicy: "notify_on_terminal",
+      // The pre-turn row is already in history: the turn must not compact it away on receipt.
+      followsPayloadRows: true,
       sendIdentities: [
         { id: sendId ?? "none", digest: computeSendDigest({ message: BRIEF }), unpublished: true },
       ],

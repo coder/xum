@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 
+import type { WorkspaceRemovalDescendant } from "@/common/types/workspace";
+
 /**
  * Archive admission pairing for workflow runs.
  *
@@ -81,4 +83,25 @@ export function inProcessWorkflowWorkspaceCount(): number {
 /** Whether any workflow admission or in-process runner exists for this workspace. */
 export function hasInProcessWorkflowWork(workspaceId: string): boolean {
   return (inProcessWorkflowWorkByWorkspace.get(workspaceId) ?? 0) > 0;
+}
+
+/**
+ * Why a cascade must not stop the running agents of a tree: stopping a workflow's step agent
+ * fails that step, and the run then goes on in a workspace that is archived or removed.
+ */
+export async function activeWorkflowRunRefusal(
+  workspaceId: string,
+  descendants: readonly WorkspaceRemovalDescendant[],
+  hasActiveRuns: (workspaceId: string) => Promise<boolean>
+): Promise<string | undefined> {
+  const tree = [{ workspaceId, title: "this workspace" }, ...descendants];
+  // A run that is only starting here has no active record yet.
+  const active = await Promise.all(
+    tree.map(
+      async ({ workspaceId: id }) => hasInProcessWorkflowWork(id) || (await hasActiveRuns(id))
+    )
+  );
+  const titles = tree.filter((_, i) => active[i]).map((entry) => entry.title);
+  if (titles.length === 0) return undefined;
+  return `A workflow run is still active in ${titles.join(", ")}. Stop the run, then try again.`;
 }

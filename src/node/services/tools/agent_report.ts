@@ -1,184 +1,107 @@
-import { jsonSchema, tool, type ToolExecutionOptions } from "ai";
+import { jsonSchema, tool, type Tool } from "ai";
 import type { JSONSchema7 } from "@ai-sdk/provider";
 
 import {
-  validateJsonSchemaSubset,
-  validateJsonSchemaSubsetSchema,
+  formatJsonSchemaValidationErrors,
   type JsonSchemaValidationError,
 } from "@/common/utils/jsonSchemaSubset";
-import { normalizeWorkflowAgentReportPayloadForHostSchema } from "@/common/utils/tools/workflowReportPayload";
 import { sanitizeWorkflowAgentReportSchemaForOpenAI } from "@/common/utils/tools/schemaSanitizer";
 import type { ToolConfiguration, ToolFactory } from "@/common/utils/tools/tools";
+import { TOOL_DEFINITIONS } from "@/common/utils/tools/toolDefinitions";
+import { jsonSchemaChecker } from "@/node/services/jsonSchemaCheck/boundedJsonSchemaCheck";
 import {
-  AgentReportInlineToolArgsSchema,
-  TOOL_DEFINITIONS,
-} from "@/common/utils/tools/toolDefinitions";
+  inThreadJsonSchemaChecker,
+  runJsonSchemaCheckTask,
+  uncheckedReason,
+  type JsonSchemaCheckVerdict,
+  type JsonSchemaChecker,
+} from "@/node/services/jsonSchemaCheck/jsonSchemaCheckTasks";
 
-import { requireTaskService, requireWorkspaceId } from "./toolUtils";
+type AgentReportResult =
+  | { success: true; message: string }
+  | { success: false; message: string; errors: JsonSchemaValidationError[] };
 
-interface AgentReportSuccessResult {
-  success: true;
-  message: string;
-}
+const INVALID_SCHEMA = "Invalid workflow agent output schema for agent_report.";
+const FAILED_VALIDATION = "Structured output failed schema validation.";
+// As many as the completion prompt shows (taskStructuredOutput.ts structuredOutputDiagnostic).
+const SHOWN_ERRORS = 5;
 
-interface AgentProgressReport {
-  reportMarkdown: string;
-  title?: string;
-  structuredOutput?: unknown;
-}
-
-interface AgentReportFailureResult {
-  success: false;
-  message: string;
-  errors: JsonSchemaValidationError[];
-}
-
-type AgentReportResult = AgentReportSuccessResult | AgentReportFailureResult;
-
-function validationFailure(
-  message: string,
-  errors: JsonSchemaValidationError[]
-): AgentReportFailureResult {
-  return { success: false, message, errors };
-}
-
-function zodValidationFailure(
-  message: string,
-  error: { issues: Array<{ path: unknown[]; message: string }> }
-) {
-  return validationFailure(
-    message,
-    error.issues.map((issue) => ({
-      path: issue.path.length > 0 ? `$.${issue.path.join(".")}` : "$",
-      message: issue.message,
-    }))
-  );
-}
-
-function getWorkflowAgentOutputSchema(
-  config: ToolConfiguration
-): Record<string, unknown> | undefined {
+/** The task's output schema: agent_report exists only for a task that has one. */
+function outputSchemaOf(config: ToolConfiguration): Record<string, unknown> {
   const outputSchema = config.workflowAgentOutputSchema;
   if (outputSchema == null) {
-    return undefined;
+    throw new Error("agent_report needs the task's structured-output schema.");
   }
-  const schemaValidation = validateJsonSchemaSubsetSchema(outputSchema, {
-    requireObjectSchema: true,
-  });
-  if (schemaValidation.success) {
-    return outputSchema as Record<string, unknown>;
-  }
-  if (config.allowLegacyInvalidWorkflowAgentOutputSchema === true) {
-    return undefined;
-  }
-  throw new Error("Invalid workflow agent output schema for agent_report.");
+  return outputSchema as Record<string, unknown>;
 }
 
-function validateStructuredOutput(config: ToolConfiguration, structuredOutput: unknown) {
-  const outputSchema = getWorkflowAgentOutputSchema(config);
-  if (outputSchema == null) {
-    return null;
-  }
-
-  const normalizedOutput = normalizeWorkflowAgentReportPayloadForHostSchema(
-    outputSchema,
-    structuredOutput
+/** What the model reads of a refused report: its first errors, or why no check ran. */
+function reportRefusal(verdict: Extract<JsonSchemaCheckVerdict, { success: false }>): string {
+  return (
+    uncheckedReason(verdict) ??
+    `${FAILED_VALIDATION} ${formatJsonSchemaValidationErrors(verdict.errors, { maxErrors: SHOWN_ERRORS })}`
   );
-  const validation = validateJsonSchemaSubset(outputSchema, normalizedOutput);
-  return validation.success
-    ? null
-    : validationFailure("Structured output failed schema validation.", validation.errors);
 }
 
-function buildInlineInputSchema(config: ToolConfiguration) {
-  const outputSchema = getWorkflowAgentOutputSchema(config);
-  if (outputSchema == null) {
-    return AgentReportInlineToolArgsSchema;
-  }
-
-  // Expose an OpenAI-compatible schema to providers while keeping the richer
-  // Ajv schema for host-side validation in executeInlineReport.
+/**
+ * Submits the task's structured output. The reader takes it from the call in history when the
+ * task's final report is taken (TaskService for a workflow step, `xum run` for its run), so the
+ * call wakes no one. `checker` normalizes each report for the host check, then checks it.
+ */
+function agentReportTool(outputSchema: Record<string, unknown>, checker: JsonSchemaChecker): Tool {
+  // Providers get an OpenAI-compatible schema; the host validates against the full one.
   const providerFacingSchema = sanitizeWorkflowAgentReportSchemaForOpenAI(
     outputSchema
   ) as JSONSchema7;
-  return jsonSchema(providerFacingSchema, {
-    validate: (value) => {
-      const normalizedValue = normalizeWorkflowAgentReportPayloadForHostSchema(outputSchema, value);
-      const validation = validateStructuredOutput(config, normalizedValue);
-      if (validation) {
-        return { success: false, error: new Error(validation.message) };
-      }
-      return { success: true, value: normalizedValue };
-    },
-  });
-}
-
-function parseProgressReport(
-  config: ToolConfiguration,
-  rawArgs: unknown
-): { report: AgentProgressReport } | { failure: AgentReportFailureResult } {
-  const workflowOutputSchema = getWorkflowAgentOutputSchema(config);
-  if (workflowOutputSchema != null) {
-    const normalizedArgs = normalizeWorkflowAgentReportPayloadForHostSchema(
-      workflowOutputSchema,
-      rawArgs
-    );
-    const structuredValidation = validateStructuredOutput(config, normalizedArgs);
-    if (structuredValidation) {
-      return { failure: structuredValidation };
-    }
-    return {
-      report: {
-        reportMarkdown: "Structured workflow update submitted.",
-        structuredOutput: normalizedArgs,
-      },
-    };
-  }
-
-  const parsed = AgentReportInlineToolArgsSchema.safeParse(rawArgs);
-  if (!parsed.success) {
-    return {
-      failure: zodValidationFailure("Report arguments failed validation.", parsed.error),
-    };
-  }
-
-  return {
-    report: {
-      reportMarkdown: parsed.data.reportMarkdown,
-      title: parsed.data.title ?? undefined,
-    },
-  };
-}
-
-export const createAgentReportTool: ToolFactory = (config: ToolConfiguration) => {
   return tool({
     description: TOOL_DEFINITIONS.agent_report.description,
-    inputSchema: buildInlineInputSchema(config),
-    execute: async (
-      args: unknown,
-      options: ToolExecutionOptions<unknown>
-    ): Promise<AgentReportResult> => {
-      const workspaceId = requireWorkspaceId(config, "agent_report");
-      const taskService = requireTaskService(config, "agent_report");
-      const parsed = parseProgressReport(config, args);
-      if ("failure" in parsed) {
-        return parsed.failure;
-      }
-
-      // The update is distilled from this stream's context. A project skill
-      // read earlier in the SAME stream is not in the child's committed
-      // history yet, so the live per-stream verdict rides along and the
-      // service ORs it with its history scan (TaskService.reportAgentProgress).
-      const carriesProjectSkillContent =
-        config.memoryWriteCarriesProjectSkillContent === true ||
-        config.projectSkillContentInContext?.() === true;
-      await taskService.reportAgentProgress(workspaceId, options.toolCallId, parsed.report, {
-        carriesProjectSkillContent,
-      });
-      return {
-        success: true,
-        message: "Update sent to the parent workspace.",
-      };
+    inputSchema: jsonSchema(providerFacingSchema, {
+      validate: async (value) => {
+        const { normalized, validation } = await checker.checkReport(outputSchema, value);
+        // The model reads this message: it names the first errors, such as a check's time limit.
+        return validation.success
+          ? { success: true, value: normalized }
+          : { success: false, error: new Error(reportRefusal(validation)) };
+      },
+    }),
+    execute: async (args: unknown): Promise<AgentReportResult> => {
+      const { validation } = await checker.checkReport(outputSchema, args);
+      return validation.success
+        ? { success: true, message: "Structured output recorded." }
+        : {
+            success: false,
+            message: uncheckedReason(validation) ?? FAILED_VALIDATION,
+            errors: validation.errors,
+          };
     },
   });
+}
+
+/** agent_report with the host's checks on the calling thread, for a caller that builds it at once. */
+export const createAgentReportTool: ToolFactory = (config: ToolConfiguration) => {
+  const outputSchema = outputSchemaOf(config);
+  const verdict = runJsonSchemaCheckTask({
+    kind: "schema",
+    schema: outputSchema,
+    requireObjectSchema: true,
+  }).validation;
+  if (!verdict.success) throw new Error(INVALID_SCHEMA);
+  return agentReportTool(outputSchema, inThreadJsonSchemaChecker);
 };
+
+/**
+ * agent_report whose schema and reports config.jsonSchemaChecker checks, by default the process's
+ * schema-check worker: a model wrote the schema (a workflow step's) and writes each report.
+ */
+export async function createCheckedAgentReportTool(config: ToolConfiguration): Promise<Tool> {
+  const checker = config.jsonSchemaChecker ?? jsonSchemaChecker();
+  const outputSchema = outputSchemaOf(config);
+  const verdict = await checker.checkSchema(outputSchema, { requireObjectSchema: true });
+  if (!verdict.success) {
+    throw new Error(
+      uncheckedReason(verdict) ??
+        `${INVALID_SCHEMA} ${formatJsonSchemaValidationErrors(verdict.errors, { maxErrors: SHOWN_ERRORS })}`
+    );
+  }
+  return agentReportTool(outputSchema, checker);
+}

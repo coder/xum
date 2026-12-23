@@ -165,6 +165,7 @@ void mock.module("@/browser/components/SelectPrimitive/SelectPrimitive", () => (
 import { TasksSection } from "./TasksSection";
 
 interface RenderTasksSectionOptions {
+  taskSettings?: TestClientConfig["taskSettings"];
   agentAiDefaults?: AgentAiDefaults;
   /** When set, serves this discovered-agent list instead of FALLBACK_AGENTS. */
   agents?: AgentDefinitionDescriptor[];
@@ -181,6 +182,7 @@ function renderTasksSection(options: RenderTasksSectionOptions = {}) {
   const getConfig = mock(() =>
     Promise.resolve(
       createTestConfig({
+        taskSettings: options.taskSettings ?? DEFAULT_TASK_SETTINGS,
         agentAiDefaults: options.agentAiDefaults ?? {},
         minThinkingLevelByModel: options.minThinkingLevelByModel,
       })
@@ -901,15 +903,12 @@ describe("TasksSection Exec subagent defaults", () => {
     expect(readFastToggle(row)).toBe("false");
   });
 
-  test("a sub-agent card's Fast toggle saves and clears its speed; UI agent cards offer none", async () => {
+  test("a sub-agent card's Fast toggle saves and clears its delegated speed", async () => {
     providersConfigSpy = spyOn(getProvidersConfigStore(), "getConfig").mockReturnValue({
       anthropic: { apiKeySet: true, isEnabled: true, isConfigured: true },
     });
     const view = renderTasksSection({
-      agentAiDefaults: {
-        explore: { modelString: FAST_CAPABLE_MODEL },
-        plan: { modelString: FAST_CAPABLE_MODEL },
-      },
+      agentAiDefaults: { explore: { modelString: FAST_CAPABLE_MODEL } },
     });
     await view.findByText("Explore");
     const explore = getAgentCardByName(view, "Explore");
@@ -927,12 +926,45 @@ describe("TasksSection Exec subagent defaults", () => {
         modelString: FAST_CAPABLE_MODEL,
       })
     );
+  });
 
-    // Interactive speed stays a per-chat choice, so a UI agent card has no Fast toggle.
-    const plan = getAgentCardByName(view, "Plan");
-    fireEvent.click(within(plan).getByRole("button", { name: "Reasoning" }));
-    expect(within(plan).getByRole("listbox", { name: "Reasoning effort" })).toBeTruthy();
-    expect(plan.querySelector('[data-component="FastModeToggle"]')).toBeNull();
+  test("a UI agent card's Fast toggle sets its chats' speed, which its sub-agents never inherit", async () => {
+    providersConfigSpy = spyOn(getProvidersConfigStore(), "getConfig").mockReturnValue({
+      anthropic: { apiKeySet: true, isEnabled: true, isConfigured: true },
+    });
+    const view = renderTasksSection({
+      agentAiDefaults: {
+        exec: { modelString: FAST_CAPABLE_MODEL },
+        explore: { modelString: FAST_CAPABLE_MODEL },
+      },
+    });
+    await view.findByText("Explore");
+    // The UI Exec card, not the delegated Exec row that shares its name.
+    const exec = view
+      .getAllByText("Exec")
+      .map((title) => title.closest(".rounded-md"))
+      .find(
+        (card): card is HTMLElement =>
+          card instanceof HTMLElement && !getExecSubagentRow(view).contains(card)
+      );
+    if (exec == null) throw new Error("Could not find the Exec agent card");
+
+    clickFastToggle(exec);
+    await waitFor(() =>
+      expect(getLatestSavePayload(view.saveConfig).agentAiDefaults.exec).toEqual({
+        modelString: FAST_CAPABLE_MODEL,
+        chatServiceTier: "priority",
+      })
+    );
+    // Explore is based on Exec, but a chat default is not a delegated one.
+    expect(readFastToggle(getAgentCardByName(view, "Explore"))).toBe("false");
+
+    clickFastToggle(exec);
+    await waitFor(() =>
+      expect(getLatestSavePayload(view.saveConfig).agentAiDefaults.exec).toEqual({
+        modelString: FAST_CAPABLE_MODEL,
+      })
+    );
   });
 
   test("a sub-agent card shows the speed its base gives it; off under a Fast base saves Standard", async () => {
@@ -1122,7 +1154,7 @@ describe.each([...GAP_MODES])("TasksSection across a reconnect (%s)", (mode) => 
   }
 
   function maxParallelInput(view: ReturnType<typeof render>): HTMLInputElement {
-    const row = view.getByText("Max Parallel Agent Tasks").closest(".justify-between");
+    const row = view.getByText("Max Parallel Agents").closest(".justify-between");
     const input = row?.querySelector("input");
     if (!(input instanceof window.HTMLInputElement)) throw new Error("No max-parallel input");
     return input;
@@ -1279,9 +1311,9 @@ describe("TasksSection limit inputs", () => {
       await new Promise((resolve) => setTimeout(resolve, 600));
     });
 
-  test("Max Parallel Agent Tasks keeps the typed text and never saves a cleared field as 1", async () => {
+  test("Max Parallel Agents keeps the typed text and never saves a cleared field as 1", async () => {
     const view = renderTasksSection({ part: "behavior" });
-    const label = "Max Parallel Agent Tasks";
+    const label = "Max Parallel Agents";
     await waitFor(() => expect(limitInput(view, label).value).toBe("32"));
 
     type(view, label, "");
@@ -1313,32 +1345,28 @@ describe("TasksSection limit inputs", () => {
     expect(savedValues(view.saveConfig, "maxParallelAgentTasks")).not.toContain(1);
   });
 
-  test("Max Task Nesting Depth keeps the typed text and reverts an empty field on blur", async () => {
-    const view = renderTasksSection({ part: "behavior" });
-    const label = "Max Task Nesting Depth";
-    await waitFor(() => expect(limitInput(view, label).value).toBe("5"));
-
-    type(view, label, "");
-    expect(limitInput(view, label).value).toBe("");
-    blur(view, label);
-    expect(limitInput(view, label).value).toBe("5");
-
-    // Enter settles the text like blur: an out-of-range value clamps to the maximum.
-    type(view, label, "9");
+  test("committing parallelism with Enter preserves the hidden flat-task depth", async () => {
+    const view = renderTasksSection({
+      part: "behavior",
+      taskSettings: { ...DEFAULT_TASK_SETTINGS, maxTaskNestingDepth: 2 },
+    });
+    const label = "Max Parallel Agents";
+    await waitFor(() => expect(limitInput(view, label).value).toBe("32"));
+    expect(view.getAllByRole("spinbutton")).toHaveLength(1);
+    type(view, label, "999");
     const onKeyDown = reactHandlers(limitInput(view, label))?.onKeyDown;
     if (!onKeyDown) throw new Error("Expected an onKeyDown handler");
     act(() => onKeyDown({ key: "Enter" }));
-    expect(limitInput(view, label).value).toBe("5");
-
-    type(view, label, "2");
-    await waitFor(() => expect(savedValues(view.saveConfig, "maxTaskNestingDepth")).toContain(2));
-    await waitPastAutosave();
-    expect(savedValues(view.saveConfig, "maxTaskNestingDepth")).not.toContain(1);
+    expect(limitInput(view, label).value).toBe("256");
+    await waitFor(() => expect(view.saveConfig).toHaveBeenCalled());
+    expect(getLatestSavePayload(view.saveConfig)).toMatchObject({
+      taskSettings: { maxParallelAgentTasks: 256, maxTaskNestingDepth: 2 },
+    });
   });
 
   test("Behavior saves only task settings, not its loaded copy of agent defaults", async () => {
     const view = renderTasksSection({ part: "behavior" });
-    const label = "Max Parallel Agent Tasks";
+    const label = "Max Parallel Agents";
     await waitFor(() => expect(limitInput(view, label).value).toBe("32"));
     type(view, label, "12");
     await waitFor(() => expect(view.saveConfig).toHaveBeenCalled());

@@ -33,8 +33,8 @@ agent_skill_read_file({
 If the bundled docs don’t mention something (or you suspect the docs site has newer info), use `web_fetch`:
 
 ```ts
-web_fetch({ url: "https://mux.coder.com/config/models" });
-web_fetch({ url: "https://mux.coder.com/agents" });
+web_fetch({ url: "https://xum.cdr.dev/config/models" });
+web_fetch({ url: "https://xum.cdr.dev/agents" });
 ```
 
 #### Docs tree (auto-generated)
@@ -77,7 +77,7 @@ Use this index to find a page's:
       - Dev Container Runtime (`/runtime/devcontainer`) → `references/docs/runtime/devcontainer.mdx`: Run agents in containers defined by devcontainer.json
     - **Hooks**
       - Init Hooks (`/hooks/init`) → `references/docs/hooks/init.mdx`: Run setup commands automatically when creating new workspaces
-      - Archive and Delete Hooks (`/hooks/lifecycle`) → `references/docs/hooks/lifecycle.mdx`: Run project cleanup before archiving or deleting a workspace
+      - Archive, Cleanup, and Delete Hooks (`/hooks/lifecycle`) → `references/docs/hooks/lifecycle.mdx`: Stop project services and reclaim generated files from archived worktrees
       - Tool Hooks (`/hooks/tools`) → `references/docs/hooks/tools.mdx`: Block dangerous commands, lint after edits, and set up your environment
       - Plugin hooks (`/hooks/plugins`) → `references/docs/hooks/plugins.mdx`: Hooks that Agent Plugins ship, how you trust them, and the contract Xum gives hook authors
       - Environment Variables (`/hooks/environment-variables`) → `references/docs/hooks/environment-variables.mdx`: Environment variables available in agent bash commands and hooks
@@ -151,4 +151,4 @@ Notes:
 ## Links
 
 - **GitHub**: https://github.com/coder/mux
-- **Documentation**: https://mux.coder.com
+- **Documentation**: https://xum.cdr.dev

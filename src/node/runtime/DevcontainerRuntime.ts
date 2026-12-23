@@ -57,6 +57,8 @@ import {
   type ExecMarker,
 } from "./remoteExecMarker";
 import {
+  buildFolderRefusal,
+  buildMoveOntoPath,
   buildRegularFileReadCommand,
   CAT_VIA_EXEC_COMMAND,
   ensureDirViaExec,
@@ -758,7 +760,8 @@ export class DevcontainerRuntime extends LocalBaseRuntime {
       filePath,
       (signal) =>
         this.exec(
-          `mkdir -p "$(dirname "$${FILE_PATH_ENV}")" && cat > "$${TEMP_FILE_PATH_ENV}" && mv "$${TEMP_FILE_PATH_ENV}" "$${FILE_PATH_ENV}"`,
+          // A failed move removes the temp file, as RemoteRuntime's write does.
+          `${buildFolderRefusal(`"$${FILE_PATH_ENV}"`)} && mkdir -p "$(dirname "$${FILE_PATH_ENV}")" && cat > "$${TEMP_FILE_PATH_ENV}" && { ${buildMoveOntoPath(`"$${TEMP_FILE_PATH_ENV}"`, `"$${FILE_PATH_ENV}"`)} || { STATUS=$?; rm -f "$${TEMP_FILE_PATH_ENV}"; (exit $STATUS); }; }`,
           {
             cwd: this.getContainerBasePath(),
             pathEnv: {

@@ -11,6 +11,7 @@ import type {
   StreamDeltaEvent,
   StreamEndEvent,
   StreamAbortEvent,
+  StreamRewindEvent,
   ToolCallStartEvent,
   ToolCallExecutionStartEvent,
   ToolCallDeltaEvent,
@@ -19,6 +20,7 @@ import type {
   BashSandboxApprovalEvent,
   TaskCreatedEvent,
   WorkflowRunAttachedEvent,
+  BridgeCallEvent,
   ReasoningDeltaEvent,
   ReasoningEndEvent,
   UsageDeltaEvent,
@@ -105,6 +107,10 @@ export function isStreamAbort(msg: WorkspaceChatMessage): msg is StreamAbortEven
   return (msg as { type?: string }).type === "stream-abort";
 }
 
+export function isStreamRewind(msg: WorkspaceChatMessage): msg is StreamRewindEvent {
+  return (msg as { type?: string }).type === "stream-rewind";
+}
+
 export function isToolCallStart(msg: WorkspaceChatMessage): msg is ToolCallStartEvent {
   return (msg as { type?: string }).type === "tool-call-start";
 }
@@ -132,6 +138,10 @@ export function isBashSandboxApprovalEvent(
 
 export function isTaskCreatedEvent(msg: WorkspaceChatMessage): msg is TaskCreatedEvent {
   return (msg as { type?: string }).type === "task-created";
+}
+
+export function isBridgeCallEvent(msg: WorkspaceChatMessage): msg is BridgeCallEvent {
+  return (msg as { type?: string }).type === "bridge-call";
 }
 
 export function isWorkflowRunAttachedEvent(

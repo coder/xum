@@ -1,8 +1,7 @@
-import { AssertionError } from "node:assert";
 import * as path from "path";
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
-import type { Workspace as WorkspaceConfigEntry } from "@/node/config";
-import type { AgentTaskIndex } from "@/node/services/agentTaskIndex";
+import type { Config, Workspace as WorkspaceConfigEntry } from "@/node/config";
+import type { MessagingIsolation } from "@/common/schemas/project";
 import {
   createAIServiceMocks,
   createTestConfig,
@@ -29,8 +28,9 @@ const UNARCHIVED_AT = "2026-01-02T00:00:00.000Z";
 /** Private probes that the visibility terms call. The trace wraps them by name. */
 interface VisibilityProbes {
   isUnrelatedMessagingEndpoint(workspace: WorkspaceConfigEntry): boolean;
-  isWorkflowOwnedTaskUsingIndex(index: AgentTaskIndex, id: string): boolean;
-  isBestOfChainUsingIndex(index: AgentTaskIndex, id: string): boolean;
+  buildMessagingIsolation(
+    cfg: ReturnType<Config["loadConfigOrDefault"]>
+  ): ReadonlyMap<string, MessagingIsolation>;
 }
 
 /** An opted-in local root: every visibility term lists it until a test changes one input. */
@@ -51,6 +51,8 @@ function root(
 /**
  * A finished task child of "caller". Under an earlier project key than a root with the same id, it
  * is the row the task index resolves that id to (buildAgentTaskIndex keeps the first row per id).
+ * A shadow under "owner" (another tree) leaves the caller's tree term alone, so the isolation terms
+ * decide.
  */
 function child(projectPath: string, id: string, options: Partial<WorkspaceConfigEntry> = {}) {
   return root(projectPath, id, { parentWorkspaceId: "caller", taskStatus: "reported", ...options });
@@ -137,10 +139,8 @@ describe("TaskService listInstanceWorkspaces before the split", () => {
       const manager = workspaceTurnManager;
       const turn = manager.getLiveWorkspaceTurnRegistration.bind(manager);
       manager.getLiveWorkspaceTurnRegistration = traced(trace, turn, (id) => `turn:${id}`);
-      const workflow = probes.isWorkflowOwnedTaskUsingIndex.bind(taskService);
-      probes.isWorkflowOwnedTaskUsingIndex = traced(trace, workflow, (_, id) => `workflow:${id}`);
-      const bestOf = probes.isBestOfChainUsingIndex.bind(taskService);
-      probes.isBestOfChainUsingIndex = traced(trace, bestOf, (_, id) => `bestOf:${id}`);
+      const isolation = probes.buildMessagingIsolation.bind(taskService);
+      probes.buildMessagingIsolation = traced(trace, isolation, () => "isolation");
     }
     return { config, first, second, trace, taskService, traceProbes };
   }
@@ -201,8 +201,16 @@ describe("TaskService listInstanceWorkspaces before the split", () => {
     },
     { term: "8 (stop in progress)", hide: (f) => latchStop(f, "target") },
     { term: "9 (live workspace turn)", hide: (f) => startTurn(f, "target") },
-    { term: "10 (workflow-owned id)", shadow: { workflowTask: { runId: "wfr_x", stepId: "s" } } },
-    { term: "11 (best-of id)", shadow: { bestOf: { groupId: "group", index: 0, total: 2 } } },
+    {
+      term: "10 (workflow-owned id)",
+      shadow: { parentWorkspaceId: "owner", workflowTask: { runId: "wfr_x", stepId: "s" } },
+    },
+    {
+      term: "11 (best-of id)",
+      shadow: { parentWorkspaceId: "owner", bestOf: { groupId: "group", index: 0, total: 2 } },
+    },
+    // The caller's own creator tree: a same-tree workspace is not an unrelated root.
+    { term: "4 (in the caller's tree)", shadow: {} },
   ])(
     "term $term decides alone whether a root is listed",
     async ({ listed, target, shadow, hide }) => {
@@ -220,8 +228,14 @@ describe("TaskService listInstanceWorkspaces before the split", () => {
       [
         root(first, "caller"),
         owner(first),
-        child(first, "workflow-id", { workflowTask: { runId: "wfr_trace", stepId: "step" } }),
-        child(first, "best-of-id", { bestOf: { groupId: "group", index: 0, total: 2 } }),
+        child(first, "workflow-id", {
+          parentWorkspaceId: "owner",
+          workflowTask: { runId: "wfr_trace", stepId: "step" },
+        }),
+        child(first, "best-of-id", {
+          parentWorkspaceId: "owner",
+          bestOf: { groupId: "group", index: 0, total: 2 },
+        }),
       ],
       [
         root(second, "no-id", { id: undefined }),
@@ -241,25 +255,24 @@ describe("TaskService listInstanceWorkspaces before the split", () => {
     expect(result.rows.map((row) => row.workspaceId)).toEqual(["caller", "listed"]);
     expect(result.totalMatching).toBe(2);
     // A root runs the probes of the terms up to the one that hides it, once each, in term order.
+    // The isolation terms (10 and 11) read the map built once for the call, and probe nothing.
     const probes = (id: string, count: number) =>
-      ["endpoint", "stop", "turn", "workflow", "bestOf"].slice(0, count).map((p) => `${p}:${id}`);
+      ["endpoint", "stop", "turn"].slice(0, count).map((p) => `${p}:${id}`);
     expect(f.trace).toEqual([
-      // One config read and one index build, after the caller's own endpoint check.
+      // One config read and one isolation build, after the caller's own endpoint check.
       "config",
       "endpoint:caller",
-      "index",
-      "workflow:caller",
-      "bestOf:caller",
-      ...probes("caller", 5),
+      "isolation",
+      ...probes("caller", 3),
       // "owner", the task children, "no-id" and "  " are hidden before the first probe.
       ...probes("remote", 1),
       ...probes("archived", 1),
       ...probes("interrupted", 1),
       ...probes("stopping", 2),
       ...probes("delegated", 3),
-      ...probes("workflow-id", 4),
-      ...probes("best-of-id", 5),
-      ...probes("listed", 5),
+      ...probes("workflow-id", 3),
+      ...probes("best-of-id", 3),
+      ...probes("listed", 3),
       // Activity probes run after the sort, and only for the page.
       "busy:caller",
       "streaming:caller",
@@ -273,14 +286,11 @@ describe("TaskService listInstanceWorkspaces before the split", () => {
     f.traceProbes();
     const result = f.taskService.listInstanceWorkspaces("caller", { query: "caller" });
     expect(result.rows.map((row) => row.workspaceId)).toEqual(["caller"]);
-    const probes = (id: string) =>
-      ["endpoint", "stop", "turn", "workflow", "bestOf"].map((p) => `${p}:${id}`);
+    const probes = (id: string) => ["endpoint", "stop", "turn"].map((p) => `${p}:${id}`);
     expect(f.trace).toEqual([
       "config",
       "endpoint:caller",
-      "index",
-      "workflow:caller",
-      "bestOf:caller",
+      "isolation",
       ...probes("caller"),
       // "other" fails the query only after all 11 terms ran for it.
       ...probes("other"),
@@ -289,10 +299,10 @@ describe("TaskService listInstanceWorkspaces before the split", () => {
     ]);
   });
 
-  // Corrupted rows make two terms throw: a non-string id fails the blank-id term, and a parent
-  // cycle under a root's id fails the workflow and best-of ancestry walks. Today the whole listing
-  // throws when such a term runs. These tests pin that the terms run only for rows that the earlier
-  // terms keep. A self-healing fix of the throw would change them on purpose.
+  // Corrupted rows: a non-string id fails the blank-id term, and the whole listing throws when that
+  // term runs; a test pins that it runs only for rows the earlier terms keep. A parent cycle under
+  // a root's id no longer throws: the isolation terms read the creator tree, where every member of
+  // a cycle is top level (creatorTree.ts).
 
   /** "loop" is a root whose id the task index resolves to a task child in a parent cycle. */
   function setupCycle(target?: Partial<WorkspaceConfigEntry>) {
@@ -306,9 +316,9 @@ describe("TaskService listInstanceWorkspaces before the split", () => {
     ]);
   }
 
-  test("throws in the workflow-owner walk for a cycle root that no earlier term hides", async () => {
+  test("lists a cycle root that no term hides", async () => {
     const f = await setupCycle();
-    expect(() => listedIds(f)).toThrow(AssertionError);
+    expect(listedIds(f)).toEqual(["caller", "loop"]);
   });
 
   test.each<{
@@ -325,7 +335,7 @@ describe("TaskService listInstanceWorkspaces before the split", () => {
       hiddenBy: "live turn",
       hide: (f) => registerLiveWorkspaceTurnHandle(f.taskService, "loop", "wst_loop", "owner"),
     },
-  ])("never walks the parent cycle of a root hidden by $hiddenBy", async ({ target, hide }) => {
+  ])("hides a cycle root by $hiddenBy", async ({ target, hide }) => {
     const f = await setupCycle(target);
     await hide?.(f);
     expect(listedIds(f)).toEqual(["caller"]);

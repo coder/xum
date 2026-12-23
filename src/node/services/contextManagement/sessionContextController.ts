@@ -6,16 +6,15 @@ import type { PreparationReceipt } from "./types";
 import { TokenBudgetStrategy } from "./strategies/tokenBudget";
 import { parseWorkspaceTurnTaskCorrelation, type MuxMessageMetadata } from "@/common/types/message";
 import { eventSpine } from "../events/eventSpine";
-import { isRlmModeEnabled } from "../branchSummary";
 import {
   buildAutoCompactionFollowUp,
   inheritOpenWorkspaceTurnMetadata,
-  computeKeepRecentTailStamp,
   isCompactionRequestMetadata,
 } from "./compactionRequests";
 import type { BeforeSendInput, BeforeSendOutcome } from "./types";
 import type { LanguageModelV2Usage } from "@ai-sdk/provider";
 import type { SendMessageOptions } from "@/common/orpc/types";
+import type { ExperimentId } from "@/common/constants/experiments";
 import { isAnthropic1MEffectivelyEnabled } from "@/common/utils/ai/providerOptions";
 import { ROUTED_SEND_COMPACTION_HEADROOM_PERCENT } from "@/common/constants/ui";
 import { log } from "../log";
@@ -65,7 +64,7 @@ export class SessionContextController {
       emitter: host.emitter,
       getQuarantinedRowIds: () => host.getQuarantinedRowIds(),
       onCompactionComplete: (metadata) => {
-        // RLM keep-recent floor: tail copies make the summary no longer the last row.
+        // Preserved-tail copies make the summary no longer the last row.
         // Record before notifying the session's external observer, including clearing a
         // previous continuous summary ID when a later resumeless fold has no tail.
         host.coordinator.recordCompactionSummary(
@@ -266,16 +265,16 @@ export class SessionContextController {
     );
   }
 
-  isTokenBudgetActive(options?: SendMessageOptions): boolean {
+  isTokenBudgetActive(
+    options?: SendMessageOptions,
+    isEnabled: (id: ExperimentId) => boolean = (id) => this.host.isWindowExperimentEnabled(id)
+  ): boolean {
     const selection = resolveContextStrategy({
-      isEnabled: (id) => this.deps.aiService.isExperimentEnabled(id),
+      isEnabled,
       isCompactionRequest: isCompactionRequestMetadata(options?.muxMetadata),
     });
-    if (
-      selection.tokenBudgetSuppressedBy === "continuous" ||
-      selection.tokenBudgetSuppressedBy === "rlm"
-    ) {
-      log.debug("Token-budget rollover yields to continuous/RLM compaction", {
+    if (selection.tokenBudgetSuppressedBy === "continuous") {
+      log.debug("Token-budget rollover yields to continuous compaction", {
         workspaceId: this.host.workspaceId,
       });
     }
@@ -542,6 +541,7 @@ export class SessionContextController {
         goalKind: input.goalKind,
         goalId: input.goalId,
         taskTurnKind: input.taskTurnKind,
+        launchesTurn: input.launchesTurn,
         muxMetadata: input.muxMetadata,
         workspaceTurnMetadata: inheritedWorkspaceTurnMetadata,
         autoModelRouting: input.autoModelRouting,
@@ -563,22 +563,6 @@ export class SessionContextController {
         baseOptions: input.routed?.compactionBaseOptions ?? optionsForStream,
         reason: "on-send",
       });
-
-      // RLM keep-recent floor: stamp on-send auto-compaction requests with
-      // the durable tail-start sequence. No-op when RLM is off.
-      if (autoCompactionRequest.metadata.type === "compaction-request") {
-        const enabled = isRlmModeEnabled((id) => this.deps.aiService.isExperimentEnabled(id));
-        const stamp = await computeKeepRecentTailStamp(
-          this.deps.historyService,
-          this.host.workspaceId,
-          enabled
-        );
-        if (stamp !== undefined)
-          autoCompactionRequest.metadata = {
-            ...autoCompactionRequest.metadata,
-            keepRecentTail: stamp,
-          };
-      }
 
       return {
         kind: "compact-first",

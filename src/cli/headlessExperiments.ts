@@ -1,5 +1,8 @@
+import { InvalidArgumentError } from "commander";
 import {
   EXPERIMENT_IDS,
+  getExperimentPlatformRestrictionLabel,
+  isExperimentSupportedOnPlatform,
   PROMOTED_EXPERIMENT_IDS,
   type ExperimentId,
 } from "@/common/constants/experiments";
@@ -13,13 +16,14 @@ import { TelemetryService } from "@/node/services/telemetryService";
  * invisible and new writes deleted on process exit.
  */
 const HEADLESS_EXPERIMENT_IDS: readonly ExperimentId[] = [
-  EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING,
-  EXPERIMENT_IDS.RLM,
+  EXPERIMENT_IDS.BASH_ONLY,
+  EXPERIMENT_IDS.WORK_BUDGET,
 ];
 
 export function collectHeadlessExperiments(
   value: string,
-  previous: ExperimentId[]
+  previous: ExperimentId[],
+  platform: NodeJS.Platform = process.platform
 ): ExperimentId[] {
   const experimentId = value.trim().toLowerCase();
   if (PROMOTED_EXPERIMENT_IDS.has(experimentId)) {
@@ -27,8 +31,16 @@ export function collectHeadlessExperiments(
   }
   const id = HEADLESS_EXPERIMENT_IDS.find((candidate) => candidate === experimentId);
   if (id === undefined) {
-    throw new Error(
+    throw new InvalidArgumentError(
       `Unknown or unsupported experiment "${value}". Valid experiments: ${HEADLESS_EXPERIMENT_IDS.join(", ")}`
+    );
+  }
+  // ExperimentsService ignores an override the platform cannot run, so the run would go on
+  // without the experiment: refuse it here instead (bash-only on Windows, which has no bridge).
+  if (!isExperimentSupportedOnPlatform(id, platform)) {
+    const where = getExperimentPlatformRestrictionLabel(id);
+    throw new InvalidArgumentError(
+      `Experiment "${id}" is unavailable on this platform.${where != null ? ` ${where}.` : ""}`
     );
   }
   return previous.includes(id) ? previous : [...previous, id];
@@ -43,12 +55,7 @@ export async function createHeadlessExperimentsService(
     telemetryService: new TelemetryService(rootDir),
     xumHome: rootDir,
   });
-  const enabled = new Set(experimentIds);
-  // RLM only takes effect under PTC, which Settings expresses by nesting it.
-  if (enabled.has(EXPERIMENT_IDS.RLM)) {
-    enabled.add(EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING);
-  }
-  for (const experimentId of enabled) {
+  for (const experimentId of new Set(experimentIds)) {
     await service.setOverride(experimentId, true);
   }
   return service;

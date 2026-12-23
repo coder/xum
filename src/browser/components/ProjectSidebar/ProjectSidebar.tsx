@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useRef } from "react";
+import React, { useState, useEffect, useCallback, useLayoutEffect, useRef } from "react";
 import { cn } from "@/common/lib/utils";
 import XumLogoDark from "@/browser/assets/logos/xum-logo-dark.svg?react";
 import XumLogoLight from "@/browser/assets/logos/xum-logo-light.svg?react";
@@ -19,8 +19,10 @@ import {
   EXPANDED_OLD_WORKSPACES_KEY,
   EXPANDED_SECTIONS_KEY,
   EXPANDED_COMPLETED_SUB_AGENTS_KEY,
+  EXPANDED_SUB_AGENTS_KEY,
   EXPANDED_TASK_GROUPS_KEY,
 } from "@/common/constants/storage";
+import { NARROW_VIEWPORT_MAX_WIDTH_PX } from "@/constants/layout";
 import { DndProvider } from "react-dnd";
 import { HTML5Backend, getEmptyImage } from "react-dnd-html5-backend";
 import { useDrag, useDrop, useDragLayer } from "react-dnd";
@@ -31,10 +33,11 @@ import {
 } from "@/common/utils/projectOrdering";
 import { SIDEBAR_EXPANSION_MAP_MAX_CHARS } from "@/common/constants/storage";
 import { updateUserPreferences, useUserPreferences } from "@/browser/stores/AppConfigStore";
-import { withRecordEntry } from "@/browser/utils/boundedPersistedValue";
+import { trimRecordToChars, withRecordEntry } from "@/browser/utils/boundedPersistedValue";
 import {
   matchesKeybind,
   formatKeybind,
+  isDialogOpen,
   isEditableElement,
   KEYBINDS,
 } from "@/browser/utils/ui/keybinds";
@@ -56,20 +59,15 @@ import {
   computeDelegatedActivityByWorkspaceId,
   computeSubAgentsSummaryByWorkspaceId,
   excludeSubAgentRows,
-  filterVisibleAgentRows,
+  placeInCreatorTree,
   type WorkspaceSubAgentsSummary,
-  computeAgentRowRenderMeta,
   findNextNonEmptyTier,
   getTierKey,
   getSectionExpandedKey,
   getSectionTierKey,
   orderMultiProjectSectionRows,
   resolveEffectiveSectionId,
-  isSidebarSubAgentRunning,
   isWorkspaceSidebarStateWorking,
-  computeRowMetaForVisibleNodes,
-  type AgentRowRenderMeta,
-  type SidebarVisibleRowNode,
 } from "@/browser/utils/ui/workspaceFiltering";
 import {
   computePinnedDropOrder,
@@ -87,19 +85,10 @@ import { useSettings } from "@/browser/contexts/SettingsContext";
 
 import { AgentListItem, type WorkspaceSelection } from "../AgentListItem/AgentListItem";
 import { SubAgentListItem } from "../AgentListItem/SubAgentListItem";
-import {
-  getAncestorRailX,
-  getSubAgentChildStatusCenterX,
-  getSubAgentParentRailX,
-  getTaskGroupMemberDepth,
-} from "../sidebarItemLayout";
+import { FinishedSubAgentsRow } from "./FinishedSubAgentsRow";
+import { buildSidebarRows, type SidebarRow } from "./sidebarRows";
 import { TaskGroupListItem } from "./TaskGroupListItem";
-import {
-  collectActiveWorkflowGroupKeys,
-  computeSidebarTaskGroups,
-  computeTaskGroupMemberRowMeta,
-  type SidebarTaskGroupModel,
-} from "./sidebarTaskGroups";
+import { collectActiveWorkflowGroupKeys, type SidebarTaskGroupModel } from "./sidebarTaskGroups";
 import { TitleEditProvider, useTitleEdit } from "@/browser/contexts/WorkspaceTitleEditContext";
 import { useConfirmDialog } from "@/browser/contexts/ConfirmDialogContext";
 import { confirmAndRemoveWorkspace } from "@/browser/utils/confirmAndRemoveWorkspace";
@@ -113,6 +102,8 @@ import {
 } from "@/browser/components/PositionedMenu/PositionedMenu";
 import {
   ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
   EllipsisVertical,
   Folder,
   FolderOpen,
@@ -252,6 +243,48 @@ function FlatChatSection(
   );
 }
 
+/** Folds every workspace's sub-agents, or unfolds them all when none are open. */
+function FoldAllSubAgentsButton(props: { hasUnfoldedRows: boolean; onToggle: () => void }) {
+  // The window listener is added once; it reads the latest handler, which is new on every render.
+  const onToggleRef = useRef(props.onToggle);
+  useLayoutEffect(() => {
+    onToggleRef.current = props.onToggle;
+  });
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (!matchesKeybind(event, KEYBINDS.FOLD_ALL_SUB_AGENTS)) return;
+      if (isEditableElement(event.target) || isDialogOpen()) return;
+      event.preventDefault();
+      if (!event.repeat) onToggleRef.current();
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, []);
+  const label = props.hasUnfoldedRows ? "Fold all sub-agents" : "Unfold all sub-agents";
+  const Icon = props.hasUnfoldedRows ? ChevronsDownUp : ChevronsUpDown;
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <button
+          type="button"
+          onClick={props.onToggle}
+          aria-label={label}
+          className="text-muted hover:text-foreground hover:bg-hover hover:border-border-light flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded border border-transparent bg-transparent transition-all duration-200"
+        >
+          <Icon className="h-4 w-4" strokeWidth={1.8} />
+        </button>
+      </TooltipTrigger>
+      <TooltipContent>
+        {label}
+        <span className="mobile-hide-shortcut-hints">
+          {" "}
+          ({formatKeybind(KEYBINDS.FOLD_ALL_SUB_AGENTS)})
+        </span>
+      </TooltipContent>
+    </Tooltip>
+  );
+}
+
 interface SectionConfig {
   id: string;
   name: string;
@@ -276,6 +309,8 @@ const FLAT_PINNED_REORDER_GROUP = "\u0000flat";
 const EMPTY_HIDDEN_SUBAGENTS_SUMMARY: WorkspaceSubAgentsSummary = {
   subAgentCount: 0,
   runningSubAgentCount: 0,
+  needsYouCount: 0,
+  failedCount: 0,
   queuedSubAgentCount: 0,
   runningWorkflowRunCount: 0,
   queuedWorkflowRunCount: 0,
@@ -315,7 +350,10 @@ function getWorkspaceAttentionSignal(
     const sidebarState = workspaceStore.getWorkspaceSidebarState(workspaceId);
     return {
       isWorking: isWorkspaceSidebarStateWorking(sidebarState),
-      hasActiveBashMonitor: sidebarState.activeBashMonitorCount > 0,
+      // A bash-only child's own job wakes it on exit as an armed monitor would, so either keeps a
+      // child that reported listed as delegated work.
+      hasActiveBashMonitor:
+        sidebarState.activeBashMonitorCount > 0 || sidebarState.activeBashExitWakeCount > 0,
       awaitingUserQuestion: sidebarState.awaitingUserQuestion,
       activeWorkflowRunIdsKey: (sidebarState.activeWorkflowRunIds ?? []).join("\u0000"),
       hasSystemError: sidebarState.lastAbortReason?.reason === "system",
@@ -422,6 +460,10 @@ function useWorkspaceAttentionSubscription(
 // pr-2 matches AgentListItem LIST_ITEM_BASE_CLASSES so project kebab aligns with workspace rows.
 const PROJECT_ITEM_BASE_CLASS =
   "group sticky top-0 z-30 py-2 pl-2 pr-1 flex select-none items-center border-l-transparent bg-surface-primary transition-colors duration-150";
+
+// Everything under a project, sub-project or "Chats" header sits one step to its right. Without it
+// a row's arrow is left of the folder above, and the row reads as another project.
+const NESTED_LIST_INDENT_CLASS = "pl-4";
 
 // Shared classes for the chevron toggle buttons on project/section headers.
 // The hit area is 24x24 px (WCAG target-size, #5951), but the negative margins keep the layout
@@ -596,29 +638,17 @@ interface DraftAgentListItemWrapperProps {
   onDelete: () => void;
 }
 
-/** Per-row options the coalesced list pipeline passes to a list's row renderer. */
-interface CoalescedRowRenderOptions {
-  sectionId?: string;
-  /** undefined = fall back to the list's base meta; null = render without meta. */
-  rowRenderMeta?: AgentRowRenderMeta | null;
-  depthOverride?: number;
-  keyOverride?: string;
-  subAgentConnectorLayout?: "default" | "task-group-member";
-  taskGroupHeaderTitle?: string;
-}
+/** A workspace row of a list, with what the list's row tree says about it. */
+type WorkspaceSidebarRow = Extract<SidebarRow, { kind: "workspace" }>;
 
-/** List-specific inputs for the shared coalesced workspace list pipeline. */
-interface CoalescedWorkspaceListContext {
-  sectionId?: string;
-  tierKeyPrefix: string;
+/** What one workspace list adds to the shared row renderer. */
+interface WorkspaceListContext {
+  /** Storage prefix of the list's "Older than" tiers; a list without one shows every row. */
+  tierKeyPrefix?: string;
   /** Grouped lists indent age-tier toggles to align with folder content. */
   tierButtonClassName?: string;
-  depthByWorkspaceId: Record<string, number>;
-  baseRowMetaByWorkspaceId: ReadonlyMap<string, AgentRowRenderMeta>;
-  renderRow: (
-    metadata: FrontendWorkspaceMetadata,
-    opts?: CoalescedRowRenderOptions
-  ) => React.ReactNode;
+  /** `row` is undefined for a just-created chat that still renders in its draft's place. */
+  renderRow: (metadata: FrontendWorkspaceMetadata, row?: WorkspaceSidebarRow) => React.ReactNode;
 }
 
 function DraftAgentListItemWrapper(props: DraftAgentListItemWrapperProps) {
@@ -840,8 +870,6 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
   const XumLogo = theme === "dark" || theme.endsWith("-dark") ? XumLogoDark : XumLogoLight;
   const multiProjectWorkspacesEnabled = useExperimentValue(EXPERIMENT_IDS.MULTI_PROJECT_WORKSPACES);
 
-  // Mobile breakpoint for auto-closing sidebar
-  const MOBILE_BREAKPOINT = 768;
   const projectListScrollRef = useRef<HTMLDivElement | null>(null);
   const mobileScrollTopRef = useRef(0);
   const wasCollapsedRef = useRef(collapsed);
@@ -852,7 +880,7 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
 
   const persistMobileSidebarScrollTop = useCallback(
     (scrollTop: number) => {
-      if (window.innerWidth > MOBILE_BREAKPOINT) {
+      if (window.innerWidth > NARROW_VIEWPORT_MAX_WIDTH_PX) {
         return;
       }
 
@@ -861,11 +889,11 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
       const normalizedScrollTop = normalizeMobileScrollTop(scrollTop);
       updatePersistedState<number>(MOBILE_LEFT_SIDEBAR_SCROLL_TOP_KEY, normalizedScrollTop, 0);
     },
-    [MOBILE_BREAKPOINT, normalizeMobileScrollTop]
+    [normalizeMobileScrollTop]
   );
 
   useEffect(() => {
-    if (collapsed || window.innerWidth > MOBILE_BREAKPOINT) {
+    if (collapsed || window.innerWidth > NARROW_VIEWPORT_MAX_WIDTH_PX) {
       return;
     }
 
@@ -877,7 +905,7 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
     if (projectListScrollRef.current) {
       projectListScrollRef.current.scrollTop = normalizedScrollTop;
     }
-  }, [collapsed, MOBILE_BREAKPOINT, normalizeMobileScrollTop]);
+  }, [collapsed, normalizeMobileScrollTop]);
 
   useEffect(() => {
     const wasCollapsed = wasCollapsedRef.current;
@@ -900,7 +928,7 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
   const handleSelectWorkspace = useCallback(
     (selection: WorkspaceSelection) => {
       onSelectWorkspace(selection);
-      if (window.innerWidth <= MOBILE_BREAKPOINT && !collapsed) {
+      if (window.innerWidth <= NARROW_VIEWPORT_MAX_WIDTH_PX && !collapsed) {
         persistMobileSidebarScrollTop(mobileScrollTopRef.current);
         onToggleCollapsed();
       }
@@ -912,7 +940,7 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
   const handleAddWorkspace = useCallback(
     (projectPath: string, subProjectPath?: string) => {
       createWorkspaceDraft(projectPath, subProjectPath);
-      if (window.innerWidth <= MOBILE_BREAKPOINT && !collapsed) {
+      if (window.innerWidth <= NARROW_VIEWPORT_MAX_WIDTH_PX && !collapsed) {
         persistMobileSidebarScrollTop(mobileScrollTopRef.current);
         onToggleCollapsed();
       }
@@ -924,7 +952,7 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
   const handleOpenWorkspaceDraft = useCallback(
     (projectPath: string, draftId: string) => {
       openWorkspaceDraft(projectPath, draftId);
-      if (window.innerWidth <= MOBILE_BREAKPOINT && !collapsed) {
+      if (window.innerWidth <= NARROW_VIEWPORT_MAX_WIDTH_PX && !collapsed) {
         persistMobileSidebarScrollTop(mobileScrollTopRef.current);
         onToggleCollapsed();
       }
@@ -936,7 +964,7 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
     // Selecting null delegates to WorkspaceContext's home-navigation + selection reset flow.
     onSelectWorkspace(null);
     // Close sidebar on mobile
-    if (window.innerWidth <= MOBILE_BREAKPOINT && !collapsed) {
+    if (window.innerWidth <= NARROW_VIEWPORT_MAX_WIDTH_PX && !collapsed) {
       persistMobileSidebarScrollTop(mobileScrollTopRef.current);
       onToggleCollapsed();
     }
@@ -973,33 +1001,31 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
 
   const sectionExpansion = useSectionExpansion();
 
-  // Track parent workspaces whose reported child tasks are expanded.
-  const [expandedCompletedSubAgents, setExpandedCompletedSubAgents] = usePersistedState<
+  // Rows whose arrow shows what they created. Folded by default, also while agents work: the user
+  // asked for a list that stays clean until they open a row themselves.
+  const [unfoldedSubAgents, setUnfoldedSubAgents] = usePersistedState<Record<string, boolean>>(
+    EXPANDED_SUB_AGENTS_KEY,
+    {}
+  );
+  // Open "N finished" lines, by the workspace or task group that owns the line.
+  const [expandedFinishedSubAgents, setExpandedFinishedSubAgents] = usePersistedState<
     Record<string, boolean>
   >(EXPANDED_COMPLETED_SUB_AGENTS_KEY, {});
-  const toggleCompletedChildrenExpansion = useCallback(
-    (workspaceId: string) => {
-      setExpandedCompletedSubAgents((prev) =>
-        withRecordEntry(
-          prev,
-          workspaceId,
-          !(prev[workspaceId] ?? false),
-          SIDEBAR_EXPANSION_MAP_MAX_CHARS
-        )
-      );
-    },
-    [setExpandedCompletedSubAgents]
-  );
-  const expandedCompletedParentIds = new Set<string>();
-  for (const workspaces of sortedWorkspacesByProject.values()) {
-    for (const workspace of workspaces) {
-      // Persistence and presentation are intentionally independent: durable inactive tasks stay
-      // collapsed until the user asks to inspect them, so history never crowds the active list.
-      if (expandedCompletedSubAgents[workspace.id] === true) {
-        expandedCompletedParentIds.add(workspace.id);
-      }
-    }
-  }
+  const setFinishedSubAgentsExpanded = (ownerId: string, expanded: boolean) => {
+    setExpandedFinishedSubAgents((prev) =>
+      withRecordEntry(prev, ownerId, expanded || undefined, SIDEBAR_EXPANSION_MAP_MAX_CHARS)
+    );
+  };
+  const toggleSubAgents = (row: WorkspaceSidebarRow) => {
+    const unfold = row.meta.isUnfolded !== true;
+    setUnfoldedSubAgents((prev) =>
+      withRecordEntry(prev, row.id, unfold || undefined, SIDEBAR_EXPANSION_MAP_MAX_CHARS)
+    );
+    // With only finished agents, one click shows them instead of a line to click next. The line's
+    // state is set here, not derived, so rows never jump open when the last agent finishes. Next to
+    // unfinished agents the line keeps the state the user gave it.
+    if (row.hasOnlyFinished) setFinishedSubAgentsExpanded(row.id, unfold);
+  };
 
   // Task-group expansion survives reloads (D7). Keys are namespaced per group
   // kind: task:<parentWorkspaceId>:<groupId> / workflow:<parentWorkspaceId>:<runId>.
@@ -1356,27 +1382,27 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
     (projectPath: string) => {
       // Collapse the off-canvas sidebar on mobile before opening settings so its
       // backdrop is not left blocking the page when settings closes.
-      if (window.innerWidth <= MOBILE_BREAKPOINT && !collapsed) {
+      if (window.innerWidth <= NARROW_VIEWPORT_MAX_WIDTH_PX && !collapsed) {
         persistMobileSidebarScrollTop(mobileScrollTopRef.current);
         onToggleCollapsed();
       }
       // Navigate to Settings → Secrets with the project pre-selected.
       settings.open("secrets", { secretsProjectPath: projectPath });
     },
-    [MOBILE_BREAKPOINT, collapsed, onToggleCollapsed, persistMobileSidebarScrollTop, settings]
+    [collapsed, onToggleCollapsed, persistMobileSidebarScrollTop, settings]
   );
 
   const handleOpenInstructions = useCallback(
     (projectPath: string) => {
       // Same mobile collapse behavior as handleOpenSecrets.
-      if (window.innerWidth <= MOBILE_BREAKPOINT && !collapsed) {
+      if (window.innerWidth <= NARROW_VIEWPORT_MAX_WIDTH_PX && !collapsed) {
         persistMobileSidebarScrollTop(mobileScrollTopRef.current);
         onToggleCollapsed();
       }
       // Navigate to Settings → Instructions with the project pre-selected.
       settings.open("instructions", { instructionsProjectPath: projectPath });
     },
-    [MOBILE_BREAKPOINT, collapsed, onToggleCollapsed, persistMobileSidebarScrollTop, settings]
+    [collapsed, onToggleCollapsed, persistMobileSidebarScrollTop, settings]
   );
 
   const closeProjectContextMenu = useCallback(() => {
@@ -1711,17 +1737,26 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
         )
       : flatRowsBeforePromotionFilter;
   const flatDepthByWorkspaceId = computeWorkspaceDepthMap(flatRowsForDisplay);
-  const visibleFlatWorkspaces = filterVisibleAgentRows(
-    flatRowsForDisplay,
-    expandedCompletedParentIds,
-    { isWorkspaceLiveActive, hasActiveBashMonitor }
-  );
-  const flatRowMetaByWorkspaceId = computeAgentRowRenderMeta(
-    flatRowsForDisplay,
-    flatDepthByWorkspaceId,
-    expandedCompletedParentIds,
-    { isWorkspaceLiveActive, hasActiveBashMonitor }
-  );
+  // Every row that has an arrow: something listed is nested under it.
+  const foldableWorkspaceIds = new Set<string>();
+  const nestableRows = hideSubAgentRows
+    ? excludeSubAgentRows(allSidebarWorkspaces)
+    : allSidebarWorkspaces;
+  for (const creatorId of placeInCreatorTree(nestableRows).values()) {
+    if (creatorId != null) foldableWorkspaceIds.add(creatorId);
+  }
+  const hasUnfoldedRows = [...foldableWorkspaceIds].some((id) => unfoldedSubAgents[id] === true);
+  const toggleAllSubAgents = () => {
+    setExpandedFinishedSubAgents({});
+    setUnfoldedSubAgents(
+      hasUnfoldedRows
+        ? {}
+        : trimRecordToChars(
+            Object.fromEntries([...foldableWorkspaceIds].map((id) => [id, true])),
+            SIDEBAR_EXPANSION_MAP_MAX_CHARS
+          )
+    );
+  };
   // Drafts render first, above the pinned block, so the chat being composed is
   // always at the top of the list (project view orders them the same way).
   // Pinned roots (their subtrees stay adjacent and never age out) still render
@@ -1736,12 +1771,8 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
       if (inPinnedSubtree) flatPinnedRowIds.add(row.id);
     }
   }
-  const visiblePinnedFlatWorkspaces = visibleFlatWorkspaces.filter((row) =>
-    flatPinnedRowIds.has(row.id)
-  );
-  const visibleUnpinnedFlatWorkspaces = visibleFlatWorkspaces.filter(
-    (row) => !flatPinnedRowIds.has(row.id)
-  );
+  const pinnedFlatWorkspaces = flatRowsForDisplay.filter((row) => flatPinnedRowIds.has(row.id));
+  const unpinnedFlatWorkspaces = flatRowsForDisplay.filter((row) => !flatPinnedRowIds.has(row.id));
   if (flatSidebarEnabled) {
     // Track runs that are (or were, this session) active so their groups stay
     // mounted across step gaps (mirrors the grouped per-project seeding).
@@ -1772,23 +1803,36 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
     workflowRunNamesRef.current.get(runId)?.name;
   const delegatedActivityByWorkspaceId = computeDelegatedActivityByWorkspaceId(
     allSidebarWorkspaces,
-    { isWorkspaceLiveActive, hasActiveBashMonitor }
+    { isWorkspaceLiveActive, hasActiveBashMonitor, hideSubAgentRows }
   );
-  const subAgentsSummaryByWorkspaceId = hideSubAgentRows
-    ? computeSubAgentsSummaryByWorkspaceId(allSidebarWorkspaces, {
-        isWorkspaceLiveActive,
-        hasActiveBashMonitor,
-        getActiveWorkflowRunIds,
-        getWorkflowRunName,
-      })
+  const subAgentsSummaryOptions = {
+    isWorkspaceLiveActive,
+    hasActiveBashMonitor,
+    getActiveWorkflowRunIds,
+    getWorkflowRunName,
+    isAwaitingUserQuestion: (workspaceId: string) =>
+      getWorkspaceAttentionSignal(workspaceStore, workspaceId)?.awaitingUserQuestion === true,
+    hasSystemError: (workspaceId: string) =>
+      getWorkspaceAttentionSignal(workspaceStore, workspaceId)?.hasSystemError === true,
+  };
+  const hiddenSubAgentsSummaries = hideSubAgentRows
+    ? computeSubAgentsSummaryByWorkspaceId(allSidebarWorkspaces, subAgentsSummaryOptions)
     : null;
-  // In hide mode every row gets at least the empty summary: rows without
-  // counted descendants still show a workflow line for their own active runs
-  // (step gaps between transient workers leave no countable descendants).
-  const getHiddenSubAgentsSummary = (workspaceId: string): WorkspaceSubAgentsSummary | undefined =>
-    subAgentsSummaryByWorkspaceId
-      ? (subAgentsSummaryByWorkspaceId.get(workspaceId) ?? EMPTY_HIDDEN_SUBAGENTS_SUMMARY)
-      : undefined;
+  // A folded row also hides the workspaces it created, so it counts everything nested under it.
+  const foldedSummaries = computeSubAgentsSummaryByWorkspaceId(allSidebarWorkspaces, {
+    ...subAgentsSummaryOptions,
+    parentById: placeInCreatorTree(allSidebarWorkspaces),
+  });
+  // A row that hides others gets at least the empty summary: rows without counted descendants
+  // still show a workflow line for their own active runs (step gaps between transient workers
+  // leave no countable descendants).
+  const getHiddenSubAgentsSummary = (
+    workspaceId: string,
+    isFolded: boolean
+  ): WorkspaceSubAgentsSummary | undefined => {
+    const summaries = isFolded ? foldedSummaries : hiddenSubAgentsSummaries;
+    return summaries ? (summaries.get(workspaceId) ?? EMPTY_HIDDEN_SUBAGENTS_SUMMARY) : undefined;
+  };
 
   const singleProjectWorkspacesByProject = new Map<string, FrontendWorkspaceMetadata[]>();
   const scratchWorkspacesById = new Map<string, FrontendWorkspaceMetadata>();
@@ -1826,18 +1870,6 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
   // them (orphans and malformed-cycle rows still count, matching display).
   const topLevelScratchWorkspaces = excludeSubAgentRows(scratchWorkspaces);
   const scratchRowsForDisplay = hideSubAgentRows ? topLevelScratchWorkspaces : scratchWorkspaces;
-  const scratchDepthByWorkspaceId = computeWorkspaceDepthMap(scratchRowsForDisplay);
-  const visibleScratchWorkspaces = filterVisibleAgentRows(
-    scratchRowsForDisplay,
-    expandedCompletedParentIds,
-    { isWorkspaceLiveActive, hasActiveBashMonitor }
-  );
-  const scratchRowMetaByWorkspaceId = computeAgentRowRenderMeta(
-    scratchRowsForDisplay,
-    scratchDepthByWorkspaceId,
-    expandedCompletedParentIds,
-    { isWorkspaceLiveActive, hasActiveBashMonitor }
-  );
   const isScratchSectionExpanded = expandedProjectsList.includes(SCRATCH_SIDEBAR_SECTION_ID);
   const scratchDrafts = (workspaceDraftsByProject[SCRATCH_PROJECT_CONFIG_KEY] ?? [])
     .slice()
@@ -1863,18 +1895,6 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
   const multiProjectRowsForDisplay = hideSubAgentRows
     ? topLevelMultiProjectWorkspaces
     : multiProjectWorkspaces;
-  const multiProjectDepthByWorkspaceId = computeWorkspaceDepthMap(multiProjectRowsForDisplay);
-  const visibleMultiProjectWorkspaces = filterVisibleAgentRows(
-    multiProjectRowsForDisplay,
-    expandedCompletedParentIds,
-    { isWorkspaceLiveActive, hasActiveBashMonitor }
-  );
-  const multiProjectRowMetaByWorkspaceId = computeAgentRowRenderMeta(
-    multiProjectRowsForDisplay,
-    multiProjectDepthByWorkspaceId,
-    expandedCompletedParentIds,
-    { isWorkspaceLiveActive, hasActiveBashMonitor }
-  );
   const isMultiProjectSectionExpanded = expandedProjectsList.includes(
     MULTI_PROJECT_SIDEBAR_SECTION_ID
   );
@@ -2106,76 +2126,17 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
     workspaceStore,
   ]);
 
-  // ── Shared coalesced list pipeline ──────────────────────────────────────
-  // One rendering pipeline for every workspace list (grouped project sections
-  // and the flat chat list): age tiers, task-group coalescing (best-of and
-  // workflow runs), retained workflow headers, and connector geometry. Only
-  // row presentation differs per list, injected via ctx.renderRow.
-  const renderCoalescedWorkspaceList = (
-    workspaces: FrontendWorkspaceMetadata[],
-    allRowsForTaskGroupCoalescing: FrontendWorkspaceMetadata[],
-    ctx: CoalescedWorkspaceListContext
-  ): React.ReactNode => {
-    // With age grouping disabled, keep every workspace in the recent path
-    // (flat recency-sorted list); full-length empty buckets preserve
-    // tier-index assumptions below.
-    const { recent: topVisibleRows, buckets } = ageGroupingEnabled
-      ? partitionWorkspacesByAge(workspaces, workspaceRecency)
-      : {
-          recent: workspaces,
-          buckets: AGE_THRESHOLDS_DAYS.map((): FrontendWorkspaceMetadata[] => []),
-        };
+  // ── Shared list pipeline ────────────────────────────────────────────────
+  // One rendering pipeline for every workspace list: folding, task groups (best-of and workflow
+  // runs), finished lines and connector geometry come from buildSidebarRows, then age tiers split
+  // the top-level rows. Only row presentation differs per list, injected via ctx.renderRow.
 
-    const expandedTierVisibleIds = new Set<string>();
-    const markExpandedTierRowsVisible = (tierIndex: number): void => {
-      const bucket = buckets[tierIndex];
-      const remainingCount = buckets
-        .slice(tierIndex)
-        .reduce((sum, bucketRows) => sum + bucketRows.length, 0);
-      if (remainingCount === 0) {
-        return;
-      }
-
-      const tierKey = `${ctx.tierKeyPrefix}:${tierIndex}`;
-      const isTierExpanded = expandedOldWorkspaces[tierKey] ?? false;
-      if (!isTierExpanded) {
-        return;
-      }
-
-      for (const workspace of bucket) {
-        expandedTierVisibleIds.add(workspace.id);
-      }
-
-      const nextTier = findNextNonEmptyTier(buckets, tierIndex + 1);
-      if (nextTier !== -1) {
-        markExpandedTierRowsVisible(nextTier);
-      }
-    };
-
-    const firstTier = findNextNonEmptyTier(buckets, 0);
-    if (firstTier !== -1) {
-      markExpandedTierRowsVisible(firstTier);
-    }
-
-    // Connector geometry should match the rows users can currently see,
-    // not hidden siblings parked behind collapsed age tiers.
-    const visibleRowIds = new Set<string>([
-      ...topVisibleRows.map((workspace) => workspace.id),
-      ...expandedTierVisibleIds,
-    ]);
-    const visibleRows = workspaces.filter((workspace) => visibleRowIds.has(workspace.id));
-    // Coalesce grouped task rows (best-of + workflow runs)
-    // before deriving connector geometry: headers join the row model
-    // as synthetic nodes so trunks/elbows stay continuous (D5).
-    const taskGroups = computeSidebarTaskGroups({
-      rows: visibleRows,
-      allRows: allRowsForTaskGroupCoalescing,
-      selectedWorkspaceId: selectedWorkspace?.workspaceId,
-      isWorkspaceLiveActive,
-      hasActiveBashMonitor,
-    });
-
-    for (const group of taskGroups.groupsByStorageKey.values()) {
+  /** Headers of active workflow runs that have no worker row between two steps, per parent. */
+  const retainWorkflowGroups = (
+    rows: readonly FrontendWorkspaceMetadata[],
+    groups: ReadonlyMap<string, SidebarTaskGroupModel>
+  ): ReadonlyMap<string, SidebarTaskGroupModel[]> => {
+    for (const group of groups.values()) {
       if (
         group.kind === "workflow" &&
         (group.hasActiveMember || sessionActiveTaskGroupKeysRef.current.has(group.storageKey))
@@ -2184,9 +2145,10 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
       }
     }
 
-    const retainedWorkflowGroupsByParentId = new Map<string, SidebarTaskGroupModel[]>();
+    const rowIds = new Set(rows.map((row) => row.id));
+    const retainedByParentId = new Map<string, SidebarTaskGroupModel[]>();
     for (const [storageKey, retainedGroup] of retainedWorkflowTaskGroupsRef.current) {
-      if (taskGroups.groupsByStorageKey.has(storageKey)) {
+      if (groups.has(storageKey)) {
         continue;
       }
       if (!isWorkflowRunActive(retainedGroup.parentWorkspaceId, retainedGroup.id)) {
@@ -2196,15 +2158,12 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
       }
       // The parent's hidden-sub-agents summary replaces retained
       // workflow headers while sub-agent rows are hidden.
-      if (hideSubAgentRows) {
-        continue;
-      }
-      if (!visibleRowIds.has(retainedGroup.parentWorkspaceId)) {
+      if (hideSubAgentRows || !rowIds.has(retainedGroup.parentWorkspaceId)) {
         continue;
       }
 
-      const groups = retainedWorkflowGroupsByParentId.get(retainedGroup.parentWorkspaceId) ?? [];
-      groups.push({
+      const parentGroups = retainedByParentId.get(retainedGroup.parentWorkspaceId) ?? [];
+      parentGroups.push({
         ...retainedGroup,
         displayMembers: [],
         // The workflow run itself remains active between transient worker
@@ -2214,207 +2173,88 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
         runActiveWithoutMembers: true,
         hasActiveMember: true,
       });
-      retainedWorkflowGroupsByParentId.set(retainedGroup.parentWorkspaceId, groups);
+      retainedByParentId.set(retainedGroup.parentWorkspaceId, parentGroups);
     }
+    return retainedByParentId;
+  };
 
-    const rowNodes: SidebarVisibleRowNode[] = [];
-    const seenGroupKeys = new Set<string>();
-    for (const workspace of visibleRows) {
-      const groupKey = taskGroups.memberGroupStorageKeyByWorkspaceId.get(workspace.id);
-      const group = groupKey != null ? taskGroups.groupsByStorageKey.get(groupKey) : undefined;
-      if (group != null) {
-        if (seenGroupKeys.has(group.storageKey)) {
-          continue;
-        }
-        seenGroupKeys.add(group.storageKey);
-        const anchorMeta = ctx.baseRowMetaByWorkspaceId.get(workspace.id);
-        const headerDepth = anchorMeta?.depth ?? ctx.depthByWorkspaceId[workspace.id] ?? 0;
-        rowNodes.push({
-          id: group.storageKey,
-          parentId: anchorMeta?.visibleParentWorkspaceId ?? group.parentWorkspaceId,
-          depth: headerDepth,
-          isRunning: group.runningCount > 0,
-          baseMeta: {
-            depth: headerDepth,
-            rowKind: "subagent",
-            connectorPosition: "single",
-            connectorStartsAtParent: false,
-            sharedTrunkActiveThroughRow: false,
-            sharedTrunkActiveBelowRow: false,
-            ancestorTrunks: [],
-            hasHiddenCompletedChildren: false,
-            visibleCompletedChildrenCount: 0,
-          },
-        });
-        continue;
-      }
-
-      const baseRowMeta = ctx.baseRowMetaByWorkspaceId.get(workspace.id);
-      if (!baseRowMeta) {
-        continue;
-      }
-      rowNodes.push({
-        id: workspace.id,
-        parentId: baseRowMeta.visibleParentWorkspaceId ?? workspace.parentWorkspaceId,
-        depth: baseRowMeta.depth,
-        isRunning: isSidebarSubAgentRunning(workspace, {
-          isWorkspaceLiveActive,
-          hasActiveBashMonitor,
-        }),
-        baseMeta: baseRowMeta,
-      });
-      for (const retainedGroup of retainedWorkflowGroupsByParentId.get(workspace.id) ?? []) {
-        const headerDepth = baseRowMeta.depth + 1;
-        rowNodes.push({
-          id: retainedGroup.storageKey,
-          parentId: workspace.id,
-          depth: headerDepth,
-          isRunning: true,
-          baseMeta: {
-            depth: headerDepth,
-            rowKind: "subagent",
-            connectorPosition: "single",
-            connectorStartsAtParent: false,
-            sharedTrunkActiveThroughRow: false,
-            sharedTrunkActiveBelowRow: false,
-            ancestorTrunks: [],
-            hasHiddenCompletedChildren: false,
-            visibleCompletedChildrenCount: 0,
-          },
-        });
-      }
+  const isTaskGroupExpanded = (group: SidebarTaskGroupModel): boolean => {
+    if (group.kind === "workflow" && group.hasActiveMember) {
+      sessionActiveTaskGroupKeysRef.current.add(group.storageKey);
     }
-    const rowMetaByVisibleWorkspaceId = computeRowMetaForVisibleNodes(rowNodes);
+    const defaultExpanded =
+      group.kind === "workflow" &&
+      (group.hasActiveMember || sessionActiveTaskGroupKeysRef.current.has(group.storageKey));
+    return expandedTaskGroups[group.storageKey] ?? defaultExpanded;
+  };
 
-    // Expanded members hang off their header row, so their connector
-    // meta derives from the header's computed geometry.
-    const memberMetaByWorkspaceId = new Map<string, AgentRowRenderMeta>();
-    for (const group of taskGroups.groupsByStorageKey.values()) {
-      const headerMeta = rowMetaByVisibleWorkspaceId.get(group.storageKey);
-      if (headerMeta == null) {
-        continue;
-      }
-      for (const [memberId, memberMeta] of computeTaskGroupMemberRowMeta({
-        group,
-        headerMeta,
-        headerDepth: headerMeta.depth,
-        isWorkspaceLiveActive,
-        hasActiveBashMonitor,
-      })) {
-        memberMetaByWorkspaceId.set(memberId, memberMeta);
-      }
+  const renderSidebarRow = (row: SidebarRow, ctx: WorkspaceListContext): React.ReactNode => {
+    if (row.kind === "workspace") {
+      return ctx.renderRow(row.workspace, row);
     }
-
-    const renderTaskGroupRows = (group: SidebarTaskGroupModel): React.ReactNode[] => {
-      const headerMeta = rowMetaByVisibleWorkspaceId.get(group.storageKey);
-      const headerDepth =
-        headerMeta?.depth ??
-        ctx.depthByWorkspaceId[group.anchorId] ??
-        (ctx.depthByWorkspaceId[group.parentWorkspaceId] ?? -1) + 1;
-
-      if (group.kind === "workflow" && group.hasActiveMember) {
-        sessionActiveTaskGroupKeysRef.current.add(group.storageKey);
-      }
-      const defaultExpanded =
-        group.kind === "workflow" &&
-        (group.hasActiveMember || sessionActiveTaskGroupKeysRef.current.has(group.storageKey));
-      const isExpanded = expandedTaskGroups[group.storageKey] ?? defaultExpanded;
-      const isGroupSelected = group.allMembers.some(
-        (member) => member.id === visibleSelectedWorkspaceId
-      );
-
-      const headerRow = (
-        <TaskGroupListItem
-          groupId={group.id}
-          title={group.title}
-          kind={group.kind}
-          sectionId={ctx.sectionId}
-          depth={headerDepth}
-          totalCount={group.totalCount}
-          visibleCount={group.displayMembers.length}
-          completedCount={group.completedCount}
-          isRunActive={group.runActiveWithoutMembers === true}
-          runningCount={group.runningCount}
-          queuedCount={group.queuedCount}
-          interruptedCount={group.interruptedCount}
-          isExpanded={isExpanded}
-          isSelected={isGroupSelected}
-          onToggle={() => {
-            toggleTaskGroupExpansion(group.storageKey, isExpanded);
-          }}
-        />
-      );
-      const renderedRows: React.ReactNode[] = [
-        headerMeta != null ? (
-          <SubAgentListItem
-            key={`task-group:${group.storageKey}`}
-            connectorPosition={headerMeta.connectorPosition}
-            connectorStartsAtParent={headerMeta.connectorStartsAtParent}
-            sharedTrunkActiveThroughRow={headerMeta.sharedTrunkActiveThroughRow}
-            sharedTrunkActiveBelowRow={headerMeta.sharedTrunkActiveBelowRow}
-            ancestorTrunks={headerMeta.ancestorTrunks.map((trunk) => ({
-              left: getAncestorRailX(trunk.depth, "default"),
-              active: trunk.active,
-            }))}
-            connectorRailX={getSubAgentParentRailX(headerDepth, "default")}
-            childStatusCenterX={getSubAgentChildStatusCenterX(headerDepth)}
-            isSelected={isGroupSelected}
-            isElbowActive={group.runActiveWithoutMembers === true || group.runningCount > 0}
-          >
-            {headerRow}
-          </SubAgentListItem>
+    const isSelected =
+      row.kind === "group"
+        ? row.group.allMembers.some((member) => member.id === visibleSelectedWorkspaceId)
+        : row.meta.foldedSelectionTitle != null;
+    return (
+      <SubAgentListItem key={row.id} meta={row.meta} isSelected={isSelected}>
+        {row.kind === "finished" ? (
+          <FinishedSubAgentsRow
+            ownerId={row.ownerId}
+            count={row.count}
+            depth={row.meta.depth}
+            isExpanded={row.isExpanded}
+            isSelected={isSelected}
+            onToggle={() => setFinishedSubAgentsExpanded(row.ownerId, !row.isExpanded)}
+          />
         ) : (
-          <React.Fragment key={`task-group:${group.storageKey}`}>{headerRow}</React.Fragment>
-        ),
-      ];
+          <TaskGroupListItem
+            groupId={row.group.id}
+            title={row.group.title}
+            kind={row.group.kind}
+            depth={row.meta.depth}
+            totalCount={row.group.totalCount}
+            visibleCount={row.group.allMembers.length}
+            completedCount={row.group.completedCount}
+            isRunActive={row.group.runActiveWithoutMembers === true}
+            runningCount={row.group.runningCount}
+            queuedCount={row.group.queuedCount}
+            interruptedCount={row.group.interruptedCount}
+            isExpanded={row.isExpanded}
+            isSelected={isSelected}
+            onToggle={() => toggleTaskGroupExpansion(row.group.storageKey, row.isExpanded)}
+          />
+        )}
+      </SubAgentListItem>
+    );
+  };
 
-      if (isExpanded) {
-        for (const member of group.displayMembers) {
-          renderedRows.push(
-            ctx.renderRow(member, {
-              sectionId: ctx.sectionId,
-              rowRenderMeta: memberMetaByWorkspaceId.get(member.id) ?? null,
-              depthOverride: getTaskGroupMemberDepth(headerDepth),
-              keyOverride: `task-group-member:${group.storageKey}:${member.id}`,
-              subAgentConnectorLayout: "task-group-member",
-              taskGroupHeaderTitle: group.title,
-            })
-          );
-        }
-      }
-      return renderedRows;
-    };
+  const renderWorkspaceList = (
+    workspaces: FrontendWorkspaceMetadata[],
+    ctx: WorkspaceListContext
+  ): React.ReactNode => {
+    const { roots, rowsByRootId } = buildSidebarRows({
+      rows: workspaces,
+      isUnfolded: (workspaceId) => unfoldedSubAgents[workspaceId] === true,
+      isFinishedExpanded: (ownerId) => expandedFinishedSubAgents[ownerId] === true,
+      isGroupExpanded: isTaskGroupExpanded,
+      retainGroups: (groups) => retainWorkflowGroups(workspaces, groups),
+      selectedWorkspaceId: visibleSelectedWorkspaceId ?? undefined,
+      isWorkspaceLiveActive,
+      hasActiveBashMonitor,
+    });
+    const renderRoots = (rootWorkspaces: FrontendWorkspaceMetadata[]): React.ReactNode[] =>
+      rootWorkspaces.flatMap((root) =>
+        (rowsByRootId.get(root.id) ?? []).map((row) => renderSidebarRow(row, ctx))
+      );
 
-    const renderWorkspaceRows = (rows: FrontendWorkspaceMetadata[]): React.ReactNode[] => {
-      const renderedRows: React.ReactNode[] = [];
-
-      for (const workspace of rows) {
-        const groupKey = taskGroups.memberGroupStorageKeyByWorkspaceId.get(workspace.id);
-        const group = groupKey != null ? taskGroups.groupsByStorageKey.get(groupKey) : undefined;
-        if (group == null) {
-          renderedRows.push(
-            ctx.renderRow(workspace, {
-              sectionId: ctx.sectionId,
-              rowRenderMeta: rowMetaByVisibleWorkspaceId.get(workspace.id),
-            })
-          );
-          for (const retainedGroup of retainedWorkflowGroupsByParentId.get(workspace.id) ?? []) {
-            renderedRows.push(...renderTaskGroupRows(retainedGroup));
-          }
-          continue;
-        }
-
-        if (group.anchorId !== workspace.id) {
-          // Non-anchor members render under the group header at the
-          // anchor's position (D5), so suppress them here.
-          continue;
-        }
-
-        renderedRows.push(...renderTaskGroupRows(group));
-      }
-
-      return renderedRows;
-    };
+    const { tierKeyPrefix } = ctx;
+    // Without age grouping the list stays flat and recency-sorted.
+    if (tierKeyPrefix == null || !ageGroupingEnabled) {
+      return renderRoots(roots);
+    }
+    const { recent, buckets } = partitionWorkspacesByAge(roots, workspaceRecency);
+    const firstTier = findNextNonEmptyTier(buckets, 0);
 
     const renderTier = (tierIndex: number): React.ReactNode => {
       const bucket = buckets[tierIndex];
@@ -2422,7 +2262,7 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
 
       if (remainingCount === 0) return null;
 
-      const tierKey = `${ctx.tierKeyPrefix}:${tierIndex}`;
+      const tierKey = `${tierKeyPrefix}:${tierIndex}`;
       const isTierExpanded = expandedOldWorkspaces[tierKey] ?? false;
       const thresholdDays = AGE_THRESHOLDS_DAYS[tierIndex];
       const thresholdLabel = formatDaysThreshold(thresholdDays);
@@ -2462,7 +2302,7 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
           </button>
           {isTierExpanded && (
             <>
-              {renderWorkspaceRows(bucket)}
+              {renderRoots(bucket)}
               {(() => {
                 const nextTier = findNextNonEmptyTier(buckets, tierIndex + 1);
                 return nextTier !== -1 ? renderTier(nextTier) : null;
@@ -2475,52 +2315,50 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
 
     return (
       <>
-        {renderWorkspaceRows(topVisibleRows)}
+        {renderRoots(recent)}
         {firstTier !== -1 && renderTier(firstTier)}
       </>
     );
   };
 
+  /** What the row tree and live state say about a workspace row; the same in every list. */
+  const getSharedRowProps = (
+    metadata: FrontendWorkspaceMetadata,
+    row: WorkspaceSidebarRow | undefined
+  ) => ({
+    metadata,
+    isSelected: visibleSelectedWorkspaceId === metadata.id,
+    isArchiving: archivingWorkspaceIds.has(metadata.id),
+    isRemoving: removingWorkspaceIds.has(metadata.id) || metadata.isRemoving === true,
+    onSelectWorkspace: handleSelectWorkspace,
+    onForkWorkspace: handleForkWorkspace,
+    onArchiveWorkspace: handleArchiveWorkspace,
+    onCancelCreation: handleCancelWorkspaceCreation,
+    onPinnedReorderDrop: handlePinnedReorderDrop,
+    rowRenderMeta: row?.meta,
+    taskGroupHeaderTitle: row?.groupTitle,
+    delegatedActivity: delegatedActivityByWorkspaceId.get(metadata.id),
+    hiddenSubAgentsSummary: getHiddenSubAgentsSummary(metadata.id, row?.meta.isUnfolded === false),
+    getWorkflowRunName,
+    onToggleSubAgents: row?.meta.isUnfolded != null ? () => toggleSubAgents(row) : undefined,
+  });
+
   const renderFlatRow = (
     metadata: FrontendWorkspaceMetadata,
-    opts?: CoalescedRowRenderOptions
+    row?: WorkspaceSidebarRow
   ): React.ReactNode => {
-    const rowRenderMeta =
-      opts?.rowRenderMeta === undefined
-        ? flatRowMetaByWorkspaceId.get(metadata.id)
-        : (opts.rowRenderMeta ?? undefined);
     const badge = getFlatProjectBadge(metadata);
     return (
       <AgentListItem
-        key={opts?.keyOverride ?? metadata.id}
-        metadata={metadata}
+        key={metadata.id}
+        {...getSharedRowProps(metadata, row)}
         projectPath={metadata.projectPath}
         projectName={metadata.projectName}
         projectBadgeName={badge?.name}
         projectBadgeColor={badge?.color}
         projectBadgeIcon={badge?.icon}
-        isSelected={visibleSelectedWorkspaceId === metadata.id}
-        isArchiving={archivingWorkspaceIds.has(metadata.id)}
-        isRemoving={removingWorkspaceIds.has(metadata.id) || metadata.isRemoving === true}
-        onSelectWorkspace={handleSelectWorkspace}
-        onForkWorkspace={handleForkWorkspace}
         onStopRuntime={handleStopRuntime}
-        onArchiveWorkspace={handleArchiveWorkspace}
-        onCancelCreation={handleCancelWorkspaceCreation}
-        depth={
-          opts?.depthOverride ?? rowRenderMeta?.depth ?? flatDepthByWorkspaceId[metadata.id] ?? 0
-        }
         pinnedReorderGroup={FLAT_PINNED_REORDER_GROUP}
-        onPinnedReorderDrop={handlePinnedReorderDrop}
-        rowRenderMeta={rowRenderMeta}
-        subAgentConnectorLayout={opts?.subAgentConnectorLayout}
-        taskGroupHeaderTitle={opts?.taskGroupHeaderTitle}
-        isWorkspaceLiveActive={isWorkspaceLiveActive(metadata.id)}
-        delegatedActivity={delegatedActivityByWorkspaceId.get(metadata.id)}
-        hiddenSubAgentsSummary={getHiddenSubAgentsSummary(metadata.id)}
-        getWorkflowRunName={getWorkflowRunName}
-        completedChildrenExpanded={expandedCompletedParentIds.has(metadata.id)}
-        onToggleCompletedChildren={toggleCompletedChildrenExpansion}
       />
     );
   };
@@ -2590,29 +2428,25 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
       {/* Drafts lead the list without a section label of their own. */}
       <FlatChatSection
         label="Pinned"
-        rowCount={visiblePinnedFlatWorkspaces.length}
+        rowCount={pinnedFlatWorkspaces.length}
         rowsAbove={flatDrafts.length}
         expanded={sectionExpansion.isExpanded(FLAT_PINNED_SECTION_KEY)}
         onToggle={() => sectionExpansion.toggle(FLAT_PINNED_SECTION_KEY)}
       >
-        {renderCoalescedWorkspaceList(visiblePinnedFlatWorkspaces, flatRowsForDisplay, {
+        {renderWorkspaceList(pinnedFlatWorkspaces, {
           tierKeyPrefix: "flat",
-          depthByWorkspaceId: flatDepthByWorkspaceId,
-          baseRowMetaByWorkspaceId: flatRowMetaByWorkspaceId,
           renderRow: renderFlatRow,
         })}
       </FlatChatSection>
       <FlatChatSection
         label="Recent"
-        rowCount={visibleUnpinnedFlatWorkspaces.length}
-        rowsAbove={flatDrafts.length + visiblePinnedFlatWorkspaces.length}
+        rowCount={unpinnedFlatWorkspaces.length}
+        rowsAbove={flatDrafts.length + pinnedFlatWorkspaces.length}
         expanded={sectionExpansion.isExpanded(FLAT_RECENT_SECTION_KEY)}
         onToggle={() => sectionExpansion.toggle(FLAT_RECENT_SECTION_KEY)}
       >
-        {renderCoalescedWorkspaceList(visibleUnpinnedFlatWorkspaces, flatRowsForDisplay, {
+        {renderWorkspaceList(unpinnedFlatWorkspaces, {
           tierKeyPrefix: "flat",
-          depthByWorkspaceId: flatDepthByWorkspaceId,
-          baseRowMetaByWorkspaceId: flatRowMetaByWorkspaceId,
           renderRow: renderFlatRow,
         })}
       </FlatChatSection>
@@ -2651,44 +2485,52 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
                     <XumLogo className="h-5 w-auto" aria-hidden="true" />
                   </button>
                 </div>
-                {flatSidebarEnabled ? (
-                  // Flat mode puts "New chat" (the frequent action) in the header and
-                  // shrinks "Add project" to a distinct folder icon so the two
-                  // header actions never show the same "+" glyph side by side.
-                  <div className="flex shrink-0 items-center gap-1">
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <button
-                          onClick={() => onAddProject()}
-                          aria-label="Add project"
-                          className="text-secondary hover:bg-hover hover:border-border-light flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded border border-transparent bg-transparent transition-all duration-200"
-                        >
-                          <FolderPlus className="h-4 w-4" strokeWidth={1.8} />
-                        </button>
-                      </TooltipTrigger>
-                      <TooltipContent>Add project</TooltipContent>
-                    </Tooltip>
-                    {/* text-muted at rest and the foreground on hover: text-secondary missed WCAG
+                <div className="flex shrink-0 items-center gap-1">
+                  {foldableWorkspaceIds.size > 0 && (
+                    <FoldAllSubAgentsButton
+                      hasUnfoldedRows={hasUnfoldedRows}
+                      onToggle={toggleAllSubAgents}
+                    />
+                  )}
+                  {flatSidebarEnabled ? (
+                    // Flat mode puts "New chat" (the frequent action) in the header and
+                    // shrinks "Add project" to a distinct folder icon so the two
+                    // header actions never show the same "+" glyph side by side.
+                    <>
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <button
+                            onClick={() => onAddProject()}
+                            aria-label="Add project"
+                            className="text-secondary hover:bg-hover hover:border-border-light flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded border border-transparent bg-transparent transition-all duration-200"
+                          >
+                            <FolderPlus className="h-4 w-4" strokeWidth={1.8} />
+                          </button>
+                        </TooltipTrigger>
+                        <TooltipContent>Add project</TooltipContent>
+                      </Tooltip>
+                      {/* text-muted at rest and the foreground on hover: text-secondary missed WCAG
                         AA in the dark themes, and on the hover background in every theme (#6010). */}
+                      <button
+                        onClick={handleAddFlatWorkspace}
+                        className="text-muted hover:text-foreground hover:bg-hover hover:border-border-light flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded border border-transparent bg-transparent px-1.5 text-xs transition-all duration-200"
+                      >
+                        <SquarePen className="h-3.5 w-3.5" strokeWidth={1.8} />
+                        <span>New chat</span>
+                      </button>
+                    </>
+                  ) : (
                     <button
-                      onClick={handleAddFlatWorkspace}
-                      className="text-muted hover:text-foreground hover:bg-hover hover:border-border-light flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded border border-transparent bg-transparent px-1.5 text-xs transition-all duration-200"
+                      onClick={() => onAddProject()}
+                      aria-label="Add project"
+                      // text-content-secondary: the light theme's text-secondary is 2.9:1 (#5950).
+                      className="text-content-secondary hover:bg-hover hover:text-foreground hover:border-border-light flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded border border-transparent bg-transparent px-1.5 text-xs transition-all duration-200"
                     >
-                      <SquarePen className="h-3.5 w-3.5" strokeWidth={1.8} />
-                      <span>New chat</span>
+                      <span className="text-base leading-none">+</span>
+                      <span>Add Project</span>
                     </button>
-                  </div>
-                ) : (
-                  <button
-                    onClick={() => onAddProject()}
-                    aria-label="Add project"
-                    // text-content-secondary: the light theme's text-secondary is 2.9:1 (#5950).
-                    className="text-content-secondary hover:bg-hover hover:text-foreground hover:border-border-light flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded border border-transparent bg-transparent px-1.5 text-xs transition-all duration-200"
-                  >
-                    <span className="text-base leading-none">+</span>
-                    <span>Add Project</span>
-                  </button>
-                )}
+                  )}
+                </div>
               </div>
               <ScrollArea
                 className="flex-1"
@@ -2741,7 +2583,7 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
                       </Tooltip>
                     </div>
                     {isScratchSectionExpanded && (
-                      <div className="pt-1 pb-1">
+                      <div className={cn(NESTED_LIST_INDENT_CLASS, "pt-1 pb-1")}>
                         {scratchDrafts.map((draft) => {
                           const isSelected =
                             pendingNewWorkspaceProject === SCRATCH_PROJECT_CONFIG_KEY &&
@@ -2765,40 +2607,16 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
                             />
                           );
                         })}
-                        {visibleScratchWorkspaces.map((metadata) => {
-                          const rowRenderMeta = scratchRowMetaByWorkspaceId.get(metadata.id);
-                          return (
+                        {renderWorkspaceList(scratchRowsForDisplay, {
+                          renderRow: (metadata, row) => (
                             <AgentListItem
                               key={metadata.id}
-                              metadata={metadata}
+                              {...getSharedRowProps(metadata, row)}
                               projectPath={metadata.projectPath}
                               projectName={metadata.projectName}
-                              isSelected={visibleSelectedWorkspaceId === metadata.id}
-                              isArchiving={archivingWorkspaceIds.has(metadata.id)}
-                              isRemoving={
-                                removingWorkspaceIds.has(metadata.id) ||
-                                metadata.isRemoving === true
-                              }
-                              onSelectWorkspace={handleSelectWorkspace}
-                              onForkWorkspace={handleForkWorkspace}
-                              onArchiveWorkspace={handleArchiveWorkspace}
-                              onCancelCreation={handleCancelWorkspaceCreation}
-                              depth={
-                                rowRenderMeta?.depth ?? scratchDepthByWorkspaceId[metadata.id] ?? 0
-                              }
                               pinnedReorderGroup={SCRATCH_PINNED_REORDER_GROUP}
-                              onPinnedReorderDrop={handlePinnedReorderDrop}
-                              rowRenderMeta={rowRenderMeta}
-                              isWorkspaceLiveActive={isWorkspaceLiveActive(metadata.id)}
-                              delegatedActivity={delegatedActivityByWorkspaceId.get(metadata.id)}
-                              hiddenSubAgentsSummary={getHiddenSubAgentsSummary(metadata.id)}
-                              getWorkflowRunName={getWorkflowRunName}
-                              completedChildrenExpanded={expandedCompletedParentIds.has(
-                                metadata.id
-                              )}
-                              onToggleCompletedChildren={toggleCompletedChildrenExpansion}
                             />
-                          );
+                          ),
                         })}
                         {scratchWorkspaces.length === 0 && visibleScratchDraftCount === 0 && (
                           <button
@@ -2849,44 +2667,17 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
                       </div>
                     </div>
                     {isMultiProjectSectionExpanded && (
-                      <div className="pt-1 pb-1">
-                        {visibleMultiProjectWorkspaces.map((metadata) => {
-                          const rowRenderMeta = multiProjectRowMetaByWorkspaceId.get(metadata.id);
-
-                          return (
+                      <div className={cn(NESTED_LIST_INDENT_CLASS, "pt-1 pb-1")}>
+                        {renderWorkspaceList(multiProjectRowsForDisplay, {
+                          renderRow: (metadata, row) => (
                             <AgentListItem
                               key={metadata.id}
-                              metadata={metadata}
+                              {...getSharedRowProps(metadata, row)}
                               projectPath={metadata.projectPath}
                               projectName={metadata.projectName}
-                              isSelected={visibleSelectedWorkspaceId === metadata.id}
-                              isArchiving={archivingWorkspaceIds.has(metadata.id)}
-                              isRemoving={
-                                removingWorkspaceIds.has(metadata.id) ||
-                                metadata.isRemoving === true
-                              }
-                              onSelectWorkspace={handleSelectWorkspace}
-                              onForkWorkspace={handleForkWorkspace}
-                              onArchiveWorkspace={handleArchiveWorkspace}
-                              onCancelCreation={handleCancelWorkspaceCreation}
-                              depth={
-                                rowRenderMeta?.depth ??
-                                multiProjectDepthByWorkspaceId[metadata.id] ??
-                                0
-                              }
                               pinnedReorderGroup={MULTI_PROJECT_PINNED_REORDER_GROUP}
-                              onPinnedReorderDrop={handlePinnedReorderDrop}
-                              rowRenderMeta={rowRenderMeta}
-                              isWorkspaceLiveActive={isWorkspaceLiveActive(metadata.id)}
-                              delegatedActivity={delegatedActivityByWorkspaceId.get(metadata.id)}
-                              hiddenSubAgentsSummary={getHiddenSubAgentsSummary(metadata.id)}
-                              getWorkflowRunName={getWorkflowRunName}
-                              completedChildrenExpanded={expandedCompletedParentIds.has(
-                                metadata.id
-                              )}
-                              onToggleCompletedChildren={toggleCompletedChildrenExpansion}
                             />
-                          );
+                          ),
                         })}
                       </div>
                     )}
@@ -3214,7 +3005,7 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
                                     projectPath={projectPath}
                                     sectionId={subProjectPath}
                                     onDrop={handleWorkspaceSectionDrop}
-                                    className="pl-4"
+                                    className={NESTED_LIST_INDENT_CLASS}
                                   >
                                     <SectionHeader
                                       section={{
@@ -3282,7 +3073,7 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
                               id={workspaceListId}
                               role="region"
                               aria-label={`Workspaces for ${projectName}`}
-                              className="pt-1"
+                              className={cn(NESTED_LIST_INDENT_CLASS, "pt-1")}
                             >
                               {(() => {
                                 // Archived workspaces are excluded from workspaceMetadata so won't appear here
@@ -3318,8 +3109,6 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
                                   name: getProjectDisplayName(subProjectPath, subProjectConfig),
                                   color: subProjectConfig.color,
                                 }));
-                                const depthByWorkspaceId =
-                                  computeWorkspaceDepthMap(projectWorkspaces);
                                 // Track runs that are (or were, this session) active so their
                                 // groups stay mounted across step gaps where every member is
                                 // momentarily terminal (no flash-out between sequential steps).
@@ -3329,17 +3118,6 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
                                 )) {
                                   sessionActiveTaskGroupKeysRef.current.add(key);
                                 }
-                                const visibleWorkspacesForNormalRendering = filterVisibleAgentRows(
-                                  workspacesForNormalRendering,
-                                  expandedCompletedParentIds,
-                                  { isWorkspaceLiveActive, hasActiveBashMonitor }
-                                );
-                                const baseRowMetaByWorkspaceId = computeAgentRowRenderMeta(
-                                  workspacesForNormalRendering,
-                                  depthByWorkspaceId,
-                                  expandedCompletedParentIds,
-                                  { isWorkspaceLiveActive, hasActiveBashMonitor }
-                                );
                                 const sortedDrafts = draftsForProject
                                   .slice()
                                   .sort((a, b) => b.createdAt - a.createdAt);
@@ -3382,64 +3160,21 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
                                 const renderWorkspace = (
                                   metadata: FrontendWorkspaceMetadata,
                                   sectionId?: string,
-                                  rowRenderMetaOverride?: AgentRowRenderMeta | null,
-                                  depthOverride?: number,
-                                  keyOverride?: string,
-                                  subAgentConnectorLayout?: "default" | "task-group-member",
-                                  taskGroupHeaderTitle?: string
-                                ) => {
-                                  const rowRenderMeta =
-                                    rowRenderMetaOverride === undefined
-                                      ? baseRowMetaByWorkspaceId.get(metadata.id)
-                                      : (rowRenderMetaOverride ?? undefined);
-
-                                  return (
-                                    <AgentListItem
-                                      key={keyOverride ?? metadata.id}
-                                      metadata={metadata}
-                                      projectPath={projectPath}
-                                      projectName={projectName}
-                                      isSelected={visibleSelectedWorkspaceId === metadata.id}
-                                      isArchiving={archivingWorkspaceIds.has(metadata.id)}
-                                      isRemoving={
-                                        removingWorkspaceIds.has(metadata.id) ||
-                                        metadata.isRemoving === true
-                                      }
-                                      onSelectWorkspace={handleSelectWorkspace}
-                                      onForkWorkspace={handleForkWorkspace}
-                                      onStopRuntime={handleStopRuntime}
-                                      onArchiveWorkspace={handleArchiveWorkspace}
-                                      onCancelCreation={handleCancelWorkspaceCreation}
-                                      depth={
-                                        depthOverride ??
-                                        rowRenderMeta?.depth ??
-                                        depthByWorkspaceId[metadata.id] ??
-                                        0
-                                      }
-                                      sectionId={sectionId}
-                                      pinnedReorderGroup={getPinnedReorderGroup(
-                                        projectPath,
-                                        sectionId
-                                      )}
-                                      onPinnedReorderDrop={handlePinnedReorderDrop}
-                                      rowRenderMeta={rowRenderMeta}
-                                      subAgentConnectorLayout={subAgentConnectorLayout}
-                                      taskGroupHeaderTitle={taskGroupHeaderTitle}
-                                      isWorkspaceLiveActive={isWorkspaceLiveActive(metadata.id)}
-                                      delegatedActivity={delegatedActivityByWorkspaceId.get(
-                                        metadata.id
-                                      )}
-                                      hiddenSubAgentsSummary={getHiddenSubAgentsSummary(
-                                        metadata.id
-                                      )}
-                                      getWorkflowRunName={getWorkflowRunName}
-                                      completedChildrenExpanded={expandedCompletedParentIds.has(
-                                        metadata.id
-                                      )}
-                                      onToggleCompletedChildren={toggleCompletedChildrenExpansion}
-                                    />
-                                  );
-                                };
+                                  row?: WorkspaceSidebarRow
+                                ) => (
+                                  <AgentListItem
+                                    key={metadata.id}
+                                    {...getSharedRowProps(metadata, row)}
+                                    projectPath={projectPath}
+                                    projectName={projectName}
+                                    onStopRuntime={handleStopRuntime}
+                                    sectionId={sectionId}
+                                    pinnedReorderGroup={getPinnedReorderGroup(
+                                      projectPath,
+                                      sectionId
+                                    )}
+                                  />
+                                );
 
                                 const renderDraft = (
                                   draft: (typeof sortedDrafts)[number]
@@ -3495,56 +3230,28 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
                                   );
                                 };
 
-                                // Render age tiers for a list of workspaces
-                                const renderAgeTiers = (
+                                // Render one section's workspaces with their age tiers
+                                const renderProjectList = (
                                   workspaces: FrontendWorkspaceMetadata[],
                                   tierKeyPrefix: string,
-                                  sectionId?: string,
-                                  allRowsForTaskGroupCoalescing: FrontendWorkspaceMetadata[] = workspaces
+                                  sectionId?: string
                                 ): React.ReactNode =>
-                                  renderCoalescedWorkspaceList(
-                                    workspaces,
-                                    allRowsForTaskGroupCoalescing,
-                                    {
-                                      sectionId,
-                                      tierKeyPrefix,
-                                      // Tier toggles align with folder-nested content.
-                                      tierButtonClassName: "pl-7",
-                                      depthByWorkspaceId,
-                                      baseRowMetaByWorkspaceId,
-                                      renderRow: (metadata, opts) =>
-                                        renderWorkspace(
-                                          metadata,
-                                          opts?.sectionId,
-                                          opts?.rowRenderMeta,
-                                          opts?.depthOverride,
-                                          opts?.keyOverride,
-                                          opts?.subAgentConnectorLayout,
-                                          opts?.taskGroupHeaderTitle
-                                        ),
-                                    }
-                                  );
+                                  renderWorkspaceList(workspaces, {
+                                    tierKeyPrefix,
+                                    // The toggle's chevron sits in the rows' arrow column.
+                                    tierButtonClassName: "pl-1",
+                                    renderRow: (metadata, row) =>
+                                      renderWorkspace(metadata, sectionId, row),
+                                  });
 
-                                // Partition both the full section membership and the filtered visible rows.
-                                // Best-of grouping stays leaf-only by consulting the unfiltered section data,
-                                // while actual rendering still follows the visible hierarchy.
-                                const {
-                                  unsectioned: allUnsectionedForNormalRendering,
-                                  bySectionId: allBySectionIdForNormalRendering,
-                                } = partitionWorkspacesBySection(
-                                  workspacesForNormalRendering,
-                                  sections
-                                );
                                 const { unsectioned, bySectionId } = partitionWorkspacesBySection(
-                                  visibleWorkspacesForNormalRendering,
+                                  workspacesForNormalRendering,
                                   sections
                                 );
 
                                 // Render section with its workspaces
                                 const renderSection = (section: SectionConfig) => {
                                   const sectionWorkspaces = bySectionId.get(section.id) ?? [];
-                                  const sectionAllWorkspaces =
-                                    allBySectionIdForNormalRendering.get(section.id) ?? [];
                                   const sectionDrafts = draftsBySectionId.get(section.id) ?? [];
                                   const sectionHasPromotedAttention = sectionDrafts.some(
                                     (draft) => {
@@ -3555,7 +3262,7 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
                                     }
                                   );
                                   const sectionHasAttention =
-                                    sectionAllWorkspaces.some(
+                                    sectionWorkspaces.some(
                                       (workspace) =>
                                         workspaceAttentionById.get(workspace.id) === true
                                     ) || sectionHasPromotedAttention;
@@ -3581,7 +3288,8 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
                                         section={section}
                                         isExpanded={isSectionExpanded}
                                         workspaceCount={
-                                          sectionWorkspaces.length + sectionDrafts.length
+                                          excludeSubAgentRows(sectionWorkspaces).length +
+                                          sectionDrafts.length
                                         }
                                         hasAttention={sectionHasAttention}
                                         onToggleExpand={() =>
@@ -3630,17 +3338,16 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
                                         }}
                                       />
                                       {isSectionExpanded && (
-                                        <div className="pb-1">
+                                        <div className={cn(NESTED_LIST_INDENT_CLASS, "pb-1")}>
                                           {sectionDrafts.map((draft) => renderDraft(draft))}
                                           {sectionWorkspaces.length > 0 ? (
-                                            renderAgeTiers(
+                                            renderProjectList(
                                               sectionWorkspaces,
                                               getSectionTierKey(projectPath, section.id, 0).replace(
                                                 ":tier:0",
                                                 ":tier"
                                               ),
-                                              section.id,
-                                              sectionAllWorkspaces
+                                              section.id
                                             )
                                           ) : sectionDrafts.length === 0 ? (
                                             <div className="text-muted px-3 py-2 text-center text-xs italic">
@@ -3656,7 +3363,7 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
                                 return (
                                   <>
                                     {projectHasNoAgentsOrDrafts && (
-                                      <div className="text-content-disabled py-2 pl-12 text-xs">
+                                      <div className="text-content-disabled py-2 pl-[42px] text-xs">
                                         Empty
                                       </div>
                                     )}
@@ -3670,11 +3377,9 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
                                       >
                                         {unsectionedDrafts.map((draft) => renderDraft(draft))}
                                         {unsectioned.length > 0 ? (
-                                          renderAgeTiers(
+                                          renderProjectList(
                                             unsectioned,
-                                            getTierKey(projectPath, 0).replace(":0", ""),
-                                            undefined,
-                                            allUnsectionedForNormalRendering
+                                            getTierKey(projectPath, 0).replace(":0", "")
                                           )
                                         ) : unsectionedDrafts.length === 0 ? (
                                           <div className="text-muted px-3 py-2 text-center text-xs italic">
@@ -3686,11 +3391,9 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
                                       <>
                                         {unsectionedDrafts.map((draft) => renderDraft(draft))}
                                         {unsectioned.length > 0 &&
-                                          renderAgeTiers(
+                                          renderProjectList(
                                             unsectioned,
-                                            getTierKey(projectPath, 0).replace(":0", ""),
-                                            undefined,
-                                            allUnsectionedForNormalRendering
+                                            getTierKey(projectPath, 0).replace(":0", "")
                                           )}
                                       </>
                                     )}

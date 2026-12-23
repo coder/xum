@@ -13,9 +13,11 @@ struct DemoFixtureTests {
 
     @Test func everyWorkspaceDecodesWithItsProjectAndActivity() {
         let workspaces = fixtures.workspaces.compactMap(Workspace.init(json:))
-        #expect(workspaces.count == 6)
+        #expect(workspaces.count == 7)
         #expect(workspaces.count == fixtures.workspaces.count)
         #expect(workspaces.filter(\.isArchived).map(\.id) == ["a91c0e55d7"])
+        // The demo's one devcontainer drives the runtime-status routes (workspace menu, PR badge).
+        #expect(workspaces.filter { $0.runtime == .devcontainer }.map(\.id) == ["3f8b1c4e9a"])
         let projectPaths = (fixtures.projects.array ?? []).compactMap { $0[0]?.string }
         #expect(projectPaths.count == 3)
         for w in workspaces {
@@ -42,7 +44,7 @@ struct DemoFixtureTests {
     }
 
     @Test func theServersModelsHoldItsDefault() throws {
-        let catalog = ModelName.catalog(providers: fixtures.providers)
+        let catalog = ModelName.catalog(providers: fixtures.providers, builtIn: fixtures.catalog.filter { $0["builtIn"]?.bool == true }.compactMap { $0["id"]?.string })
         let serverDefault = try #require(fixtures.config["defaultModel"]?.string)
         #expect(catalog.contains(serverDefault))
         #expect(ModelSettings.hiddenModels(fixtures.config).isEmpty)
@@ -67,6 +69,12 @@ struct DemoFixtureTests {
             let store = ChatStore(workspaceId: id, client: APIClient(baseURL: URL(string: "https://fixtures.invalid/")!, credential: nil), call: { _, _ in .null })
             for row in rows { store.apply(row.setting("type", "message")) }
             store.apply(["type": "caught-up", "replay": "full", "historyReplayStatus": "complete", "hasOlderHistory": false])
+            if id == "2e6fb04d93" {
+                let groups = TranscriptItem.build(store.messages).compactMap(\.activity)
+                #expect(groups.count == 1)
+                #expect(groups.first?.events.map(\.tone) == [.neutral, .failure, .sky])
+                #expect(groups.first?.events.map { $0.tools.count } == [0, 2, 0])
+            }
             #expect(store.hasLoaded)
             #expect(store.messages.count == rows.count)
             #expect(store.messages.first?.role == .user)
@@ -76,7 +84,7 @@ struct DemoFixtureTests {
             #expect(store.messages.flatMap(\.tools).allSatisfy { $0.state == .done })
             #expect(store.pendingQuestion == nil && !store.isStreaming && store.lastError == nil)
         }
-        let tools = fixtures.chats.values.joined().flatMap { ChatStore.parseParts($0["parts"]?.array ?? [], messageId: "m") }
+        let tools = fixtures.chats.values.joined().flatMap { ChatReplay.parseTimedParts($0["parts"]?.array ?? [], messageId: "m").parts }
         #expect(tools.contains { if case .reasoning = $0 { true } else { false } })
         #expect(tools.contains { if case .tool(let t) = $0 { t.name == "bash" } else { false } })
     }
@@ -87,7 +95,7 @@ struct DemoFixtureTests {
         let newest = moved.activity.values.compactMap { WorkspaceActivity(json: $0).recency }.max()
         #expect(newest.map { later.timeIntervalSince($0) < 3600 } == true)
         let created = moved.workspaces.compactMap { Workspace(json: $0)?.createdAt }
-        #expect(created.count == 6 && created.allSatisfy { $0 > Date() })
+        #expect(created.count == 7 && created.allSatisfy { $0 > Date() })
     }
 
     @Test func everyScriptHasStepsAndKeywordsPickTheirScript() {

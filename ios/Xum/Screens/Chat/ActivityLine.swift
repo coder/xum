@@ -6,6 +6,7 @@ struct ActivityLineState {
     var todos: [TodoItem]
     var tray: SubAgentTray
     var bashes: [BackgroundProcess]
+    var watchers: [Watcher]
     var instructions: ChatInstructions?
 
     var chips: [ActivityChipKind] {
@@ -14,6 +15,7 @@ struct ActivityLineState {
             case .todo: !todos.isEmpty
             case .subAgents: !tray.isEmpty
             case .bashes: !bashes.isEmpty
+            case .watchers: !watchers.isEmpty
             case .instructions: instructions?.isActive == true
             }
         }
@@ -26,17 +28,28 @@ struct ActivityLineState {
 struct ActivityLine: View {
     let state: ActivityLineState
     @Binding var open: ActivityChipKind?
-    @Environment(\.horizontalSizeClass) private var sizeClass
+    let pr: PRBadgeEntry?
 
     var body: some View {
         let chips = state.chips
-        if !chips.isEmpty {
-            ViewThatFits(in: .horizontal) {
-                ForEach(Array(ActivityOverflow.candidates(chips).enumerated()), id: \.offset) { _, c in
-                    line(c.shown, hidden: c.hidden)
+        if !chips.isEmpty || pr != nil {
+            HStack(spacing: ComposerMetrics.spacing) {
+                if chips.isEmpty {
+                    Spacer(minLength: 0)
+                } else {
+                    ViewThatFits(in: .horizontal) {
+                        ForEach(Array(ActivityOverflow.candidates(chips).enumerated()), id: \.offset) { _, c in
+                            line(c.shown, hidden: c.hidden)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if let pr {
+                    PRBadgeView(entry: pr).fixedSize()
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            // At accessibility sizes even TODO, +N and the PR can exceed a phone's width.
+            .dynamicTypeSize(...(pr == nil ? DynamicTypeSize.accessibility5 : .xxxLarge))
         }
     }
 
@@ -58,19 +71,7 @@ struct ActivityLine: View {
     @ViewBuilder private func chipLabel(_ kind: ActivityChipKind) -> some View {
         switch kind {
         case .todo:
-            HStack(spacing: 6) {
-                TodoRing(todos: state.todos)
-                if sizeClass == .regular {
-                    Text("\(state.todos.filter { $0.status == "completed" }.count)/\(state.todos.count)").monospacedDigit()
-                        .foregroundStyle(XumColor.contentSecondary)
-                }
-                Text(TodoLine.current(state.todos)?.content ?? "TODO")
-                    .truncationMode(.tail)
-                    // Fitting counts a 104 pt reserve for the step text; it truncates into
-                    // whatever the line leaves (PLAIN_CHIP_RESERVE_PX).
-                    .frame(minWidth: 40, idealWidth: 104, maxWidth: .infinity, alignment: .leading)
-            }
-            .composerChip(isPresented: open == kind, floating: true)
+            TodoChipLabel(todos: state.todos, isPresented: open == kind)
         case .subAgents:
             HStack(spacing: 5) {
                 Image(systemName: state.tray.namesWorkflows ? "point.3.connected.trianglepath.dotted" : "person.2")
@@ -84,6 +85,12 @@ struct ActivityLine: View {
                 Image(systemName: "terminal").font(.system(size: 12, weight: .semibold))
                 Text("\(state.bashes.count)").monospacedDigit()
                 if state.bashes.contains(where: \.isRunning) { LiveDot() }
+            }
+            .composerChip(isPresented: open == kind, floating: true)
+        case .watchers:
+            HStack(spacing: 5) {
+                Image(systemName: "eye").font(.system(size: 12, weight: .semibold))
+                Text("\(state.watchers.count)").monospacedDigit()
             }
             .composerChip(isPresented: open == kind, floating: true)
         case .instructions:
@@ -112,6 +119,7 @@ struct ActivityLine: View {
             return "TODO, \(done) of \(state.todos.count) done" + (TodoLine.current(state.todos).map { ": \($0.content)" } ?? "")
         case .subAgents: return state.tray.chipLabel
         case .bashes: return BackgroundBashes.chipLabel(state.bashes.count)
+        case .watchers: return Watchers.chipLabel(state.watchers.count)
         case .instructions: return "Chat Instructions: \(state.instructions?.firstLine ?? "")"
         }
     }
@@ -122,6 +130,7 @@ func tabTitle(_ kind: ActivityChipKind, state: ActivityLineState) -> String {
     case .todo: "TODO \(state.todos.filter { $0.status == "completed" }.count)/\(state.todos.count)"
     case .subAgents: "\(state.tray.tabTitle) \(state.tray.count)"
     case .bashes: "Bashes \(state.bashes.count)"
+    case .watchers: "Watchers \(state.watchers.count)"
     case .instructions: "Instructions"
     }
 }
@@ -129,6 +138,33 @@ func tabTitle(_ kind: ActivityChipKind, state: ActivityLineState) -> String {
 /// The chips' live dot: something under the chip is still running.
 private struct LiveDot: View {
     var body: some View { StatusDot(color: XumColor.success, size: 6) }
+}
+
+struct TodoChipLabel: View {
+    let todos: [TodoItem]
+    let isPresented: Bool
+    @Environment(\.horizontalSizeClass) private var sizeClass
+
+    var body: some View {
+        let regular = sizeClass == .regular
+        HStack(spacing: ComposerMetrics.spacing) {
+            TodoRing(todos: todos)
+            let step = Text(TodoLine.current(todos)?.content ?? "TODO").truncationMode(.tail)
+            if regular {
+                Text("\(todos.filter { $0.status == "completed" }.count)/\(todos.count)")
+                    .monospacedDigit()
+                    .foregroundStyle(XumColor.contentSecondary)
+                    .layoutPriority(1)
+                step
+            } else {
+                // Compact overflow fitting reserves the step's ideal width before truncating it.
+                step.frame(minWidth: 40, idealWidth: 104, maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .composerChip(isPresented: isPresented, floating: true)
+        .frame(maxWidth: regular ? XumMetrics.todoChipWidth : nil, alignment: .leading)
+        .fixedSize(horizontal: regular, vertical: false)
+    }
 }
 
 /// The TODO chip's progress ring (TodoProgressRing).
@@ -147,7 +183,8 @@ private struct TodoRing: View {
 // MARK: - Panel
 
 /// The activity panel: the open chip's list, with a tab per chip of the line (the web's phone
-/// sheet). Sub-agent rows open their chat; bash rows show their output or terminate.
+/// sheet). Sub-agent rows open their chat; bash rows show their output or terminate; watcher
+/// rows stop.
 struct ActivityPanel: View {
     let state: ActivityLineState
     let lineStore: ActivityLineStore
@@ -192,6 +229,7 @@ struct ActivityPanel: View {
         case .todo: "TODO"
         case .subAgents: state.tray.panelTitle
         case .bashes: "Background bashes"
+        case .watchers: "Watchers"
         case .instructions: "Chat Instructions"
         }
     }
@@ -208,6 +246,10 @@ struct ActivityPanel: View {
                     Text(error).textStyle(.caption).foregroundStyle(XumColor.destructive)
                         .onTapGesture { lineStore.dismissError() }
                 }
+            }
+        case .watchers:
+            list(meta: Watchers.panelMeta) {
+                WatcherRows(lineStore: lineStore)
             }
         case .instructions: InstructionsEditor(lineStore: lineStore)
         }
@@ -232,10 +274,15 @@ private struct TodoRows: View {
         ForEach(Array(todos.enumerated()), id: \.offset) { _, todo in
             HStack(alignment: .top, spacing: 10) {
                 icon(todo.status).frame(width: 16, height: 18)
-                Text(todo.content)
-                    .textStyle(.callout)
-                    .strikethrough(todo.status == "completed")
-                    .foregroundStyle(todo.status == "completed" ? XumColor.contentSecondary : XumColor.contentPrimary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(todo.content)
+                        .textStyle(.callout)
+                        .strikethrough(todo.status == "completed")
+                        .foregroundStyle(todo.status == "completed" ? XumColor.contentSecondary : XumColor.contentPrimary)
+                    if let reason = todo.waitingOn, todo.status != "completed" {
+                        Text("Waiting on \(reason)").textStyle(.meta).foregroundStyle(XumColor.contentSecondary)
+                    }
+                }
             }
             .padding(.vertical, 6)
             .padding(.horizontal, 4)
@@ -300,6 +347,7 @@ private struct StatusIcon: View {
         case .interrupted: glyph("slash.circle", XumColor.contentSecondary)
         case .failed: glyph("xmark.circle", XumColor.destructive)
         case .monitoring: glyph("dot.radiowaves.left.and.right", XumColor.contentPrimary)
+        case .waiting: glyph("hourglass", XumColor.backgrounded)
         }
     }
 
@@ -354,6 +402,61 @@ private struct BashRows: View {
         .opacity(busy ? 0.5 : 1)
         .padding(.vertical, 4)
         .padding(.horizontal, 4)
+    }
+}
+
+private struct WatcherRows: View {
+    let lineStore: ActivityLineStore
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { ctx in
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(lineStore.watchers) { row($0, now: ctx.date) }
+            }
+        }
+    }
+
+    private func row(_ w: Watcher, now: Date) -> some View {
+        let busy = lineStore.stoppingWatchers.contains(w.name)
+        func stop() { Task { await lineStore.stopWatcher(w.name) } }
+        let badge = w.badge
+        return HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(w.name).textStyle(.callout).foregroundStyle(XumColor.contentPrimary).fixedSize(horizontal: false, vertical: true)
+                Text(w.detail(now: now)).textStyle(.meta).monospacedDigit().foregroundStyle(XumColor.contentSecondary).fixedSize(horizontal: false, vertical: true)
+                if let error = lineStore.watcherErrors[w.name] {
+                    Text(error).textStyle(.caption).foregroundStyle(XumColor.destructive)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .onTapGesture { lineStore.dismissWatcherError(w.name) }
+                }
+            }
+            Spacer(minLength: 4)
+            Text(badge.label).textStyle(.meta).foregroundStyle(color(badge))
+            Button(action: stop) {
+                if busy { ProgressView().controlSize(.small) } else { Image(systemName: "xmark") }
+            }
+            .composerRoundButton()
+            .disabled(busy)
+            .accessibilityLabel("Stop watcher \(w.name)")
+        }
+        .opacity(busy ? 0.5 : 1)
+        .padding(.vertical, 4)
+        .padding(.horizontal, 4)
+        // As in the web list, Delete stops the watcher whose row, or its Stop button, has focus.
+        .focusable()
+        .onKeyPress(keys: [.delete, .deleteForward]) { _ in
+            guard !busy else { return .ignored }
+            stop()
+            return .handled
+        }
+    }
+
+    private func color(_ badge: WatcherBadge) -> Color {
+        switch badge {
+        case .waiting: XumColor.contentSecondary
+        case .backoff, .stopping: XumColor.warning
+        case .running: XumColor.success
+        }
     }
 }
 

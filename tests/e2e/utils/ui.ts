@@ -116,7 +116,8 @@ export function createWorkspaceUI(page: Page, context: DemoProjectConfig): Works
       throw new Error("Project item is missing aria-controls attribute");
     }
 
-    const workspaceItems = page.locator(`#${workspaceListId} > div[role="button"]`);
+    // At any depth: a row can sit in a wrapper that draws its connectors.
+    const workspaceItems = page.locator(`#${workspaceListId} [data-workspace-id][role="button"]`);
     const workspaceItem = workspaceItems.first();
     const isVisible = await workspaceItem.isVisible().catch(() => false);
     if (!isVisible) {
