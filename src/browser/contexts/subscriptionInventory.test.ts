@@ -154,6 +154,7 @@ function accessPattern(path: string[]): RegExp {
     "subscribe",
     "attach",
     "clone",
+    "speak",
     "onChange",
     "onExit",
     "onStatus",
