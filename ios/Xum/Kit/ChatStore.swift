@@ -1203,7 +1203,7 @@ final class ChatStore: ChatReplay {
         }
         evidence.record(ev)
         if caughtUp, ev["role"]?.string == "user", let id = ev["id"]?.string, position(of: id) == nil,
-           !SpecialMessage.isHidden(role: "user", meta: ev["metadata"]) {
+           ev["metadata"]?["synthetic"]?.bool != true, !SpecialMessage.isHidden(role: "user", meta: ev["metadata"]) {
             interruptSpeech()
         }
         super.upsertPersisted(ev)

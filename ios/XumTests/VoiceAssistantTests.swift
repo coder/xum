@@ -70,6 +70,8 @@ struct VoiceAssistantTests {
         store.receive(["type": "stream-delta", "messageId": "b", "delta": "Replayed.", "replay": true])
         store.receive(["type": "stream-delta", "messageId": "b", "delta": "Other.", "workspaceId": "other"])
         store.receive(["type": "reasoning-delta", "messageId": "b", "delta": "Private."])
+        store.receive(["type": "message", "id": "notice", "role": "user", "metadata": ["synthetic": true, "uiVisible": true],
+                       "parts": [["type": "text", "text": "Background job finished"]]])
         store.receive(["type": "stream-delta", "messageId": "b", "delta": "Checking"])
         store.receive(["type": "tool-call-start", "messageId": "b", "toolCallId": "t", "args": ["input": "Sensitive"]])
         await eventually { streams.opened > 0 }
@@ -85,6 +87,29 @@ struct VoiceAssistantTests {
         store.receive(["type": "stream-end", "messageId": "c", "parts": [["type": "text", "text": "Final snapshot"]]])
         await eventually { streams.opened > 1 }
         #expect(requests == ["Checking", "Follow up"])
+    }
+
+    @Test(arguments: [
+        ["type": "message", "id": "u", "role": "user", "parts": [["type": "text", "text": "Next"]]],
+        ["type": "stream-rewind", "messageId": "a", "fromTimestamp": 10, "timestamp": 20],
+        ["type": "stream-lifecycle", "phase": "interrupted"],
+        ["type": "stream-lifecycle", "phase": "failed"],
+        ["type": "stream-error", "messageId": "a", "error": "Lost connection"],
+        nil,
+    ] as [JSONValue?])
+    func staleRepliesReleaseTheSpeechRequestWithoutMuting(_ event: JSONValue?) async throws {
+        let store = chat()
+        defer { store.stop() }
+        store.receive(["type": "caught-up"])
+        store.toggleListening()
+        store.receive(["type": "stream-start", "messageId": "a"])
+        store.receive(["type": "stream-delta", "messageId": "a", "delta": "Working.", "timestamp": 12])
+        await eventually { streams.opened == 1 }
+        try #require(streams.opened == 1)
+        if let event { store.receive(event) } else { store.beginReplay() }
+        await eventually { streams.closed == 1 }
+        #expect(streams.closed == 1)
+        #expect(store.voice.listening)
     }
 
     @Test func unpunctuatedLiveSpeechSurvivesReplayAndCanRestartAfterAProviderError() async {
