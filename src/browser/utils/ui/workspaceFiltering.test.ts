@@ -730,7 +730,11 @@ describe("an empty workspace id", () => {
     const workspaces = [
       createWorkspace(""),
       createWorkspace("sub", { parentWorkspaceId: "", taskStatus: "running" }),
-      { ...createWorkspace("made"), creatorWorkspaceId: "sub" },
+      {
+        ...createWorkspace("made"),
+        creatorWorkspaceId: "sub",
+        pinnedAt: "2026-12-01T00:00:00Z",
+      },
     ];
 
     const kept = excludeSubAgentRows(workspaces);

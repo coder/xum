@@ -29,6 +29,16 @@ export function getSidebarParentWorkspaceId(
 }
 
 /**
+ * The row that stands in for this one while "hide sub-agents" is on. Agents also delegate through
+ * created workspaces and CLI runs, which have no parentWorkspaceId, so those hide as well. A chat
+ * the user pinned stays: the pin asks for it to be listed.
+ */
+function getHiddenRowParentId(workspace: FrontendWorkspaceMetadata): string | undefined {
+  if (workspace.parentWorkspaceId != null) return workspace.parentWorkspaceId;
+  return isWorkspacePinned(workspace) ? undefined : getSidebarParentWorkspaceId(workspace);
+}
+
+/**
  * Where each listed workspace sits in the sidebar tree: the ID of the creator it nests under, or
  * undefined at top level. A workspace nests under its creator when that creator is listed and
  * placed. Without one, a sub-agent is dropped (no entry), so hundreds of old sub-agents of
@@ -277,6 +287,27 @@ export function isWorkspaceDelegatedActivityActive(
   return getIsWorkspaceLiveActive(workspace.id, options);
 }
 
+/** Children under each listed parent; a workspace whose parent is not listed is a root. */
+function groupByListedParent(
+  workspaceById: ReadonlyMap<string, FrontendWorkspaceMetadata>,
+  parentIdOf: (workspace: FrontendWorkspaceMetadata) => string | undefined
+) {
+  const childrenByParentId = new Map<string, FrontendWorkspaceMetadata[]>();
+  const roots: FrontendWorkspaceMetadata[] = [];
+  for (const workspace of workspaceById.values()) {
+    const parentId = parentIdOf(workspace);
+    if (!parentId || !workspaceById.has(parentId)) {
+      roots.push(workspace);
+      continue;
+    }
+
+    const children = childrenByParentId.get(parentId) ?? [];
+    children.push(workspace);
+    childrenByParentId.set(parentId, children);
+  }
+  return { roots, childrenByParentId };
+}
+
 /**
  * Roll active descendant task state up to parent rows for sidebar attention.
  * The child itself is counted for its ancestors, while each child row only
@@ -284,7 +315,7 @@ export function isWorkspaceDelegatedActivityActive(
  */
 export function computeDelegatedActivityByWorkspaceId(
   workspaces: readonly FrontendWorkspaceMetadata[],
-  options: DelegatedActivityOptions = {}
+  options: DelegatedActivityOptions & { hideSubAgentRows?: boolean } = {}
 ): Map<string, WorkspaceDelegatedActivity> {
   const workspaceById = new Map<string, FrontendWorkspaceMetadata>();
   for (const workspace of workspaces) {
@@ -295,19 +326,10 @@ export function computeDelegatedActivityByWorkspaceId(
     workspaceById.set(workspace.id, workspace);
   }
 
-  const childrenByParentId = new Map<string, FrontendWorkspaceMetadata[]>();
-  const roots: FrontendWorkspaceMetadata[] = [];
-  for (const workspace of workspaceById.values()) {
-    const parentId = workspace.parentWorkspaceId;
-    if (!parentId || !workspaceById.has(parentId)) {
-      roots.push(workspace);
-      continue;
-    }
-
-    const children = childrenByParentId.get(parentId) ?? [];
-    children.push(workspace);
-    childrenByParentId.set(parentId, children);
-  }
+  const { roots, childrenByParentId } = groupByListedParent(
+    workspaceById,
+    options.hideSubAgentRows ? getHiddenRowParentId : (workspace) => workspace.parentWorkspaceId
+  );
 
   const activityByWorkspaceId = new Map<string, WorkspaceDelegatedActivity>();
   const visited = new Set<string>();
@@ -377,9 +399,9 @@ export function computeDelegatedActivityByWorkspaceId(
 
 /**
  * Drop rows whose ancestry reaches a root in the list (the opt-in "hide
- * sub-agents in sidebar" setting). Orphans keep rendering as promoted roots,
- * and members of malformed parent cycles stay visible so corrupted metadata
- * cannot make workspaces inaccessible.
+ * sub-agents in sidebar" setting, see getHiddenRowParentId). Orphans keep
+ * rendering as promoted roots, and members of malformed parent cycles stay
+ * visible so corrupted metadata cannot make workspaces inaccessible.
  */
 export function excludeSubAgentRows(
   workspaces: FrontendWorkspaceMetadata[]
@@ -397,7 +419,7 @@ export function excludeSubAgentRows(
     }
 
     path.add(workspace.id);
-    const parentId = workspace.parentWorkspaceId;
+    const parentId = getHiddenRowParentId(workspace);
     const parent = parentId != null ? byId.get(parentId) : undefined;
     const result = parent == null ? true : reachesRoot(parent, path);
     path.delete(workspace.id);
@@ -407,14 +429,14 @@ export function excludeSubAgentRows(
   };
 
   const kept = workspaces.filter((workspace) => {
-    const parentId = workspace.parentWorkspaceId;
+    const parentId = getHiddenRowParentId(workspace);
     if (parentId == null || !byId.has(parentId)) {
       return true;
     }
     return !reachesRoot(workspace, new Set());
   });
   const keptIds = new Set(kept.map((workspace) => workspace.id));
-  // A workspace that a hidden sub-agent created keeps its place in the tree: it names the nearest
+  // A pinned workspace that a hidden row created keeps its place in the tree: it names the nearest
   // creator up the chain that stays (as a row hangs off its nearest visible creator), or none.
   // Only this sidebar view's copy changes.
   return kept.map((workspace) => {
@@ -503,19 +525,7 @@ export function computeSubAgentsSummaryByWorkspaceId(
     workspaceById.set(workspace.id, workspace);
   }
 
-  const childrenByParentId = new Map<string, FrontendWorkspaceMetadata[]>();
-  const roots: FrontendWorkspaceMetadata[] = [];
-  for (const workspace of workspaceById.values()) {
-    const parentId = workspace.parentWorkspaceId;
-    if (!parentId || !workspaceById.has(parentId)) {
-      roots.push(workspace);
-      continue;
-    }
-
-    const children = childrenByParentId.get(parentId) ?? [];
-    children.push(workspace);
-    childrenByParentId.set(parentId, children);
-  }
+  const { roots, childrenByParentId } = groupByListedParent(workspaceById, getHiddenRowParentId);
 
   interface WorkflowRunRollup {
     hasRunning: boolean;
