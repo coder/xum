@@ -672,7 +672,13 @@ final class WorkspaceListStore {
     private func scanAll(_ chats: [Workspace], each: @escaping @MainActor @Sendable () -> Void = {}) async {
         guard !chats.isEmpty else { return }
         if readsWaits, openChat == nil {
-            do { return try await readWaits(chats, each: each) } catch APIError.http(404, _) { readsWaits = false } catch { return }
+            do {
+                // The route takes up to 1000 chats at once.
+                for start in stride(from: 0, to: chats.count, by: 500) {
+                    try await readWaits(Array(chats[start..<min(start + 500, chats.count)]), each: each)
+                }
+                return
+            } catch APIError.http(404, _) { readsWaits = false } catch { return }
         }
         await forEachRPC(chats) { await self.scan($0.id); each() }
     }
@@ -681,7 +687,8 @@ final class WorkspaceListStore {
         var started: [String: ScanStart] = [:]
         for chat in chats { started[chat.id] = startScan(chat.id) }
         defer { started.keys.forEach { scanning.remove($0) } }
-        let ids = JSONValue.array(started.keys.map { .string($0) })
+        // In the caller's order, newest first: the server answers roughly in it.
+        let ids = JSONValue.array(chats.map(\.id).filter { started[$0] != nil }.map { .string($0) })
         let reply = openReplay { client.subscribe("workspace/readWaits", ["workspaceIds": ids], progress: $0) }
         defer { closeReplay(reply.stream) }
         for try await ev in reply.events {

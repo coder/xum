@@ -126,8 +126,9 @@ final class WatchedStream {
 nonisolated private final class Liveness: Sendable {
     private let state = Mutex((last: Date.distantPast, heartbeats: false))
 
-    /// `nil` marks a new attempt, or bytes of an event that is not complete yet. Only a stream that has carried a heartbeat counts its silence
-    /// (a server that sends none would otherwise be reconnected every `StreamWatchdog.timeout`).
+    /// `nil` marks a new attempt, or bytes of an event that is not complete yet. Only a stream
+    /// that has carried a heartbeat counts its silence (a server that sends none would otherwise
+    /// be reconnected every `StreamWatchdog.timeout`).
     func record(_ ev: JSONValue?, at date: Date) {
         let beat = ev?["type"]?.string == "heartbeat"
         state.withLock {

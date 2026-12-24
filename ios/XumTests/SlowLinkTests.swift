@@ -253,7 +253,7 @@ struct SlowLinkTests {
         let s = list(streams, ["w1", "w2"])
         let scan = Task { await s.scanAttention() }
         await eventually { streams.opened == 1 }
-        #expect(Set(streams.requests[0].body["workspaceIds"]?.array?.compactMap(\.string) ?? []) == ["w1", "w2"])
+        #expect(streams.requests[0].body["workspaceIds"] == ["w1", "w2"])
         streams.send(["type": "heartbeat"], ["type": "replay", "workspaceId": "w1", "events": .array(question)],
                      ["type": "replay", "workspaceId": "w2", "events": [["type": "caught-up", "historyReplayStatus": "complete"]]])
         await eventually { s.attention["w1"] != nil && s.scanPending == 0 }
@@ -263,6 +263,17 @@ struct SlowLinkTests {
         #expect(s.attention["w2"] == nil)
         #expect(s.scanComplete)
         #expect(streams.requests.map(\.procedure) == ["workspace/readWaits"])
+    }
+
+    @Test func theDemoAnswersForEachChat() async throws {
+        let client = APIClient(baseURL: ServerAddress.demo.url, credential: nil, transport: DemoServer(pace: .instant).transport)
+        let chats = try await client.call("workspace/list", [:]).array?.compactMap { $0["id"] } ?? []
+        var answered: [JSONValue: String?] = [:]
+        for try await ev in client.subscribe("workspace/readWaits", ["workspaceIds": .array(chats)]) {
+            answered[try #require(ev["workspaceId"])] = ev["events"]?.array?.last?["type"]?.string
+        }
+        #expect(!chats.isEmpty && Set(answered.keys) == Set(chats))
+        #expect(answered.values.allSatisfy { $0 == "caught-up" })
     }
 
     @Test func aServerWithoutTheRouteIsReadChatByChat() async {
