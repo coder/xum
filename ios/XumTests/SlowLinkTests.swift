@@ -265,6 +265,20 @@ struct SlowLinkTests {
         #expect(streams.requests.map(\.procedure) == ["workspace/readWaits"])
     }
 
+    /// Bash-only chats ask through `xum tool`: the question is no part of the row, only its bash
+    /// call is, which `waits` detail keeps by id.
+    @Test func aQuestionAskedThroughBashIsSeenInACutReplay() {
+        let replay = ChatReplay()
+        replay.applyEvent(row("a", "assistant", seq: 0, [["type": "dynamic-tool", "toolName": "bash", "toolCallId": "b", "state": "output-available",
+                                                         "input": [:], "output": .null]]))
+        replay.applyEvent(["type": "bridge-call", "replay": true, "call": [
+            "callId": "q", "messageId": "a", "parentToolCallId": "b", "toolName": "ask_user_question", "ts": 1,
+            "input": ["questions": [["question": "Which?"]]],
+            "result": ["ok": true, "ts": 2, "output": [:], "ui_only": ["ask_user_question": ["answerDelivery": "message"]]]]])
+        replay.applyEvent(["type": "caught-up"])
+        #expect(WorkspaceListStore.observation(replay).attention == .question("Which?"))
+    }
+
     @Test func theDemoAnswersForEachChat() async throws {
         let client = APIClient(baseURL: ServerAddress.demo.url, credential: nil, transport: DemoServer(pace: .instant).transport)
         let chats = try await client.call("workspace/list", [:]).array?.compactMap { $0["id"] } ?? []

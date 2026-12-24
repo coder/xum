@@ -83,7 +83,15 @@ describe("chat event detail", () => {
         .success
     ).toBe(true);
     const context = orpcContextFromDoubles({
-      workspaceService: { getOrCreateSession: () => created.session },
+      workspaceService: {
+        getOrCreateSession: () => created.session,
+        getHistoryLoadMoreWithBridgeCalls: () =>
+          Promise.resolve({
+            messages: structuredClone(HISTORY).map((row) => ({ ...row, type: "message" as const })),
+            nextCursor: null,
+            hasOlder: false,
+          }),
+      },
       config: { findWorkspace: (id: string) => (id === workspaceId ? LOCATION : null) },
       historyService: created.historyService,
       streamManager: { getStreamInfo },
@@ -137,6 +145,18 @@ describe("chat event detail", () => {
     const rows = rowsOf(await replay(await client.workspace.onChat({ workspaceId })));
     expect(JSON.stringify(rows)).toContain(IMAGE);
     expect(JSON.stringify(rows)).not.toContain("trimmed");
+  });
+
+  test("an older page keeps the marks of what was cut", async () => {
+    const client = await createClient();
+    const page = await client.workspace.history.loadMore({
+      workspaceId,
+      cursor: { beforeHistorySequence: 9 },
+      detail: "trimmed",
+    });
+    const [prompt, reply] = page.messages.flatMap((row) => (row.type === "message" ? [row] : []));
+    expect(prompt.parts[1]).toMatchObject({ type: "file", url: "", trimmed: true });
+    expect(reply.parts[1]).toMatchObject({ toolCallId: "bash-1", trimmed: true });
   });
 
   test("getPart returns the whole part from history, and the running turn's from the stream", async () => {
@@ -193,6 +213,8 @@ describe("chat event detail", () => {
     // The alert's text and the open question.
     expect(reply.parts).toMatchObject([
       { type: "text", text: "Done." },
+      // Only its id: a question asked through `xum tool` is placed by it.
+      { toolName: "bash", toolCallId: "bash-1", input: {}, output: null },
       { toolName: "ask_user_question", input: question },
     ]);
   });

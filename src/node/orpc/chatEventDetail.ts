@@ -75,12 +75,19 @@ function trimPart<T extends MessagePart>(part: T): T {
   return trimFields(part, ["input", "output", "nestedCalls"]);
 }
 
-/** A row's or a finished turn's parts, without what a list of waiting chats does not read. */
+/**
+ * A row's or a finished turn's parts, without what a list of waiting chats does not read. A bash
+ * call stays by its id: a question asked through `xum tool` is a `bridge-call` that a client
+ * places by the bash call that made it.
+ */
 function waitsParts<T extends MessagePart>(parts: readonly T[]): T[] {
   const text = parts.map((part) => (part.type === "text" ? (part.text ?? "") : "")).join("");
-  const waiting = parts.filter(
-    (part) => part.type === "dynamic-tool" && WAITING_TOOLS.has(part.toolName ?? "")
-  );
+  const waiting = parts.flatMap((part) => {
+    if (part.type !== "dynamic-tool") return [];
+    if (part.toolName === "bash")
+      return [{ ...part, input: {}, output: null, nestedCalls: undefined }];
+    return WAITING_TOOLS.has(part.toolName ?? "") ? [part] : [];
+  });
   const first = parts.find((part) => part.type === "text");
   return first ? [{ ...first, text: text.trim().slice(0, WAITS_TEXT_CHARS) }, ...waiting] : waiting;
 }
@@ -127,7 +134,10 @@ const NOT_IN_WAITS = new Set<OnChatEvent["type"]>([
 export function wantsChatEvent(event: OnChatEvent, detail: ChatEventDetail): boolean {
   if (event.type === "bridge-call") return READ_BRIDGED_TOOLS.has(event.call.toolName);
   if (detail === "trimmed") return true;
-  if ("toolName" in event) return WAITING_TOOLS.has(event.toolName);
+  if ("toolName" in event) {
+    if (event.type === "tool-call-delta") return false;
+    return event.toolName === "bash" || WAITING_TOOLS.has(event.toolName);
+  }
   return !NOT_IN_WAITS.has(event.type);
 }
 
@@ -161,8 +171,11 @@ export function withChatDetail(event: OnChatEvent, detail: ChatEventDetail): OnC
     case "stream-end":
       return streamEndAtDetail(event, detail);
     case "tool-call-start":
+      if (detail === "waits" && event.toolName === "bash") return { ...event, args: {} };
+      return DRAWN_WHOLE.test(event.toolName) ? event : trimFields(event, ["args"]);
     case "tool-call-end":
-      return DRAWN_WHOLE.test(event.toolName) ? event : trimFields(event, ["args", "result"]);
+      if (detail === "waits" && event.toolName === "bash") return { ...event, result: null };
+      return DRAWN_WHOLE.test(event.toolName) ? event : trimFields(event, ["result"]);
     default:
       return event;
   }

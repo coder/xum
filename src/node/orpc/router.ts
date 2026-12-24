@@ -2477,15 +2477,18 @@ export const router = (authToken?: string) => {
           .handler(({ context, input }) => context.workspaceService.pollUserNotifications(input)),
       },
       history: {
-        loadMore: t
+        // Validated here, before the cut: `trimmed` is no wire field, so oRPC would strip it.
+        loadMore: tSelfValidatedOutput
           .input(schemas.workspace.history.loadMore.input)
           .output(schemas.workspace.history.loadMore.output)
           .handler(async ({ context, input }) =>
             withPageDetail(
-              await context.workspaceService.getHistoryLoadMoreWithBridgeCalls(
-                input.workspaceId,
-                input.cursor,
-                { windowed: input.windowed === true }
+              schemas.workspace.history.loadMore.output.parse(
+                await context.workspaceService.getHistoryLoadMoreWithBridgeCalls(
+                  input.workspaceId,
+                  input.cursor,
+                  { windowed: input.windowed === true }
+                )
               ),
               input.detail
             )
