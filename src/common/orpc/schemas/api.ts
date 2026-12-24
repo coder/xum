@@ -94,6 +94,7 @@ import { SecretSchema } from "./secrets";
 import {
   CompletedMessagePartSchema,
   HeartbeatEventSchema,
+  ChatEventDetailSchema,
   OnChatModeSchema,
   SendMessageOptionsSchema,
   AcpPromptCorrelationSchema,
@@ -2192,6 +2193,10 @@ export const workspace = {
       message: z.string(),
       options: SendMessageOptionsSchema.extend({
         fileParts: z.array(FilePartSchema).optional(),
+        // The file parts are the attachments the draft holds for this `sendId`, so they are not
+        // uploaded again. Only for a server whose beginSend answered `takesDraftFileParts`: an
+        // older one would drop this field and send the message without its files.
+        draftFileParts: z.boolean().optional(),
       }).refine(hasExactlyOneEditFence, {
         message: EDIT_FENCE_REQUIRED_MESSAGE,
         path: ["historyEditPrecondition"],
@@ -2504,6 +2509,8 @@ export const workspace = {
           .nullish(),
         // The client holds a replay window (#4961): bounded pages inside the active epoch.
         windowed: z.boolean().optional(),
+        // As in onChat, for the page's rows.
+        detail: ChatEventDetailSchema.optional(),
       }),
       output: z.object({
         messages: z.array(WorkspaceChatMessageSchema),
@@ -2519,6 +2526,21 @@ export const workspace = {
         // Bash-only: the side-log records of the page's rows, for its bash cards' attachments.
         bridgeCalls: z.array(BridgeCallRecordSchema).optional(),
       }),
+    },
+    /**
+     * The whole part behind one that onChat sent with `trimmed: true`: a tool part by its call id,
+     * a file part by its index in the row. Null when the row or part is gone.
+     */
+    getPart: {
+      input: z.object({
+        workspaceId: z.string(),
+        messageId: z.string(),
+        part: z.union([
+          z.object({ toolCallId: z.string() }),
+          z.object({ index: z.number().int().nonnegative() }),
+        ]),
+      }),
+      output: z.unknown(),
     },
     /** The static first view's newest rows (T3 #5971): fixed server caps, null = no view. */
     tail: {
@@ -2603,8 +2625,28 @@ export const workspace = {
       // (#4961); `hasOlderHistory` on caught-up then says whether older rows exist. Clients that
       // do not send it get the whole active epoch, as before.
       replayWindow: z.boolean().optional(),
+      // For a client on a slow link (chatEventDetail.ts). Servers without it send whole events.
+      detail: ChatEventDetailSchema.optional(),
     }),
     output: eventIterator(OnChatEventSchema), // Stream event (with onChat-only batches)
+  },
+  /**
+   * What each of these chats waits for, for a client that lists many of them: one `replay` per
+   * chat with the events of a full onChat replay at `waits` detail, as each is read. Unlike onChat
+   * it only reads: it schedules no startup recovery. Ends after the last chat.
+   */
+  readWaits: {
+    input: z.object({ workspaceIds: z.array(z.string().min(1)).max(1000) }),
+    output: eventIterator(
+      z.union([
+        z.object({
+          type: z.literal("replay"),
+          workspaceId: z.string(),
+          events: z.array(OnChatEventSchema),
+        }),
+        HeartbeatEventSchema,
+      ])
+    ),
   },
   onMetadata: {
     // `archived` selects the snapshot list exactly like `workspace.list`.
@@ -3930,7 +3972,8 @@ export const drafts = {
    */
   beginSend: {
     input: DraftBeginSendInputSchema,
-    output: DraftWriteOutputSchema,
+    // `takesDraftFileParts`: sendMessage accepts `draftFileParts` for this send.
+    output: DraftWriteOutputSchema.extend({ takesDraftFileParts: z.boolean().optional() }),
   },
   /** A retry's receiver rewrite (before it re-sends); never recreates a resolved entry. */
   setSendReceiver: {

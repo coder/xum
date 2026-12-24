@@ -1,0 +1,197 @@
+import type { z } from "zod";
+import type { ChatEventDetailSchema } from "@/common/orpc/schemas/stream";
+import type { OnChatEvent } from "@/common/orpc/types";
+import { isPlainObject } from "@/common/utils/isPlainObject";
+
+/**
+ * How much of each chat event a client on a slow link wants (`workspace.onChat` `detail`).
+ * - `trimmed`: everything a transcript draws, without large payloads. A trimmed part carries
+ *   `trimmed: true`; `workspace.history.getPart` returns it whole.
+ * - `waits`: only what tells whether the chat waits for the user, for a client that follows many
+ *   chats it does not show.
+ */
+export type ChatEventDetail = z.infer<typeof ChatEventDetailSchema>;
+
+/** Longer strings in tool payloads are cut, and longer file URLs are left out. */
+export const TRIM_ABOVE_CHARS = 8 * 1024;
+/** Both ends stay: a command's summary ("148 passed") is at its end. */
+const KEPT_END_CHARS = 2 * 1024;
+/** Enough for an alert's body. */
+const WAITS_TEXT_CHARS = 400;
+
+/** Tools a transcript draws from their whole payload, not as a collapsed step. */
+const DRAWN_WHOLE =
+  /^(ask_user_question|propose_plan|todo_|file_edit_|task|agent_report|workflow_)/;
+const WAITING_TOOLS = new Set(["ask_user_question", "propose_plan"]);
+/** The bridged tools whose records change a transcript outside their bash call's card. */
+const READ_BRIDGED_TOOLS = new Set(["ask_user_question", "todo_write"]);
+
+type Fields = Record<string, unknown>;
+
+/** The same reference when nothing was cut, so callers can tell. */
+function trimValue(value: unknown): unknown {
+  if (typeof value === "string") {
+    if (value.length <= TRIM_ABOVE_CHARS) return value;
+    return `${value.slice(0, KEPT_END_CHARS)}\n…\n${value.slice(-KEPT_END_CHARS)}`;
+  }
+  if (Array.isArray(value)) {
+    const next = value.map(trimValue);
+    return next.some((item, i) => item !== value[i]) ? next : value;
+  }
+  if (!isPlainObject(value)) return value;
+  // Base64 cut in the middle is no file: leave the bytes out and keep what names them.
+  if (typeof value.data === "string" && typeof value.mediaType === "string") {
+    return value.data.length > TRIM_ABOVE_CHARS ? { ...value, data: "" } : value;
+  }
+  let changed = false;
+  const next: Fields = {};
+  for (const [key, item] of Object.entries(value)) {
+    next[key] = trimValue(item);
+    changed ||= next[key] !== item;
+  }
+  return changed ? next : value;
+}
+
+function trimFields<T extends object>(source: T, keys: readonly string[]): T {
+  const fields = source as Fields;
+  const cut = keys.flatMap((key) => {
+    const next = trimValue(fields[key]);
+    return next === fields[key] ? [] : [[key, next] as const];
+  });
+  return cut.length === 0 ? source : { ...source, ...Object.fromEntries(cut), trimmed: true };
+}
+
+interface MessagePart {
+  type: string;
+  toolName?: string;
+  url?: string;
+  text?: string;
+}
+
+function trimPart<T extends MessagePart>(part: T): T {
+  if (part.type === "file") {
+    return (part.url?.length ?? 0) > TRIM_ABOVE_CHARS ? { ...part, url: "", trimmed: true } : part;
+  }
+  if (part.type !== "dynamic-tool" || DRAWN_WHOLE.test(part.toolName ?? "")) return part;
+  return trimFields(part, ["input", "output", "nestedCalls"]);
+}
+
+/** A row's or a finished turn's parts, without what a list of waiting chats does not read. */
+function waitsParts<T extends MessagePart>(parts: readonly T[]): T[] {
+  const text = parts.map((part) => (part.type === "text" ? (part.text ?? "") : "")).join("");
+  const waiting = parts.filter(
+    (part) => part.type === "dynamic-tool" && WAITING_TOOLS.has(part.toolName ?? "")
+  );
+  const first = parts.find((part) => part.type === "text");
+  return first ? [{ ...first, text: text.trim().slice(0, WAITS_TEXT_CHARS) }, ...waiting] : waiting;
+}
+
+/** Metadata a waiting check reads; usage and provider records make up most of a short row. */
+const WAITS_METADATA = [
+  "historySequence",
+  "timestamp",
+  "partial",
+  "synthetic",
+  "uiVisible",
+  "error",
+  "errorType",
+  "compacted",
+  "agentId",
+  "mode",
+  "model",
+];
+
+function waitsMetadata(metadata: Fields | undefined): Fields {
+  const kept = Object.fromEntries(
+    WAITS_METADATA.flatMap((key) => (metadata?.[key] === undefined ? [] : [[key, metadata[key]]]))
+  );
+  const mux = metadata?.muxMetadata;
+  if (!isPlainObject(mux)) return kept;
+  const { type, kind, askUserQuestionAnswer } = mux;
+  return { ...kept, muxMetadata: { type, kind, askUserQuestionAnswer } };
+}
+
+/** Whether a client with this detail reads the event at all. */
+export function wantsChatEvent(event: OnChatEvent, detail: ChatEventDetail): boolean {
+  if (event.type === "bridge-call") return READ_BRIDGED_TOOLS.has(event.call.toolName);
+  if (detail === "trimmed") return true;
+  switch (event.type) {
+    case "stream-delta":
+    case "reasoning-delta":
+    case "reasoning-end":
+    case "bash-output":
+    case "usage-delta":
+    case "init-start":
+    case "init-output":
+    case "init-end":
+      return false;
+    case "tool-call-execution-start":
+      return false;
+    case "tool-call-delta":
+    case "tool-call-start":
+    case "tool-call-end":
+      return WAITING_TOOLS.has(event.toolName);
+    default:
+      return true;
+  }
+}
+
+/**
+ * Cuts an event down to `detail`. Runs after the wire schema: `trimmed` is not a persisted field,
+ * and nothing here may reach history.
+ */
+export function withChatDetail(event: OnChatEvent, detail: ChatEventDetail): OnChatEvent {
+  const waits = detail === "waits";
+  switch (event.type) {
+    case "message-batch":
+      return {
+        ...event,
+        messages: event.messages.map(
+          (row) => withChatDetail(row, detail) as (typeof event.messages)[number]
+        ),
+      };
+    case "message":
+      return waits
+        ? {
+            type: event.type,
+            id: event.id,
+            role: event.role,
+            parts: waitsParts(event.parts),
+            metadata: waitsMetadata(event.metadata) as typeof event.metadata,
+          }
+        : { ...event, parts: event.parts.map(trimPart) };
+    case "stream-end": {
+      if (!waits) return { ...event, parts: event.parts.map(trimPart) };
+      const { model, agentId, mode } = event.metadata;
+      return { ...event, parts: waitsParts(event.parts), metadata: { model, agentId, mode } };
+    }
+    case "tool-call-start":
+      return DRAWN_WHOLE.test(event.toolName) ? event : trimFields(event, ["args"]);
+    case "tool-call-end":
+      return DRAWN_WHOLE.test(event.toolName) ? event : trimFields(event, ["result"]);
+    default:
+      return event;
+  }
+}
+
+/** `history.loadMore`'s page at `detail`. */
+export function withPageDetail<T extends { messages: OnChatEvent[] }>(
+  page: T,
+  detail: ChatEventDetail | undefined
+): T {
+  if (detail === undefined) return page;
+  return { ...page, messages: page.messages.map((row) => withChatDetail(row, detail)) };
+}
+
+/** An onChat stream at `detail`. After validation and session tapes, which need whole events. */
+export function atDetail(
+  events: AsyncGenerator<OnChatEvent>,
+  detail: ChatEventDetail | undefined
+): AsyncGenerator<OnChatEvent> {
+  if (detail === undefined) return events;
+  return (async function* () {
+    for await (const event of events) {
+      if (wantsChatEvent(event, detail)) yield withChatDetail(event, detail);
+    }
+  })();
+}

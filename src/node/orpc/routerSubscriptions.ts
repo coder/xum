@@ -23,11 +23,13 @@ import type { DraftEvent } from "@/common/orpc/schemas/drafts";
 import { DRAFT_CHANGE_EVENT } from "@/node/services/draftService";
 import { createCoalescedReader } from "@/common/utils/coalescedReader";
 import { getErrorMessage } from "@/common/utils/errors";
+import { log } from "@/node/services/log";
 import { ORPCError, ValidationError } from "@orpc/server";
 import assert from "@/common/utils/assert";
 import { WorkspaceChatMessageSchema } from "@/common/orpc/schemas";
 import type { ORPCContext } from "./context";
 import { getRpcPath } from "./inFlightProcedures";
+import { wantsChatEvent, withChatDetail } from "./chatEventDetail";
 import { subscriptionIterable, type SubscriptionStreamOptions } from "./streamBridge";
 import { createReplayBufferedStreamMessageRelay } from "@/node/services/replayBufferedStreamMessageRelay";
 import { maybeRecordWorkspaceChat } from "@/node/services/sessionTapes/sessionTapeRecorder";
@@ -545,6 +547,56 @@ export function subscribeWorkspaceChat(
     },
     events
   );
+}
+
+/** Replays read at once: each parses a chat's active history. */
+const WAITS_CONCURRENCY = 4;
+
+type ChatWaitsEvent =
+  | { type: "replay"; workspaceId: string; events: OnChatEvent[] }
+  | { type: "heartbeat" };
+
+/** `workspace.readWaits`: see its schema. */
+export function subscribeChatWaits(
+  context: ORPCContext,
+  workspaceIds: readonly string[],
+  signal?: AbortSignal
+): AsyncGenerator<ChatWaitsEvent> {
+  const read = async (workspaceId: string): Promise<OnChatEvent[]> => {
+    const events: OnChatEvent[] = [];
+    const session = context.workspaceService.getOrCreateSession(workspaceId);
+    await session.replayHistory(({ message }) => {
+      if (wantsChatEvent(message, "waits")) events.push(withChatDetail(message, "waits"));
+    });
+    return events;
+  };
+  return runtimeSubscription<ChatWaitsEvent>(context, {
+    signal,
+    heartbeat: { value: { type: "heartbeat" } },
+    progressiveInitialize: true,
+    subscribe: () => () => undefined,
+    initialize: async (emit) => {
+      // A client's list can be older than the config: a session must not be made for a chat that
+      // is gone.
+      const pending = [...new Set(workspaceIds)].filter((id) => context.config.findWorkspace(id));
+      const work = async () => {
+        for (let id = pending.shift(); id !== undefined; id = pending.shift()) {
+          if (signal?.aborted) return;
+          try {
+            emit.push({ type: "replay", workspaceId: id, events: await read(id) });
+          } catch (error) {
+            // The client counts a chat without an answer as not read, and asks again later.
+            log.warn("readWaits: could not replay a chat", {
+              workspaceId: id,
+              error: getErrorMessage(error),
+            });
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: WAITS_CONCURRENCY }, work));
+      emit.end();
+    },
+  });
 }
 
 export function subscribeMetadata(

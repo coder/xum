@@ -1,0 +1,166 @@
+/**
+ * What a client on a slow link receives through the real procedures: onChat at `trimmed` and
+ * `waits` detail, readWaits for many chats, and history.getPart for the parts that were cut.
+ */
+import { afterEach, describe, expect, mock, test } from "bun:test";
+import { createRouterClient } from "@orpc/server";
+import type { OnChatEvent } from "@/common/orpc/types";
+import { createMuxMessage, type MuxMessage } from "@/common/types/message";
+import {
+  createAgentSessionHarness,
+  type AgentSessionHarness,
+} from "@/node/services/agentSession.testHarness";
+import { TRIM_ABOVE_CHARS } from "./chatEventDetail";
+import { orpcContextFromDoubles } from "./orpcContextDoubles.testHarness";
+import { router } from "./router";
+
+const workspaceId = "ws-detail";
+const LARGE = "x".repeat(TRIM_ABOVE_CHARS * 4);
+const IMAGE = `data:image/png;base64,${LARGE}`;
+
+type Part = MuxMessage["parts"][number];
+const tool = (toolCallId: string, toolName: string, input: unknown, output?: unknown): Part =>
+  output === undefined
+    ? { type: "dynamic-tool", toolCallId, toolName, input, state: "input-available" }
+    : { type: "dynamic-tool", toolCallId, toolName, input, state: "output-available", output };
+
+const question = { questions: [{ question: "Which one?", header: "Pick", options: [] }] };
+const HISTORY: MuxMessage[] = [
+  createMuxMessage("u1", "user", "look at this", { timestamp: 1 }, [
+    { type: "file", url: IMAGE, mediaType: "image/png", filename: "shot.png" },
+  ]),
+  createMuxMessage("a1", "assistant", "Done.", { timestamp: 2, model: "anthropic:test" }, [
+    tool(
+      "bash-1",
+      "bash",
+      { script: "make test" },
+      { success: true, output: `${LARGE}148 passed` }
+    ),
+    tool(
+      "shot-1",
+      "browser",
+      {},
+      { type: "content", value: [{ type: "media", mediaType: "image/png", data: LARGE }] }
+    ),
+    tool("edit-1", "file_edit_insert", {}, { success: true, diff: LARGE }),
+    tool("ask-1", "ask_user_question", question),
+  ]),
+];
+
+describe("chat event detail", () => {
+  let harness: AgentSessionHarness | undefined;
+  afterEach(async () => {
+    mock.restore();
+    await harness?.session.dispose();
+    await harness?.cleanup();
+    harness = undefined;
+  });
+
+  async function createClient(getStreamInfo: () => unknown = () => undefined) {
+    const created = await createAgentSessionHarness({
+      workspaceId,
+      aiServiceOverrides: {
+        getStreamInfo: mock(() => undefined),
+        replayStream: mock(() => Promise.resolve()),
+      },
+      initStateManagerOverrides: { replayInit: mock(() => Promise.resolve()) },
+    });
+    harness = created;
+    expect(
+      (await created.historyService.appendManyToHistory(workspaceId, structuredClone(HISTORY)))
+        .success
+    ).toBe(true);
+    const context = orpcContextFromDoubles({
+      workspaceService: { getOrCreateSession: () => created.session },
+      config: { findWorkspace: (id: string) => (id === workspaceId ? {} : null) },
+      historyService: created.historyService,
+      streamManager: { getStreamInfo },
+    });
+    return createRouterClient(router(), { context });
+  }
+
+  async function replay(events: AsyncIterable<OnChatEvent>): Promise<OnChatEvent[]> {
+    const seen: OnChatEvent[] = [];
+    for await (const event of events) {
+      seen.push(event);
+      if (event.type === "caught-up") return seen;
+    }
+    throw new Error("ended before caught-up");
+  }
+
+  const rowsOf = (events: OnChatEvent[]) =>
+    events.flatMap((event) => (event.type === "message" ? [event] : []));
+
+  test("trimmed keeps every part, cuts large payloads and marks them", async () => {
+    const client = await createClient();
+    const rows = rowsOf(
+      await replay(await client.workspace.onChat({ workspaceId, detail: "trimmed" }))
+    );
+    expect(JSON.stringify(rows).length).toBeLessThan(LARGE.length + 3 * TRIM_ABOVE_CHARS);
+
+    const file = rows[0].parts.find((part) => part.type === "file");
+    expect(file).toMatchObject({
+      url: "",
+      mediaType: "image/png",
+      filename: "shot.png",
+      trimmed: true,
+    });
+    const [bash, shot, edit, ask] = rows[1].parts.filter((part) => part.type === "dynamic-tool");
+    expect(bash).toMatchObject({ trimmed: true, input: { script: "make test" } });
+    // The end of a command's output holds its summary.
+    expect(JSON.stringify(bash)).toContain("148 passed");
+    // Half a base64 payload is no image: no bytes at all, but still a card.
+    expect(shot).toMatchObject({
+      trimmed: true,
+      output: { value: [{ mediaType: "image/png", data: "" }] },
+    });
+    // The transcript draws a diff and a question whole.
+    expect(edit).toMatchObject({ output: { diff: LARGE } });
+    expect(edit).not.toHaveProperty("trimmed");
+    expect(ask).toMatchObject({ input: question });
+  });
+
+  test("a client that asks for no detail gets the stored rows", async () => {
+    const client = await createClient();
+    const rows = rowsOf(await replay(await client.workspace.onChat({ workspaceId })));
+    expect(JSON.stringify(rows)).toContain(IMAGE);
+    expect(JSON.stringify(rows)).not.toContain("trimmed");
+  });
+
+  test("getPart returns the whole part from history, and the running turn's from the stream", async () => {
+    let running: unknown;
+    const client = await createClient(() => running);
+    const get = (messageId: string, part: { toolCallId: string } | { index: number }) =>
+      client.workspace.history.getPart({ workspaceId, messageId, part });
+    expect(await get("u1", { index: 1 })).toMatchObject({ type: "file", url: IMAGE });
+    expect(await get("a1", { toolCallId: "bash-1" })).toMatchObject({
+      output: { output: `${LARGE}148 passed` },
+    });
+    expect(await get("a1", { toolCallId: "gone" })).toBeNull();
+    expect(await get("gone", { index: 0 })).toBeNull();
+
+    const live = tool("bash-1", "bash", {}, { success: true, output: "live" });
+    running = { messageId: "a1", parts: [live] };
+    expect(await get("a1", { toolCallId: "bash-1" })).toEqual(live);
+  });
+
+  test("readWaits answers for each known chat with what it waits for, then ends", async () => {
+    const client = await createClient();
+    const replays = [];
+    for await (const event of await client.workspace.readWaits({
+      workspaceIds: [workspaceId, "gone", workspaceId],
+    })) {
+      if (event.type === "replay") replays.push(event);
+    }
+    expect(replays.map((event) => event.workspaceId)).toEqual([workspaceId]);
+    const [{ events }] = replays;
+    expect(events.at(-1)).toMatchObject({ type: "caught-up", historyReplayStatus: "complete" });
+    expect(JSON.stringify(events).length).toBeLessThan(TRIM_ABOVE_CHARS);
+    const reply = rowsOf(events)[1];
+    // The alert's text and the open question.
+    expect(reply.parts).toEqual([
+      expect.objectContaining({ type: "text", text: "Done." }),
+      expect.objectContaining({ toolName: "ask_user_question", input: question }),
+    ]);
+  });
+});
