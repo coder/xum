@@ -28,28 +28,27 @@ const READ_BRIDGED_TOOLS = new Set(["ask_user_question", "todo_write"]);
 
 type Fields = Record<string, unknown>;
 
-/** The same reference when nothing was cut, so callers can tell. */
-function trimValue(value: unknown): unknown {
-  if (typeof value === "string") {
-    if (value.length <= TRIM_ABOVE_CHARS) return value;
-    return `${value.slice(0, KEPT_END_CHARS)}\n…\n${value.slice(-KEPT_END_CHARS)}`;
-  }
-  if (Array.isArray(value)) {
-    const next = value.map(trimValue);
-    return next.some((item, i) => item !== value[i]) ? next : value;
-  }
-  if (!isPlainObject(value)) return value;
+function trimString(text: string): string {
+  if (text.length <= TRIM_ABOVE_CHARS) return text;
+  return `${text.slice(0, KEPT_END_CHARS)}\n…\n${text.slice(-KEPT_END_CHARS)}`;
+}
+
+function trimObject(value: Fields): Fields {
   // Base64 cut in the middle is no file: leave the bytes out and keep what names them.
   if (typeof value.data === "string" && typeof value.mediaType === "string") {
     return value.data.length > TRIM_ABOVE_CHARS ? { ...value, data: "" } : value;
   }
-  let changed = false;
-  const next: Fields = {};
-  for (const [key, item] of Object.entries(value)) {
-    next[key] = trimValue(item);
-    changed ||= next[key] !== item;
-  }
-  return changed ? next : value;
+  const entries = Object.entries(value).map(([key, item]) => [key, trimValue(item)] as const);
+  return entries.some(([key, item]) => item !== value[key]) ? Object.fromEntries(entries) : value;
+}
+
+/** The same reference when nothing was cut, so callers can tell. */
+function trimValue(value: unknown): unknown {
+  if (typeof value === "string") return trimString(value);
+  if (isPlainObject(value)) return trimObject(value);
+  if (!Array.isArray(value)) return value;
+  const next = value.map(trimValue);
+  return next.some((item, i) => item !== value[i]) ? next : value;
 }
 
 function trimFields<T extends object>(source: T, keys: readonly string[]): T {
@@ -111,29 +110,40 @@ function waitsMetadata(metadata: Fields | undefined): Fields {
   return { ...kept, muxMetadata: { type, kind, askUserQuestionAnswer } };
 }
 
+/** Events that never change what a chat waits for. */
+const NOT_IN_WAITS = new Set<OnChatEvent["type"]>([
+  "stream-delta",
+  "reasoning-delta",
+  "reasoning-end",
+  "tool-call-execution-start",
+  "bash-output",
+  "usage-delta",
+  "init-start",
+  "init-output",
+  "init-end",
+]);
+
 /** Whether a client with this detail reads the event at all. */
 export function wantsChatEvent(event: OnChatEvent, detail: ChatEventDetail): boolean {
   if (event.type === "bridge-call") return READ_BRIDGED_TOOLS.has(event.call.toolName);
   if (detail === "trimmed") return true;
-  switch (event.type) {
-    case "stream-delta":
-    case "reasoning-delta":
-    case "reasoning-end":
-    case "bash-output":
-    case "usage-delta":
-    case "init-start":
-    case "init-output":
-    case "init-end":
-      return false;
-    case "tool-call-execution-start":
-      return false;
-    case "tool-call-delta":
-    case "tool-call-start":
-    case "tool-call-end":
-      return WAITING_TOOLS.has(event.toolName);
-    default:
-      return true;
-  }
+  if ("toolName" in event) return WAITING_TOOLS.has(event.toolName);
+  return !NOT_IN_WAITS.has(event.type);
+}
+
+type RowEvent = Extract<OnChatEvent, { type: "message" }>;
+type StreamEnd = Extract<OnChatEvent, { type: "stream-end" }>;
+
+function rowAtDetail(row: RowEvent, detail: ChatEventDetail): RowEvent {
+  if (detail === "trimmed") return { ...row, parts: row.parts.map(trimPart) };
+  const metadata = waitsMetadata(row.metadata) as RowEvent["metadata"];
+  return { type: row.type, id: row.id, role: row.role, parts: waitsParts(row.parts), metadata };
+}
+
+function streamEndAtDetail(event: StreamEnd, detail: ChatEventDetail): StreamEnd {
+  if (detail === "trimmed") return { ...event, parts: event.parts.map(trimPart) };
+  const { model, agentId, mode } = event.metadata;
+  return { ...event, parts: waitsParts(event.parts), metadata: { model, agentId, mode } };
 }
 
 /**
@@ -141,34 +151,16 @@ export function wantsChatEvent(event: OnChatEvent, detail: ChatEventDetail): boo
  * and nothing here may reach history.
  */
 export function withChatDetail(event: OnChatEvent, detail: ChatEventDetail): OnChatEvent {
-  const waits = detail === "waits";
   switch (event.type) {
     case "message-batch":
-      return {
-        ...event,
-        messages: event.messages.map(
-          (row) => withChatDetail(row, detail) as (typeof event.messages)[number]
-        ),
-      };
+      return { ...event, messages: event.messages.map((row) => rowAtDetail(row, detail)) };
     case "message":
-      return waits
-        ? {
-            type: event.type,
-            id: event.id,
-            role: event.role,
-            parts: waitsParts(event.parts),
-            metadata: waitsMetadata(event.metadata) as typeof event.metadata,
-          }
-        : { ...event, parts: event.parts.map(trimPart) };
-    case "stream-end": {
-      if (!waits) return { ...event, parts: event.parts.map(trimPart) };
-      const { model, agentId, mode } = event.metadata;
-      return { ...event, parts: waitsParts(event.parts), metadata: { model, agentId, mode } };
-    }
+      return rowAtDetail(event, detail);
+    case "stream-end":
+      return streamEndAtDetail(event, detail);
     case "tool-call-start":
-      return DRAWN_WHOLE.test(event.toolName) ? event : trimFields(event, ["args"]);
     case "tool-call-end":
-      return DRAWN_WHOLE.test(event.toolName) ? event : trimFields(event, ["result"]);
+      return DRAWN_WHOLE.test(event.toolName) ? event : trimFields(event, ["args", "result"]);
     default:
       return event;
   }

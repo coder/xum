@@ -34,6 +34,12 @@ function gzipInto(res: Response, write: (chunk: Buffer) => boolean, end: () => v
   return gzip;
 }
 
+/** `end` takes a last chunk, or only a callback, or nothing. */
+function endWith(gzip: zlib.Gzip, chunk: unknown): void {
+  if (typeof chunk === "string" || chunk instanceof Uint8Array) gzip.end(chunk);
+  else gzip.end();
+}
+
 /**
  * Gzip for the REST API's JSON and event streams, which a phone reads over slow links. The
  * WebSocket that the web app uses does not pass here.
@@ -47,9 +53,7 @@ export const compressApiResponses: RequestHandler = (req, res, next) => {
   let gzip: zlib.Gzip | undefined;
 
   res.writeHead = ((status: number, headers: Record<string, string | string[]> = {}) => {
-    for (const [name, value] of Object.entries(headers)) {
-      if (value !== undefined) res.setHeader(name, value);
-    }
+    res.setHeaders(new Map(Object.entries(headers)));
     res.vary("Accept-Encoding");
     if (shouldGzip(req, res)) {
       res.removeHeader("Content-Length");
@@ -70,9 +74,7 @@ export const compressApiResponses: RequestHandler = (req, res, next) => {
   res.end = ((...args: unknown[]) => {
     sendHead();
     if (!gzip) return raw.end(...args);
-    const [chunk] = args;
-    if (typeof chunk === "string" || chunk instanceof Uint8Array) gzip.end(chunk);
-    else gzip.end();
+    endWith(gzip, args[0]);
     return res;
   }) as Response["end"];
   next();

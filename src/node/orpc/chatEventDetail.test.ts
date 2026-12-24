@@ -10,6 +10,7 @@ import {
   createAgentSessionHarness,
   type AgentSessionHarness,
 } from "@/node/services/agentSession.testHarness";
+import type { ActiveStreamInfo } from "@/node/services/turnEngine/types";
 import { TRIM_ABOVE_CHARS } from "./chatEventDetail";
 import { orpcContextFromDoubles } from "./orpcContextDoubles.testHarness";
 import { router } from "./router";
@@ -23,6 +24,16 @@ const tool = (toolCallId: string, toolName: string, input: unknown, output?: unk
   output === undefined
     ? { type: "dynamic-tool", toolCallId, toolName, input, state: "input-available" }
     : { type: "dynamic-tool", toolCallId, toolName, input, state: "output-available", output };
+
+const LOCATION = { workspacePath: "/w", projectPath: "/p" };
+const STREAM_INFO: Omit<ActiveStreamInfo, "messageId" | "parts"> = {
+  model: "anthropic:test",
+  historySequence: 1,
+  startTime: 1,
+  currentStepStartIndex: 0,
+  stepStartIndices: [],
+  toolCompletionTimestamps: new Map(),
+};
 
 const question = { questions: [{ question: "Which one?", header: "Pick", options: [] }] };
 const HISTORY: MuxMessage[] = [
@@ -56,7 +67,7 @@ describe("chat event detail", () => {
     harness = undefined;
   });
 
-  async function createClient(getStreamInfo: () => unknown = () => undefined) {
+  async function createClient(getStreamInfo: () => ActiveStreamInfo | undefined = () => undefined) {
     const created = await createAgentSessionHarness({
       workspaceId,
       aiServiceOverrides: {
@@ -72,7 +83,7 @@ describe("chat event detail", () => {
     ).toBe(true);
     const context = orpcContextFromDoubles({
       workspaceService: { getOrCreateSession: () => created.session },
-      config: { findWorkspace: (id: string) => (id === workspaceId ? {} : null) },
+      config: { findWorkspace: (id: string) => (id === workspaceId ? LOCATION : null) },
       historyService: created.historyService,
       streamManager: { getStreamInfo },
     });
@@ -128,7 +139,7 @@ describe("chat event detail", () => {
   });
 
   test("getPart returns the whole part from history, and the running turn's from the stream", async () => {
-    let running: unknown;
+    let running: ActiveStreamInfo | undefined = undefined;
     const client = await createClient(() => running);
     const get = (messageId: string, part: { toolCallId: string } | { index: number }) =>
       client.workspace.history.getPart({ workspaceId, messageId, part });
@@ -139,8 +150,15 @@ describe("chat event detail", () => {
     expect(await get("a1", { toolCallId: "gone" })).toBeNull();
     expect(await get("gone", { index: 0 })).toBeNull();
 
-    const live = tool("bash-1", "bash", {}, { success: true, output: "live" });
-    running = { messageId: "a1", parts: [live] };
+    const live = {
+      type: "dynamic-tool" as const,
+      toolCallId: "bash-1",
+      toolName: "bash",
+      input: {},
+      state: "output-available" as const,
+      output: { success: true, output: "live" },
+    };
+    running = { ...STREAM_INFO, messageId: "a1", parts: [live] };
     expect(await get("a1", { toolCallId: "bash-1" })).toEqual(live);
   });
 
@@ -158,9 +176,9 @@ describe("chat event detail", () => {
     expect(JSON.stringify(events).length).toBeLessThan(TRIM_ABOVE_CHARS);
     const reply = rowsOf(events)[1];
     // The alert's text and the open question.
-    expect(reply.parts).toEqual([
-      expect.objectContaining({ type: "text", text: "Done." }),
-      expect.objectContaining({ toolName: "ask_user_question", input: question }),
+    expect(reply.parts).toMatchObject([
+      { type: "text", text: "Done." },
+      { toolName: "ask_user_question", input: question },
     ]);
   });
 });
