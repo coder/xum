@@ -158,6 +158,16 @@ function streamEndAtDetail(event: StreamEnd, detail: ChatEventDetail): StreamEnd
   return { ...event, parts: waitsParts(event.parts), metadata: { model, agentId, mode } };
 }
 
+type ToolCallEvent = Extract<OnChatEvent, { type: "tool-call-start" | "tool-call-end" }>;
+
+function toolCallAtDetail(event: ToolCallEvent, detail: ChatEventDetail): ToolCallEvent {
+  if (detail === "waits" && event.toolName === "bash") {
+    return event.type === "tool-call-start" ? { ...event, args: {} } : { ...event, result: null };
+  }
+  if (DRAWN_WHOLE.test(event.toolName)) return event;
+  return trimFields(event, ["args", "result"]);
+}
+
 /**
  * Cuts an event down to `detail`. Runs after the wire schema: `trimmed` is not a persisted field,
  * and nothing here may reach history.
@@ -171,11 +181,8 @@ export function withChatDetail(event: OnChatEvent, detail: ChatEventDetail): OnC
     case "stream-end":
       return streamEndAtDetail(event, detail);
     case "tool-call-start":
-      if (detail === "waits" && event.toolName === "bash") return { ...event, args: {} };
-      return DRAWN_WHOLE.test(event.toolName) ? event : trimFields(event, ["args"]);
     case "tool-call-end":
-      if (detail === "waits" && event.toolName === "bash") return { ...event, result: null };
-      return DRAWN_WHOLE.test(event.toolName) ? event : trimFields(event, ["result"]);
+      return toolCallAtDetail(event, detail);
     default:
       return event;
   }
