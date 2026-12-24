@@ -43,6 +43,7 @@ import type { WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
 import { waitForCondition } from "@/node/services/testDispatchHelpers";
 import { createTaskTool } from "@/node/services/tools/task";
 import { createTaskAwaitTool } from "@/node/services/tools/task_await";
+import { TASK_REPORT_WITHHELD_MESSAGE } from "@/node/services/tools/taskReportProvenance";
 import { createTestToolConfig, mockToolCallOptions } from "@/node/services/tools/testHelpers";
 import type { WorkspaceService } from "@/node/services/workspaceService";
 import {
@@ -89,7 +90,13 @@ function subAgent(
  * provider stream is a fake: a candidate's send is accepted at once, and stopping a streaming
  * workspace aborts it with the user's reason, as the stream manager does.
  */
-async function setUp(options: { rows?: (projectPath: string) => WorkspaceConfigEntry[] } = {}) {
+async function setUp(
+  options: {
+    rows?: (projectPath: string) => WorkspaceConfigEntry[];
+    /** The creating turn is routed without Project Trust. */
+    excludeProjectSkillContent?: boolean;
+  } = {}
+) {
   const config = await createTestConfig(rootDir);
   const historyService = new HistoryService(config);
   const { parentId: creator, projectPath } = await saveLocalParentWorkspace(config, rootDir);
@@ -153,6 +160,8 @@ async function setUp(options: { rows?: (projectPath: string) => WorkspaceConfigE
     ...createTestToolConfig(rootDir, { workspaceId: creator }),
     taskService,
     workspaceTurnManager: manager,
+    historyService,
+    excludeProjectSkillContent: options.excludeProjectSkillContent,
   };
   const taskTool = createTaskTool(toolConfig);
   const awaitTool = createTaskAwaitTool(toolConfig);
@@ -350,6 +359,46 @@ describe("a best-of 3 of workspace turns", () => {
     await flushTerminalAttentionDrains(s.taskService);
     expect(s.wakes()).toEqual([]);
   });
+
+  test.each([
+    { name: "stamps it under trust", excludeProjectSkillContent: false },
+    {
+      name: "withholds it from a turn that excludes such content",
+      excludeProjectSkillContent: true,
+    },
+  ])(
+    "a candidate that had project skill content in context: the group $name",
+    async ({ excludeProjectSkillContent }) => {
+      const s = await setUp({ excludeProjectSkillContent });
+      const call = s.runTask(BEST_OF_3);
+      const [first, second, third] = await createdCandidates(s, 3, call);
+      await s.historyService.appendToHistory(
+        second.workspaceId,
+        createMuxMessage("project-skill", "user", "PROJECT SKILL BODY", {
+          timestamp: 1,
+          synthetic: true,
+          agentSkillSnapshot: { skillName: "done", scope: "project", sha256: "s" },
+        })
+      );
+      await s.finish(first, "answer 0");
+      await s.finish(second, "quotes the skill");
+      await s.finish(third, "answer 2");
+
+      const result = await call;
+      const reports = result.reports as Array<Record<string, unknown>>;
+      expect(reports.map((report) => report.reportMarkdown)).toEqual([
+        "answer 0",
+        excludeProjectSkillContent ? TASK_REPORT_WITHHELD_MESSAGE : "quotes the skill",
+        "answer 2",
+      ]);
+      expect(reports.map((report) => report.carriesProjectSkillContent === true)).toEqual([
+        false,
+        !excludeProjectSkillContent,
+        false,
+      ]);
+      expect(result.carriesProjectSkillContent === true).toBe(!excludeProjectSkillContent);
+    }
+  );
 
   test("a foreground call sent to the background returns no report, and the group wakes its creator once", async () => {
     const s = await setUp();

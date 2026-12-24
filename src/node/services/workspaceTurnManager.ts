@@ -164,7 +164,7 @@ import type {
   StreamEndEvent,
 } from "@/common/types/stream";
 import { formatSendMessageError } from "@/node/services/utils/sendMessageError";
-import type { SendMessageError } from "@/common/types/errors";
+import type { SendMessageAccepted, SendMessageError } from "@/common/types/errors";
 import type { SendMessageOptions } from "@/common/orpc/types";
 import { SendMessageOptionsSchema } from "@/common/orpc/schemas/stream";
 import { taskRecoveryPromptDedupeKey } from "@/constants/agentMessaging";
@@ -634,6 +634,12 @@ export interface WorkspaceTurnCreateArgs {
    */
   agentTaskAi?: AgentTaskTurnAi;
   attentionPolicy?: BackgroundWorkAttentionPolicy;
+  /**
+   * The launching turn's context carried project skill content: stamped on the
+   * target's opening row so its provenance tracking inherits it (see
+   * TaskCreateArgs.carriesProjectSkillContent).
+   */
+  carriesProjectSkillContent?: boolean;
   /**
    * The best-of group this turn is a candidate of (task(kind: "workspace", n)). It goes on the
    * created workspace's row, as on a sub-agent candidate's, never on the handle record: the
@@ -3776,6 +3782,9 @@ export class WorkspaceTurnManager {
         startStreamInBackground: true,
         requireIdle: !queuedForExistingWorkspace,
         ...workspaceTurnSendFields(args),
+        ...(args.carriesProjectSkillContent === true
+          ? { userRowCarriesProjectSkillContent: true }
+          : {}),
         onCanceled: async (reason) => {
           const current = await this.taskHandleStore.getWorkspaceTurn(ownerWorkspaceId, handleId);
           if (
@@ -8448,7 +8457,7 @@ export class WorkspaceTurnManager {
     event: StreamEndEvent,
     prompt: TurnRecoveryPrompt,
     charge: { stopEpoch: number }
-  ): Promise<Result<void, SendMessageError>> {
+  ): Promise<Result<SendMessageAccepted | undefined, SendMessageError>> {
     const launchPin = await this.readTurnLaunchAgentPin(record);
     const result = await this.workspaceService.sendMessage(
       record.workspaceId,

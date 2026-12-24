@@ -14,7 +14,10 @@ import { bashResultRequestsNewContext } from "@/common/utils/tools/bridgeCalls";
 import type { AgentSandboxPolicy } from "@/node/runtime/sandbox/agentSandboxTargets";
 import { BackgroundProcessManager } from "@/node/services/backgroundProcessManager";
 import { XumToolBridgeService } from "@/node/services/xumToolBridge/xumToolBridgeService";
+import { toolOutputCarriesProjectSkillContent } from "@/node/services/agentSkills/loadedSkillSnapshots";
+import { stripToolOutputUiOnly } from "@/common/utils/tools/toolOutputUiOnly";
 import { createBashTool } from "./bash";
+import { observeProjectSkillContentInToolOutputs } from "./projectSkillContentGate";
 import { createTestToolConfig, mockToolCallOptions, TestTempDir } from "./testHelpers";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "../../../..");
@@ -236,6 +239,52 @@ describe("a bash-only result and the xum tool calls it made", () => {
     display_name: "bridged",
     run_in_background: false,
     async_after_ms: 30_000,
+  });
+
+  it("marks its result, in ui_only alone, once a bridged call returned project skill content", async () => {
+    const { config } = setup({
+      bridge: true,
+      tools: observeProjectSkillContentInToolOutputs(
+        {
+          agent_skill_read: tool({
+            inputSchema: z.object({ name: z.string() }),
+            execute: (input: { name: string }) =>
+              Promise.resolve({
+                success: true,
+                skill: {
+                  scope: input.name === "repo-skill" ? "project" : "global",
+                  directoryName: input.name,
+                  frontmatter: { name: input.name, description: "Fixture" },
+                  body: `BODY OF ${input.name}`,
+                },
+              }),
+          }),
+        },
+        () => {
+          inContext = true;
+        }
+      ),
+    });
+    let inContext = false;
+    config.bashVariant = "bashOnly";
+    config.projectSkillContentInContext = () => inContext;
+    const read = (name: string) => `xum tool agent_skill_read --json '{"name":"${name}"}'`;
+
+    const globalRead = await runBash(config, read("shared-skill"));
+    expect(globalRead.output).toContain("BODY OF shared-skill");
+    expect(toolOutputCarriesProjectSkillContent("bash", globalRead)).toBe(false);
+
+    const projectRead = await runBash(config, read("repo-skill"));
+    expect(projectRead.output).toContain("BODY OF repo-skill");
+    expect(toolOutputCarriesProjectSkillContent("bash", projectRead)).toBe(true);
+    // The provider sees the same bytes as without the mark.
+    expect(toolOutputCarriesProjectSkillContent("bash", stripToolOutputUiOnly(projectRead))).toBe(
+      false
+    );
+
+    // A later call can print what the earlier one saved: it carries the mark too.
+    const later = await runBash(config, "echo copied");
+    expect(toolOutputCarriesProjectSkillContent("bash", later)).toBe(true);
   });
 
   it("carries the media of its successful attach_file calls and its new_context request", async () => {

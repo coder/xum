@@ -23,6 +23,14 @@ import type {
   ParallelSlotWaitEvent,
   TaskCreatedEvent,
 } from "@/common/types/stream";
+import {
+  contextProjectSkillContentWithheld,
+  toolExcludesProjectSkillContent,
+} from "@/node/services/tools/projectSkillContentGate";
+import {
+  applyTaskReportProvenance,
+  workspaceHistoryCarriesProjectSkillContent,
+} from "@/node/services/tools/taskReportProvenance";
 import { log } from "@/node/services/log";
 import {
   ForegroundWaitBackgroundedError,
@@ -292,6 +300,8 @@ interface PendingTaskInfo extends WorkspaceTurnTaskFields {
 interface CompletedTaskInfo extends WorkspaceTurnTaskFields {
   taskId: string;
   reportMarkdown: string;
+  /** The report's context carried project skill content (see taskReportProvenance). */
+  carriesProjectSkillContent?: boolean;
   structuredOutput?: unknown;
   title?: string;
   /** A sub-agent's agent; a workspace turn reports none. */
@@ -436,6 +446,7 @@ function serializeCompletedReport(report: CompletedTaskInfo) {
     reportMarkdown: page.text,
     nextCharOffset: page.nextCharOffset,
     note: page.note,
+    ...(report.carriesProjectSkillContent === true ? { carriesProjectSkillContent: true } : {}),
     structuredOutput: report.structuredOutput,
     title: report.title,
     agentId: report.agentId,
@@ -549,6 +560,7 @@ function buildCompletedTaskResult(params: {
       reportMarkdown: report.reportMarkdown,
       nextCharOffset: report.nextCharOffset,
       note: report.note,
+      ...(report.carriesProjectSkillContent === true ? { carriesProjectSkillContent: true } : {}),
       structuredOutput: report.structuredOutput,
       title: report.title,
       agentId: report.agentId,
@@ -563,6 +575,10 @@ function buildCompletedTaskResult(params: {
     status: "completed",
     taskIds: serializedReports.map((report) => report.taskId),
     reports: serializedReports,
+    // The grouped result is classified as a whole (one carrying report taints it).
+    ...(serializedReports.some((report) => report.carriesProjectSkillContent === true)
+      ? { carriesProjectSkillContent: true }
+      : {}),
   };
 }
 
@@ -604,6 +620,15 @@ function normalizePendingTaskStatuses(params: {
     };
   });
 }
+
+/**
+ * Refusal for a spawn from a turn that must not carry project skill content
+ * while its context holds some: the child's request is outside this turn's
+ * consent gate, so the content would reach a model the routed request withheld
+ * it from.
+ */
+export const TASK_PROJECT_SKILL_CONTENT_WITHHELD_ERROR =
+  "This turn's context holds project skill content that Project Trust does not allow to leave the workspace; a subagent cannot be started from it. Restore Project Trust or start the subagent from a turn that has not read project skills.";
 
 function taskAttentionPolicy(
   runInBackground: boolean | null | undefined
@@ -719,6 +744,7 @@ function buildSettledWorkspaceTurnGroupResult(
 }
 
 interface WorkspaceTurnGroupParams {
+  config: ToolConfiguration;
   manager: WorkspaceTurnManagerOf;
   taskService: ReturnType<typeof requireTaskService>;
   workspaceId: string;
@@ -831,6 +857,33 @@ function frontOfLineSlotWaits(show: (wait: ParallelSlotWait) => void) {
   };
 }
 
+/**
+ * Each candidate's report classified by the workspace it ran in, as a lone turn's is. Read once
+ * the group settled: a verdict taken while another candidate still ran could miss a revocation.
+ */
+async function withGroupReportProvenance(
+  config: ToolConfiguration,
+  outcomes: readonly ForegroundWaitOutcome[]
+): Promise<ForegroundWaitOutcome[]> {
+  const carried = await Promise.all(
+    outcomes.map(
+      async (outcome) =>
+        outcome.kind === "completed" &&
+        (await workspaceHistoryCarriesProjectSkillContent(config, outcome.report.workspaceId))
+    )
+  );
+  // Trust is read last, right before the reports go into the result.
+  const excludes = await toolExcludesProjectSkillContent(config);
+  return outcomes.map((outcome, index) =>
+    outcome.kind === "completed"
+      ? {
+          ...outcome,
+          report: applyTaskReportProvenance(outcome.report, { carries: carried[index], excludes }),
+        }
+      : outcome
+  );
+}
+
 /** The foreground wait: one result for the whole group, never a report before it settled. */
 async function waitForWorkspaceTurnGroup(
   params: WorkspaceTurnGroupParams,
@@ -854,7 +907,10 @@ async function waitForWorkspaceTurnGroup(
     outcomes.every((outcome) => outcome.kind === "completed" || outcome.kind === "task_interrupted")
   ) {
     // Every candidate settled: the group returns now, its interrupted candidates named so.
-    return buildSettledWorkspaceTurnGroupResult(tasks, outcomes);
+    return buildSettledWorkspaceTurnGroupResult(
+      tasks,
+      await withGroupReportProvenance(params.config, outcomes)
+    );
   }
   return await continueWorkspaceTurnGroupInBackground(params, created, tasks, outcomes);
 }
@@ -954,6 +1010,19 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
       const parentRuntimeAiSettings = buildParentRuntimeAiSettings(config);
       const attentionPolicy = taskAttentionPolicy(run_in_background);
 
+      // Provenance of the launch (sub-agent or workspace turn): project skill
+      // content in this turn's context (request rows, or a read earlier in
+      // this stream — inside a PTC program too, observed at the tool's return)
+      // reaches the target through its prompt. A turn that must not carry it
+      // refuses; under trust the sub-agent's opening row is stamped so its own
+      // provenance tracking inherits it.
+      const contextCarriesProjectSkillContent =
+        config.memoryWriteCarriesProjectSkillContent === true ||
+        config.projectSkillContentInContext?.() === true;
+      if (await contextProjectSkillContentWithheld(config)) {
+        throw new Error(TASK_PROJECT_SKILL_CONTENT_WITHHELD_ERROR);
+      }
+
       if (config.planFileOnly && kind === "workspace") {
         throw new Error(PLAN_AGENT_EXPLORE_ONLY_ERROR);
       }
@@ -969,6 +1038,7 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
           ownerWorkspaceId: workspaceId,
           prompt: turnPrompt,
           title,
+          ...(contextCarriesProjectSkillContent ? { carriesProjectSkillContent: true } : {}),
           // Agent mode for the launched turn (e.g. "plan"); createWorkspaceTurn defaults to exec.
           ...(agentId != null ? { agentId } : {}),
           ...(aiOverrides.modelString != null ? { modelString: aiOverrides.modelString } : {}),
@@ -995,6 +1065,7 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
         const workspaceLaunches = buildTaskGroupLaunches({ prompt, n });
         if (workspaceLaunches.length > 1) {
           return await runWorkspaceTurnGroup({
+            config,
             manager: workspaceTurnManager,
             taskService,
             workspaceId,
@@ -1054,19 +1125,33 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
             requestingWorkspaceId: workspaceId,
             backgroundOnMessageQueued: true,
           });
+          const targetWorkspaceId = report.workspaceId ?? created.data.workspaceId;
+          // The turn ran in the target workspace: its active segment is the
+          // report's context. Provenance applies before paging, so a withheld
+          // report is what the first page (and task_await's later pages) carry.
+          const gatedReport = applyTaskReportProvenance(
+            { reportMarkdown: report.reportMarkdown, title: report.title },
+            {
+              carries: await workspaceHistoryCarriesProjectSkillContent(config, targetWorkspaceId),
+              excludes: await toolExcludesProjectSkillContent(config),
+            }
+          );
           return parseToolResult(
             TaskToolResultSchema,
             {
               status: "completed" as const,
               taskId: created.data.taskId,
-              workspaceId: report.workspaceId ?? created.data.workspaceId,
+              workspaceId: targetWorkspaceId,
               handleKind: "workspace_turn" as const,
-              title: report.title,
+              title: gatedReport.title,
+              ...(gatedReport.carriesProjectSkillContent === true
+                ? { carriesProjectSkillContent: true }
+                : {}),
               messageId: report.messageId,
               finalMessageRef: report.finalMessageRef,
               ...pageWorkspaceTurnReport(
                 created.data.taskId,
-                report.reportMarkdown,
+                gatedReport.reportMarkdown,
                 completedSupersedeNote
               ),
             },
@@ -1134,6 +1219,13 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
       // and queue order behind it) is launch order. Each create holds its locks only until its
       // child's first turn is admitted, so the children's first sends overlap. The async mapper
       // turns a synchronous throw into a rejection, so no started create is left unobserved.
+      // Trust is re-read right before the launch: a revocation while this call
+      // awaited must not let the group ship the project-derived prompt (possibly
+      // to another provider). Every create starts in the synchronous pass below,
+      // so no later check point exists.
+      if (await contextProjectSkillContentWithheld(config)) {
+        throw new Error(TASK_PROJECT_SKILL_CONTENT_WITHHELD_ERROR);
+      }
       const creates = taskGroupLaunches.map(async (launch) =>
         taskService.create({
           parentWorkspaceId: workspaceId,
@@ -1143,6 +1235,7 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
           agentType: requestedAgentId,
           prompt: launch.prompt,
           title,
+          ...(contextCarriesProjectSkillContent ? { carriesProjectSkillContent: true } : {}),
           ...(aiOverrides.modelString != null ? { modelString: aiOverrides.modelString } : {}),
           ...(aiOverrides.thinkingLevel != null
             ? { thinkingLevel: aiOverrides.thinkingLevel }
@@ -1217,13 +1310,30 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
               backgroundOnMessageQueued: true,
             });
 
+            // Provenance persisted with the report (TaskService reads a legacy
+            // report of unknown provenance as carrying): withheld when this turn
+            // excludes project skill content, stamped otherwise.
+            const classified = applyTaskReportProvenance(
+              {
+                reportMarkdown: report.reportMarkdown,
+                title: report.title,
+                structuredOutput: report.structuredOutput,
+              },
+              {
+                carries: report.carriesProjectSkillContent === true,
+                excludes: await toolExcludesProjectSkillContent(config),
+              }
+            );
             return {
               kind: "completed",
               report: {
                 taskId: createdTask.taskId,
-                reportMarkdown: report.reportMarkdown,
-                structuredOutput: report.structuredOutput,
-                title: report.title,
+                reportMarkdown: classified.reportMarkdown,
+                ...(classified.carriesProjectSkillContent === true
+                  ? { carriesProjectSkillContent: true }
+                  : {}),
+                structuredOutput: classified.structuredOutput,
+                title: classified.title,
                 agentId: requestedAgentId,
                 agentType: requestedAgentId,
                 // Prefer the settings the report was produced with: a plan child that

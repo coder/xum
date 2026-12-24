@@ -627,6 +627,7 @@ describe("TaskService", () => {
     const report = await waiter;
     expect(report).toEqual({
       reportMarkdown: "Interrupted child report",
+      carriesProjectSkillContent: false,
       title: "Result",
       model: "openai:gpt-4o-mini",
     });
@@ -645,6 +646,7 @@ describe("TaskService", () => {
     });
     expect(persisted).toEqual({
       reportMarkdown: "Interrupted child report",
+      carriesProjectSkillContent: false,
       title: "Result",
       model: "openai:gpt-4o-mini",
     });

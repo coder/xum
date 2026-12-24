@@ -35,12 +35,17 @@ async function append(workspaceId: string, message: MuxMessage): Promise<void> {
 
 async function call(
   input: SessionHistoryArgs,
-  experiments: ToolConfiguration["experiments"] = { memory: true }
+  experiments: ToolConfiguration["experiments"] = { memory: true },
+  routing: Pick<
+    ToolConfiguration,
+    "excludeProjectSkillContent" | "projectSkillContentStillReadable"
+  > = {}
 ) {
   const config = createTestToolConfig(fixture.tempDir, { workspaceId: "caller" });
   config.historyService = fixture.historyService;
   config.historyIndexService = index;
   config.experiments = experiments;
+  Object.assign(config, routing);
   const tool = createSessionHistoryTool(config);
   const raw: unknown = await tool.execute!(input, mockToolCallOptions);
   expect(Buffer.byteLength(JSON.stringify(raw))).toBeLessThanOrEqual(
@@ -151,6 +156,24 @@ describe("session_history scope project", () => {
     expect(result.success).toBe(false);
     expect(result.error).toBe("project_scope_unavailable");
     expect(JSON.stringify(result)).not.toContain("server.lock was stale");
+  });
+
+  test("a skill-routed turn cannot read other workspaces' transcripts", async () => {
+    // Other workspaces' rows are never classified for project skill content, so neither an
+    // untrusted routed turn nor a trusted one (whose trust can be revoked mid-turn) reads them.
+    for (const routing of [
+      { excludeProjectSkillContent: true },
+      { projectSkillContentStillReadable: () => Promise.resolve(true) },
+    ]) {
+      const result = await call(
+        { action: "search", scope: "project", query: "server.lock" },
+        { memory: true },
+        routing
+      );
+      expect(result.success).toBe(false);
+      expect(result.error).toBe("project_scope_unavailable");
+      expect(JSON.stringify(result)).not.toContain("server.lock was stale");
+    }
   });
 
   test("list_sessions and read walk the project's transcripts", async () => {

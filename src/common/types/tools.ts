@@ -160,11 +160,21 @@ export interface NewContextUiOnlyPayload {
   requested: true;
 }
 
+/**
+ * Bash-only: when the bash call gave the model its result, the stream's context held project skill
+ * content that a bridged call returned (`xum tool agent_skill_read`). Such a call has no row, so
+ * its bash call's row carries the provenance; it rides under ui_only, which no request sends.
+ */
+export interface ProjectSkillContentUiOnlyPayload {
+  carried: true;
+}
+
 export interface ToolOutputUiOnly {
   ask_user_question?: AskUserQuestionUiOnlyPayload;
   file_edit?: FileEditUiOnlyPayload;
   notify?: NotifyUiOnlyPayload;
   new_context?: NewContextUiOnlyPayload;
+  project_skill_content?: ProjectSkillContentUiOnlyPayload;
 }
 
 export interface ToolOutputUiOnlyFields {

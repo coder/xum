@@ -1716,7 +1716,11 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
       // Each result from here on is the one the model gets, at the foreground end or the move to
       // the background: it takes the `xum tool` calls that ended so far (bashResultCalls.ts).
       const withResult = (result: BashToolResult): BashToolResult =>
-        withResultCalls(withNotice(result), bridge.takeResultCalls());
+        withResultCalls(withNotice(result), bridge.takeResultCalls(), {
+          // Without a bridge a project skill read has its own tool row, which carries this.
+          projectSkillContentInContext:
+            config.xumToolBridge !== undefined && config.projectSkillContentInContext?.() === true,
+        });
       const scriptWithEnv = launchEnv.prelude + bridge.pathPrelude + scriptBody;
       const callEnv = {
         ...mergeSecretsOverXumEnv(config.xumEnv, config.secrets),

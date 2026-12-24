@@ -1,3 +1,4 @@
+import { messagesCarryProjectSkillContent } from "@/node/services/agentSkills/loadedSkillSnapshots";
 import type { CliCallbacks } from "@/node/services/cliReceipts";
 import { ServiceTierSchema, type ServiceTier } from "@/common/config/schemas/providersConfig";
 import { DesktopInputCoordinator } from "@/node/services/desktop/DesktopInputCoordinator";
@@ -378,7 +379,7 @@ import {
   isNonRetryableStreamError,
 } from "@/common/utils/messages/retryEligibility";
 import { isDurableCompactedMarker } from "@/common/utils/messages/compactionBoundary";
-import type { SendMessageError, StreamErrorType } from "@/common/types/errors";
+import type { SendMessageAccepted, SendMessageError, StreamErrorType } from "@/common/types/errors";
 import { hasCompletedAgentReport } from "@/common/utils/agentTaskCompletion";
 import { isWorkspaceArchived } from "@/common/utils/archive";
 import {
@@ -1379,16 +1380,28 @@ function addressableWorkspaceId(entry: { id?: unknown }): string | undefined {
  * An agent message's payload row: the envelope as a synthetic assistant row, which the provider
  * request replays as a receive_agent_message result and the transcript shows as the sender's card.
  */
-function agentMessagePayloadRow(prepared: {
-  payloadMessageId: string;
-  envelope: string;
-  muxMetadata: MuxMessageMetadata;
-}): MuxMessage {
+function agentMessagePayloadRow(
+  prepared: {
+    payloadMessageId: string;
+    envelope: string;
+    muxMetadata: MuxMessageMetadata;
+  },
+  options: {
+    /**
+     * The envelope can restate project skill content the sender's context held: the row is
+     * stamped, so an untrusted routed request withholds it whole. The trigger sentence is fixed
+     * text, so on every delivery path (a queued brief, a reawakening, live guidance) this row is
+     * the one that needs the stamp.
+     */
+    carriesProjectSkillContent: boolean;
+  }
+): MuxMessage {
   return createMuxMessage(prepared.payloadMessageId, "assistant", prepared.envelope, {
     timestamp: Date.now(),
     synthetic: true,
     uiVisible: true,
     muxMetadata: prepared.muxMetadata,
+    ...(options.carriesProjectSkillContent ? { carriesProjectSkillContent: true } : {}),
   });
 }
 
@@ -1491,7 +1504,7 @@ export interface TaskCreateResult {
  * prepends a kept taskPrompt only while no history row does.
  */
 type TaskLaunchStart =
-  | { kind: "sendMessage"; prompt: string; sendId: string }
+  | { kind: "sendMessage"; prompt: string; sendId: string; carriesProjectSkillContent?: boolean }
   | { kind: "resumeStream" };
 
 /**
@@ -1519,6 +1532,11 @@ export interface AgentTaskReport {
   planFilePath?: string;
   model?: string;
   thinkingLevel?: ThinkingLevel;
+  /**
+   * The child's context carried project skill content when it reported
+   * (a legacy persisted report of unknown provenance reads as carrying).
+   */
+  carriesProjectSkillContent?: boolean;
 }
 
 /**
@@ -2042,8 +2060,8 @@ interface TaskLaunchState {
 
 /** A direct launch's first send, started under create's locks (see dispatchTaskLaunchPrompt). */
 interface TaskLaunchDispatch {
-  /** Never rejects. */
-  readonly send: Promise<Result<void, string | SendMessageError>>;
+  /** Never rejects. Success carries sendMessage's accepted payload, which no reader needs. */
+  readonly send: Promise<Result<unknown, string | SendMessageError>>;
   /** Resolves once the session admits the send's turn; never for a send refused before that. */
   readonly admitted: Promise<void>;
 }
@@ -2054,7 +2072,7 @@ interface DispatchedTaskLaunch {
   readonly launch: TaskLaunchState;
   readonly checkout: TaskLaunchCheckout;
   /** Never rejects. */
-  readonly send: Promise<Result<void, string | SendMessageError>>;
+  readonly send: Promise<Result<unknown, string | SendMessageError>>;
   readonly releaseWaiters: () => void;
 }
 
@@ -2189,7 +2207,14 @@ interface QueuedTaskParentRead extends QueuedTaskCandidate {
 function queuedTaskLaunchStart(taskId: string, task: AgentTaskWorkspaceEntry): TaskLaunchStart {
   const queuedPrompt = coerceNonEmptyString(task.taskPrompt);
   const start: TaskLaunchStart = queuedPrompt
-    ? { kind: "sendMessage", prompt: queuedPrompt, sendId: mintTaskBriefSendId() }
+    ? {
+        kind: "sendMessage",
+        prompt: queuedPrompt,
+        sendId: mintTaskBriefSendId(),
+        ...(task.taskCarriesProjectSkillContent === true
+          ? { carriesProjectSkillContent: true }
+          : {}),
+      }
     : { kind: "resumeStream" };
   if (start.kind === "resumeStream") {
     // Older queued task records stored the initial prompt only in chat history.
@@ -2598,6 +2623,8 @@ export type SendAgentTreeMessageError = SendAgentTaskMessageError | AgentPeerMes
 interface TrustedDescendantMessageOptions {
   /** The payload rows the trigger names, persisted with it whichever path delivers it. */
   preTurnMessages?: MuxMessage[];
+  /** The sender's context carried project skill content: stamped on the target's row(s). */
+  carriesProjectSkillContent?: boolean;
   /**
    * The sender's own text, which its payload row carries, and the attribution its trigger
    * carries so the transcript folds the two into one card. A durable reservation keeps the text
@@ -2731,6 +2758,7 @@ export type TreeMessageSpec =
       targetId: string;
       message: string;
       queueDispatchMode: TaskMessageQueueDispatchMode;
+      carriesProjectSkillContent?: boolean;
     }
   | {
       relation: "peer";
@@ -2739,6 +2767,8 @@ export type TreeMessageSpec =
       message: string;
       targetRelation: AgentTreeTargetRelation;
       queueDispatchMode?: TaskMessageQueueDispatchMode;
+      /** The sender's context carried project skill content: stamped on the payload and trigger rows. */
+      carriesProjectSkillContent?: boolean;
       /** Set on the retry of a message that waited for a delegated turn (#4997). */
       awaitedDelegatedTurn?: PeerDelegatedTurnWait;
     };
@@ -3226,6 +3256,7 @@ function toDescendantAgentTaskInfo(
     modelString: entry.aiSettings?.model,
     thinkingLevel: entry.aiSettings?.thinkingLevel,
     ...(entry.bestOf != null ? { bestOf: { ...entry.bestOf } } : {}),
+    ...(entry.taskCarriesProjectSkillContent === true ? { carriesProjectSkillContent: true } : {}),
     depth,
   };
 }
@@ -3260,6 +3291,13 @@ export interface DescendantAgentTaskInfo {
   modelString?: string;
   thinkingLevel?: ThinkingLevel;
   bestOf?: WorkspaceMetadata["bestOf"];
+  /**
+   * The task's prompt or title was authored from a context carrying project
+   * skill content (WorkspaceConfigEntry.taskCarriesProjectSkillContent):
+   * task_list withholds the title from a turn that excludes such content and
+   * stamps its result otherwise.
+   */
+  carriesProjectSkillContent?: boolean;
   depth: number;
 }
 
@@ -3706,7 +3744,8 @@ function findAwaitingReportTaskEntry(
 function logCompletionPromptResult(
   plan: CompletionPromptPlan,
   send: CompletionPromptSend,
-  sendResult: Result<void, SendMessageError>
+  // Only success matters: sendMessage's accepted payload (routing, queued) is not read here.
+  sendResult: Result<unknown, SendMessageError>
 ): boolean {
   const { workspaceId, entry, options, completionKind } = plan;
   const { model, agentId } = send.taskTurnSendOptions;
@@ -3835,6 +3874,7 @@ function toAgentTaskReport(source: AgentTaskReport): AgentTaskReport {
     structuredOutput: source.structuredOutput,
     model: source.model,
     thinkingLevel: source.thinkingLevel,
+    carriesProjectSkillContent: source.carriesProjectSkillContent,
   };
 }
 
@@ -7602,7 +7642,8 @@ export class TaskService implements AgentTaskIntegration {
     tally: StartupRecoveryTally
   ): Promise<void> {
     const { taskId, task, queueOnly, fenceStartupSend, sendOptions } = send;
-    let sendResult: Result<void, SendMessageError> = Ok(undefined);
+    // sendMessage reports the accepted-send payload (routing, queued); only success matters here.
+    let sendResult: Result<SendMessageAccepted | undefined, SendMessageError> = Ok(undefined);
     for (const guidance of send.pendingGuidance) {
       const token = fenceStartupSend();
       if (token == null) {
@@ -7610,7 +7651,7 @@ export class TaskService implements AgentTaskIntegration {
         break;
       }
       const cli = replayedCliGuidance(task, guidance);
-      const replay = this.pendingGuidanceReplay(
+      const replay = await this.pendingGuidanceReplay(
         guidance,
         task.parentWorkspaceId,
         cli ? taskId : undefined
@@ -7649,11 +7690,11 @@ export class TaskService implements AgentTaskIntegration {
    * its text and sender, or, for a record without a sender (written by an earlier build, or a
    * family message), the labeled text the earlier build replayed.
    */
-  private pendingGuidanceReplay(
+  private async pendingGuidanceReplay(
     guidance: PendingGuidance,
     taskParentWorkspaceId: string | undefined,
     cliTargetId?: string
-  ): { text: string; muxMetadata?: MuxMessageMetadata; preTurnMessages?: MuxMessage[] } {
+  ): Promise<{ text: string; muxMetadata?: MuxMessageMetadata; preTurnMessages?: MuxMessage[] }> {
     if (guidance.fromWorkspaceId == null) {
       if (cliTargetId) return { text: guidance.message };
       return { text: `Updated guidance from parent:\n\n${guidance.message}` };
@@ -7674,7 +7715,15 @@ export class TaskService implements AgentTaskIntegration {
     return {
       text: prepared.trigger,
       muxMetadata: agentMessageTriggerMuxMetadata(undefined, prepared.peerTriggerMeta),
-      preTurnMessages: [agentMessagePayloadRow(prepared)],
+      preTurnMessages: [
+        agentMessagePayloadRow(prepared, {
+          // The reservation keeps no provenance: the sender's own context says whether its text
+          // can restate project skill content.
+          carriesProjectSkillContent: await this.contextCarriesProjectSkillContent(
+            guidance.fromWorkspaceId
+          ),
+        }),
+      ],
     };
   }
 
@@ -9393,7 +9442,14 @@ export class TaskService implements AgentTaskIntegration {
       parentMeta: plan.parentMeta,
       agentId: plan.agentId,
       agentType: plan.agentId,
-      start: { kind: "sendMessage", prompt: plan.prompt, sendId: mintTaskBriefSendId() },
+      start: {
+        kind: "sendMessage",
+        prompt: plan.prompt,
+        sendId: mintTaskBriefSendId(),
+        ...(plan.args.carriesProjectSkillContent === true
+          ? { carriesProjectSkillContent: true }
+          : {}),
+      },
       title: plan.args.title,
       workspaceName: reserved.workspaceName,
       createdAt,
@@ -9745,6 +9801,9 @@ export class TaskService implements AgentTaskIntegration {
           taskLaunchError: canceledInsideCommit ? TASK_RESERVATION_CANCELED_MESSAGE : undefined,
           taskAttemptId: plan.attemptId,
           taskPrompt: plan.start.kind === "sendMessage" ? plan.start.prompt : undefined,
+          ...(plan.start.kind === "sendMessage" && plan.start.carriesProjectSkillContent === true
+            ? { taskCarriesProjectSkillContent: true }
+            : {}),
           // A queued row's id is replaced by its launch's own (maybeStartQueuedTasks).
           taskPromptSendId: plan.start.kind === "sendMessage" ? plan.start.sendId : undefined,
           taskTrunkBranch: trunkBranch,
@@ -10893,6 +10952,9 @@ export class TaskService implements AgentTaskIntegration {
             agentInitiated: !plan.taskCli?.manual,
             // The task's first turn, with the agent its creator chose (launchToolPolicy.ts).
             launchesTurn: true,
+            ...(plan.start.carriesProjectSkillContent === true
+              ? { userRowCarriesProjectSkillContent: true }
+              : {}),
             turnAdmission: admission.token,
             admissionStale: () => admission.token.admissionStale(),
             // The row that accepts the brief carries its id: only that row, never this
@@ -11767,6 +11829,11 @@ export class TaskService implements AgentTaskIntegration {
       workflowTask: plan.args.workflowTask,
       bestOf: plan.normalizedBestOf,
       taskStatus: "running",
+      // The launch context's provenance covers the title too (authored
+      // alongside the prompt): task_list withholds or stamps it.
+      ...(plan.args.carriesProjectSkillContent === true
+        ? { taskCarriesProjectSkillContent: true }
+        : {}),
       // Direct (unqueued) launch: this write is the admission, so it stamps the attempt id the
       // send below is fenced against (WorkspaceService binds the obligation at handoff).
       taskAttemptId: launch.attemptId,
@@ -11999,6 +12066,11 @@ export class TaskService implements AgentTaskIntegration {
           {
             acceptanceOrigin: "automatic",
             agentInitiated: true,
+            // The opening row carries the launch context's provenance like a group
+            // launch's does.
+            ...(plan.args.carriesProjectSkillContent === true
+              ? { userRowCarriesProjectSkillContent: true }
+              : {}),
             // The task's first turn, with the agent its creator chose (launchToolPolicy.ts).
             launchesTurn: true,
             turnAdmission: token,
@@ -12371,6 +12443,11 @@ export class TaskService implements AgentTaskIntegration {
       // Never admitted: the queue drain's launch CAS rotates it and takes ownership.
       taskAttemptId: newTaskAttemptId(),
       taskPrompt: plan.prompt,
+      // The launch context's provenance survives the queue with the
+      // prompt: the deferred start stamps the opening row from it.
+      ...(plan.args.carriesProjectSkillContent === true
+        ? { taskCarriesProjectSkillContent: true }
+        : {}),
       taskTrunkBranch: trunkBranch,
       taskModelString: plan.taskModelString,
       taskThinkingLevel: childAiSettings.thinkingLevel,
@@ -12388,7 +12465,14 @@ export class TaskService implements AgentTaskIntegration {
   async retitleDescendantAgentTask(
     ancestorWorkspaceId: string,
     taskId: string,
-    title: string
+    title: string,
+    options?: {
+      /**
+       * The retitling context carried project skill content: the title is
+       * repository-derived text, so the task is stamped (sticky) for task_list.
+       */
+      carriesProjectSkillContent?: boolean;
+    }
   ): Promise<Result<RetitleAgentTaskResult, RetitleAgentTaskError>> {
     assert(ancestorWorkspaceId.length > 0, "retitleDescendantAgentTask: ancestor ID is required");
     assert(taskId.length > 0, "retitleDescendantAgentTask: task ID is required");
@@ -12410,6 +12494,19 @@ export class TaskService implements AgentTaskIntegration {
         return Err({ code: "invalid_scope" as const });
       }
 
+      // Provenance is committed AHEAD of the title (like a memory write's
+      // taint ahead of its content): a repository-derived title must never be
+      // readable with a clean marker, so a failed stamp refuses the retitle,
+      // while a stamp whose title write then fails only over-approximates.
+      if (options?.carriesProjectSkillContent === true) {
+        try {
+          await this.editWorkspaceEntry(taskId, (workspace) => {
+            workspace.taskCarriesProjectSkillContent = true;
+          });
+        } catch (error) {
+          return Err({ code: "update_failed" as const, message: getErrorMessage(error) });
+        }
+      }
       const result = await this.workspaceService.updateTitle(taskId, trimmedTitle);
       if (!result.success) {
         return Err({ code: "update_failed" as const, message: result.error });
@@ -13449,6 +13546,11 @@ export class TaskService implements AgentTaskIntegration {
         // Live target: pre-turn rows ride the send through AgentSession
         // turn admission (queued with the trigger when the target is busy).
         preTurnMessages: options?.preTurnMessages,
+        // The sender's context carried project skill content: the target's
+        // row starts its provenance tracking tainted.
+        ...(options?.carriesProjectSkillContent === true
+          ? { userRowCarriesProjectSkillContent: true }
+          : {}),
         // If the replacement turn cannot start, remove the settlement reservation and restore
         // an idle child to completion recovery instead of leaving it permanently running.
         onAcceptedPreStreamFailure: (error) =>
@@ -13701,7 +13803,15 @@ export class TaskService implements AgentTaskIntegration {
     senderWorkspaceId: string,
     targetId: string,
     message: string,
-    queueDispatchMode: TaskMessageQueueDispatchMode = "tool-end"
+    queueDispatchMode: TaskMessageQueueDispatchMode = "tool-end",
+    options?: {
+      /**
+       * The sender's context carries project skill content (request rows under
+       * trust or a live read): the delivered rows are stamped so the target's
+       * provenance tracking inherits it.
+       */
+      carriesProjectSkillContent?: boolean;
+    }
   ): Promise<
     Result<
       SendAgentTaskMessageResult & { relation: AgentTreeTargetRelation },
@@ -13743,6 +13853,9 @@ export class TaskService implements AgentTaskIntegration {
         targetId,
         message,
         queueDispatchMode,
+        ...(options?.carriesProjectSkillContent === true
+          ? { carriesProjectSkillContent: true }
+          : {}),
       });
       return result.success ? Ok({ ...result.data, relation }) : result;
     }
@@ -13754,6 +13867,7 @@ export class TaskService implements AgentTaskIntegration {
       message,
       targetRelation: relation,
       queueDispatchMode,
+      ...(options?.carriesProjectSkillContent === true ? { carriesProjectSkillContent: true } : {}),
     });
   }
 
@@ -13802,7 +13916,12 @@ export class TaskService implements AgentTaskIntegration {
       prepared.trigger,
       this.resolveRecipientDispatchMode(targetId, spec.queueDispatchMode),
       {
-        preTurnMessages: [agentMessagePayloadRow(prepared)],
+        preTurnMessages: [
+          agentMessagePayloadRow(prepared, {
+            carriesProjectSkillContent: spec.carriesProjectSkillContent === true,
+          }),
+        ],
+        ...(spec.carriesProjectSkillContent === true ? { carriesProjectSkillContent: true } : {}),
         agentMessage: { text: message, trigger: prepared.peerTriggerMeta },
       }
     );
@@ -14281,7 +14400,13 @@ export class TaskService implements AgentTaskIntegration {
         : undefined;
     return {
       trigger: prepared.trigger,
-      preTurnMessages: [agentMessagePayloadRow(prepared)],
+      preTurnMessages: [
+        agentMessagePayloadRow(prepared, {
+          // The CLI states no provenance; the sending agent's own context does.
+          carriesProjectSkillContent:
+            await this.contextCarriesProjectSkillContent(senderWorkspaceId),
+        }),
+      ],
       peerTriggerMeta: prepared.peerTriggerMeta,
       muxMetadata: agentMessageTriggerMuxMetadata(continuation, prepared.peerTriggerMeta),
     };
@@ -14493,7 +14618,9 @@ export class TaskService implements AgentTaskIntegration {
     // The envelope rides as an assistant-role pre-turn row (never a user turn), persisted
     // atomically with the trigger through the target's own turn admission — a direct history
     // append could land inside another turn's PREPARING window.
-    const payloadRow = agentMessagePayloadRow(turn);
+    const payloadRow = agentMessagePayloadRow(turn, {
+      carriesProjectSkillContent: spec.carriesProjectSkillContent === true,
+    });
     const refusedBeforeDispatch =
       this.refuseStalePeerSendBeforeDispatch(admission, attempt) ??
       this.queuePeerSendBehindParked(admission, attempt);
@@ -14537,6 +14664,9 @@ export class TaskService implements AgentTaskIntegration {
         queueDedupeKey: `${AGENT_PEER_MESSAGE_DEDUPE_PREFIX}${senderWorkspaceId}:${randomUUID()}`,
         workspaceTurnContinuation: workspaceTurnMuxMetadata != null,
         preTurnMessages: [payloadRow],
+        ...(spec.carriesProjectSkillContent === true
+          ? { userRowCarriesProjectSkillContent: true }
+          : {}),
         onAccepted: () => {
           attempt.accepted = true;
           this.noteContinuationOfHeldTurn(targetId, workspaceTurnMuxMetadata);
@@ -14664,7 +14794,7 @@ export class TaskService implements AgentTaskIntegration {
   private settlePeerSendResult(
     admission: PeerSendAdmission,
     attempt: PeerSendAttempt,
-    sendResult: Result<void, SendMessageError>,
+    sendResult: Result<unknown, SendMessageError>,
     effectiveDispatchMode: TaskMessageQueueDispatchMode
   ): PeerSendResult {
     const { senderWorkspaceId, targetId, message, relation, refusals } = admission;
@@ -16890,6 +17020,14 @@ export class TaskService implements AgentTaskIntegration {
           timestamp,
           synthetic: true,
           uiVisible: true,
+          // Same provenance stamp as the live delivery path.
+          ...(repair.kind === "report"
+            ? {
+                carriesProjectSkillContent: await this.contextCarriesProjectSkillContent(
+                  notification.sourceId
+                ),
+              }
+            : {}),
           ...(workspaceTurnMuxMetadata != null ? { muxMetadata: workspaceTurnMuxMetadata } : {}),
         }
       );
@@ -18161,6 +18299,8 @@ export class TaskService implements AgentTaskIntegration {
      * send's enqueue point (#4804).
      */
     resolveRecipientHold?: boolean;
+    /** Stamp the wake's user row as carrying project skill content (source context provenance). */
+    userRowCarriesProjectSkillContent?: boolean;
     /** Invoked once the wake turn is durably accepted. */
     onAccepted?: () => void;
   }): Promise<Result<void, string>> {
@@ -18237,6 +18377,9 @@ export class TaskService implements AgentTaskIntegration {
         agentInitiated: true,
         startStreamInBackground: true,
         workspaceTurnContinuation: workspaceTurnMuxMetadata != null,
+        ...(params.userRowCarriesProjectSkillContent === true
+          ? { userRowCarriesProjectSkillContent: true }
+          : {}),
         ...(params.resolveRecipientHold === true ? { honorRecipientHold: true } : {}),
         ...(params.onAccepted != null ? { onAccepted: params.onAccepted } : {}),
         ...(params.queueDedupeKey != null ? { queueDedupeKey: params.queueDedupeKey } : {}),
@@ -23054,7 +23197,7 @@ export class TaskService implements AgentTaskIntegration {
   /** Consumes the queue-backgrounded exemptions; a failed resume send gives its budget back. */
   private finishParentBackgroundAwait(
     state: ParentStreamEndState,
-    sendResult: Result<void, SendMessageError>,
+    sendResult: Result<unknown, SendMessageError>,
     resumeCount: number
   ): void {
     this.consumeParentQueueBackgroundedExemptions(state);
@@ -26107,8 +26250,13 @@ export class TaskService implements AgentTaskIntegration {
       reportArgs
     );
 
+    // Same classification the persisted artifact received (the child's
+    // history still exists at this point).
+    const reportCarriesProjectSkillContent =
+      await this.contextCarriesProjectSkillContent(childWorkspaceId);
     const hadForegroundWaiters = this.resolveWaiters(childWorkspaceId, {
       ...reportArgs,
+      carriesProjectSkillContent: reportCarriesProjectSkillContent,
       model: latestChildEntry?.workspace.taskModelString,
       thinkingLevel: latestChildEntry?.workspace.taskThinkingLevel,
     });
@@ -26323,6 +26471,14 @@ export class TaskService implements AgentTaskIntegration {
 
     const isWorkflowOwnedChildReport = latestChildEntry?.workspace.workflowTask != null;
 
+    // Report provenance, classified once from the child's context while its
+    // history still exists (the workspace may be cleaned up before a later
+    // task_await refetch): persisted with every artifact copy and handed to
+    // foreground waiters, so task / task_await results can stamp or withhold
+    // the report like the parent-row delivery does.
+    const reportCarriesProjectSkillContent =
+      await this.contextCarriesProjectSkillContent(childWorkspaceId);
+
     const indexAfterReport = this.buildAgentTaskIndex(cfgAfterReport);
     const ancestorWorkspaceIds = this.listAncestorWorkspaceIdsUsingParentById(
       indexAfterReport.parentById,
@@ -26358,6 +26514,7 @@ export class TaskService implements AgentTaskIntegration {
           title: reportArgs.title,
           planFilePath: reportArgs.planFilePath,
           structuredOutput: reportArgs.structuredOutput,
+          carriesProjectSkillContent: reportCarriesProjectSkillContent,
           nowMs: persistedAtMs,
           taskAttemptId: reportedAttemptId,
         });
@@ -26393,6 +26550,7 @@ export class TaskService implements AgentTaskIntegration {
     title?: string;
     model?: string;
     thinkingLevel?: ThinkingLevel;
+    carriesProjectSkillContent?: boolean;
   } | null> {
     if (!requestingWorkspaceId) {
       return null;
@@ -26415,6 +26573,8 @@ export class TaskService implements AgentTaskIntegration {
     // Cache for the current process (best-effort). Disk is the source of truth.
     this.waiters.cacheCompletedReport(taskId, {
       reportMarkdown: artifact.reportMarkdown,
+      // A legacy artifact has no provenance: unknown, treated as carrying.
+      carriesProjectSkillContent: artifact.carriesProjectSkillContent ?? true,
       title: artifact.title,
       planFilePath: artifact.planFilePath,
       structuredOutput: artifact.structuredOutput,
@@ -26451,6 +26611,7 @@ export class TaskService implements AgentTaskIntegration {
       structuredOutput: artifact.structuredOutput,
       model: artifact.model,
       thinkingLevel: artifact.thinkingLevel,
+      carriesProjectSkillContent: artifact.carriesProjectSkillContent ?? true,
     };
   }
 
@@ -26508,6 +26669,7 @@ export class TaskService implements AgentTaskIntegration {
       planFilePath?: string;
       model?: string;
       thinkingLevel?: ThinkingLevel;
+      carriesProjectSkillContent?: boolean;
     }
   ): boolean {
     this.markTaskForegroundRelevant(taskId);
@@ -26527,6 +26689,7 @@ export class TaskService implements AgentTaskIntegration {
 
     this.waiters.cacheCompletedReport(taskId, {
       reportMarkdown: report.reportMarkdown,
+      carriesProjectSkillContent: report.carriesProjectSkillContent,
       title: report.title,
       planFilePath: report.planFilePath,
       structuredOutput: report.structuredOutput,
@@ -27073,6 +27236,9 @@ export class TaskService implements AgentTaskIntegration {
       timestamp: Date.now(),
       synthetic: true,
       uiVisible: true,
+      // The child's report can restate project skill content its own context
+      // carried; the parent's routed requests withhold it after a revocation.
+      carriesProjectSkillContent: await this.contextCarriesProjectSkillContent(childWorkspaceId),
       ...(workspaceTurnMuxMetadata != null ? { muxMetadata: workspaceTurnMuxMetadata } : {}),
     });
 
@@ -27094,6 +27260,26 @@ export class TaskService implements AgentTaskIntegration {
     }
 
     return [];
+  }
+
+  /**
+   * Provenance of text a workspace's agent wrote (a child's report, a message it sent): its whole
+   * active context is what the text distills, so any project skill content there taints it; an
+   * unreadable history reads as carrying (fail closed). The open partial counts too: a message is
+   * sent while the sender's row is still open, and stream-end settlement runs concurrently with
+   * the session's commit of the ended stream's row.
+   */
+  private async contextCarriesProjectSkillContent(workspaceId: string): Promise<boolean> {
+    const history = await this.historyService.getHistoryFromLatestBoundary(workspaceId);
+    if (!history.success || messagesCarryProjectSkillContent(history.data)) return true;
+    try {
+      const partial = await this.historyService.readPartial(workspaceId, {
+        throwOnError: true,
+      });
+      return partial !== null && messagesCarryProjectSkillContent([partial]);
+    } catch {
+      return true;
+    }
   }
 
   private async tryFinalizePendingTaskToolCallInPartial(

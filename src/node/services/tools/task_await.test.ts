@@ -1,7 +1,7 @@
 import * as fs from "fs";
 import assert from "node:assert/strict";
 
-import { describe, it, expect, mock, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, it, expect, mock, spyOn } from "bun:test";
 import { nodeClock } from "@/node/utils/hostClock";
 import type { ToolExecutionOptions } from "ai";
 
@@ -12,10 +12,13 @@ import {
   TOOL_DEFINITIONS,
 } from "@/common/utils/tools/toolDefinitions";
 import type { WorkflowRunRecord, WorkflowRunStatus } from "@/common/types/workflow";
+import { createMuxMessage } from "@/common/types/message";
 import { bridgedCallContext } from "@/node/services/xumToolBridge/bridgedCall";
 import { createTaskAwaitTool } from "./task_await";
+import { TASK_REPORT_WITHHELD_MESSAGE } from "./taskReportProvenance";
 import { sandboxApprovalManager } from "@/node/services/agentSandbox/sandboxApprovalManager";
 import { TestTempDir, createFakeWorkspaceTurnManager, createTestToolConfig } from "./testHelpers";
+import { createTestHistoryService } from "@/node/services/testHistoryService";
 import type { BackgroundProcessManager } from "@/node/services/backgroundProcessManager";
 import { getSubagentGitPatchArtifactsFilePath } from "@/node/services/subagentGitPatchArtifacts";
 import {
@@ -134,6 +137,18 @@ interface ReportPage {
 }
 
 describe("task_await tool", () => {
+  // Workspace-turn reports are classified from the target workspace's history
+  // (a real HistoryService, per the repository's testing contract): a target
+  // with no rows is clean, and a test that needs a carrying target appends
+  // the row through appendToHistory.
+  let history: Awaited<ReturnType<typeof createTestHistoryService>>;
+  beforeEach(async () => {
+    history = await createTestHistoryService();
+  });
+  afterEach(async () => {
+    await history.cleanup();
+  });
+
   it("does not await workspace IDs, turns or other workspaces' processes in bash-only mode", async () => {
     using tempDir = new TestTempDir("test-job-await");
     const config = createTestToolConfig(tempDir.path, { workspaceId: "here" });
@@ -162,7 +177,10 @@ describe("task_await tool", () => {
 
   it("returns completed workspace-turn results without raw part duplication", async () => {
     using tempDir = new TestTempDir("test-task-await-workspace-turn");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      historyService: history.historyService,
+    };
 
     const markWorkspaceTurnTerminalAttentionConsumed = mock(() => Promise.resolve());
     const taskServices = createFakeTaskServices({
@@ -225,7 +243,10 @@ describe("task_await tool", () => {
     // Queue-cut supersedes settle interrupted with a persisted reason; the owner
     // must be able to distinguish that from an explicit cancellation.
     using tempDir = new TestTempDir("test-task-await-workspace-turn-interrupted");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      historyService: history.historyService,
+    };
 
     const taskServices = createFakeTaskServices({
       listWorkspaceTurnTasks: mock(() => Promise.resolve([])),
@@ -265,7 +286,10 @@ describe("task_await tool", () => {
 
   it("awaits a nested child continuation through its recorded owner", async () => {
     using tempDir = new TestTempDir("test-task-await-nested-continuation-owner");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "root-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "root-workspace" }),
+      historyService: history.historyService,
+    };
     const continuation = {
       kind: "workspace_turn",
       handleId: "wst_nested",
@@ -338,9 +362,87 @@ describe("task_await tool", () => {
     });
   });
 
+  it("classifies a workspace-turn report from the target's history after the wait settles", async () => {
+    // The target reads a project skill WHILE this call awaits it: a verdict
+    // taken before the wait would return the report unstamped (and, under an
+    // excluding turn, unwithheld).
+    using tempDir = new TestTempDir("test-task-await-late-provenance");
+    const run = async (excludeProjectSkillContent: boolean) => {
+      const targetWorkspaceId = excludeProjectSkillContent
+        ? "child-task-excluded"
+        : "child-task-trusted";
+      const continuation = {
+        kind: "workspace_turn",
+        handleId: `wst_${targetWorkspaceId}`,
+        ownerWorkspaceId: "parent-task",
+        workspaceId: targetWorkspaceId,
+        turnId: "turn-late",
+        status: "running",
+        createdAt: "2026-08-10T00:00:00.000Z",
+        updatedAt: "2026-08-10T00:00:01.000Z",
+        createdWorkspace: false,
+        disposableWorkspace: false,
+      } as const;
+      const { taskService, workspaceTurnManager } = createFakeTaskServices({
+        listActiveDescendantAgentTaskIds: mock(() => []),
+        isDescendantAgentTask: mock(() => Promise.resolve(true)),
+        getAgentTaskExecutionId: mock(() => continuation.handleId),
+        getDescendantAgentTaskExecutionSnapshot: mock(() =>
+          Promise.resolve({ ownerWorkspaceId: "parent-task", record: continuation })
+        ),
+        // The target-scoped lookup (consumingWorkspaceId) answers with the same record.
+        getWorkspaceTurnSnapshot: mock(() => Promise.resolve(continuation)),
+        waitForWorkspaceTurn: mock(async () => {
+          // The skill read lands in the target's history during the wait.
+          await history.historyService.appendToHistory(
+            targetWorkspaceId,
+            createMuxMessage("snap-project", "user", "PROJECT SKILL BODY", {
+              timestamp: Date.now(),
+              synthetic: true,
+              agentSkillSnapshot: { skillName: "done", scope: "project", sha256: "s" },
+            })
+          );
+          return {
+            taskId: targetWorkspaceId,
+            workspaceId: targetWorkspaceId,
+            updatedAt: "2026-08-10T00:00:02.000Z",
+            reportMarkdown: "Applied the conventions",
+          };
+        }),
+        markWorkspaceTurnTerminalAttentionConsumed: mock(() => Promise.resolve()),
+      });
+      const tool = createTaskAwaitTool({
+        ...createTestToolConfig(tempDir.path, { workspaceId: "root-workspace" }),
+        historyService: history.historyService,
+        taskService,
+        workspaceTurnManager,
+        ...(excludeProjectSkillContent ? { excludeProjectSkillContent: true } : {}),
+      });
+      return (await Promise.resolve(
+        tool.execute!({ task_ids: [targetWorkspaceId] }, mockToolCallOptions)
+      )) as { results: Array<Record<string, unknown>> };
+    };
+
+    const trusted = await run(false);
+    expect(trusted.results[0]).toMatchObject({
+      status: "completed",
+      reportMarkdown: "Applied the conventions",
+      carriesProjectSkillContent: true,
+    });
+    const excluded = await run(true);
+    expect(excluded.results[0]).toMatchObject({
+      status: "completed",
+      reportMarkdown: TASK_REPORT_WITHHELD_MESSAGE,
+    });
+    expect(excluded.results[0]).not.toHaveProperty("carriesProjectSkillContent");
+  });
+
   it("does not mark active workspace-turn awaits consumed", async () => {
     using tempDir = new TestTempDir("test-task-await-active-workspace-turn-consumption");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      historyService: history.historyService,
+    };
     const markWorkspaceTurnTerminalAttentionConsumed = mock(() => Promise.resolve());
     const runningSnapshot = {
       kind: "workspace_turn",
@@ -379,7 +481,10 @@ describe("task_await tool", () => {
 
   it("returns live workspace-turn status when min_completed detaches an unfinished await", async () => {
     using tempDir = new TestTempDir("test-task-await-workspace-turn-detached");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      historyService: history.historyService,
+    };
     const completedSnapshot = {
       kind: "workspace_turn",
       handleId: "wst_done",
@@ -456,7 +561,10 @@ describe("task_await tool", () => {
 
   it("uses the documented default timeout for workspace-turn awaits when timeout is null", async () => {
     using tempDir = new TestTempDir("test-task-await-workspace-turn-default-timeout");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      historyService: history.historyService,
+    };
     const runningSnapshot = {
       kind: "workspace_turn",
       handleId: "wst_running",
@@ -504,7 +612,10 @@ describe("task_await tool", () => {
 
   it("returns terminal workspace-turn result when timeout races with completion", async () => {
     using tempDir = new TestTempDir("test-task-await-workspace-turn-timeout-terminal");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      historyService: history.historyService,
+    };
     const runningSnapshot = {
       kind: "workspace_turn",
       handleId: "wst_race",
@@ -563,7 +674,10 @@ describe("task_await tool", () => {
 
   it("returns terminal workspace-turn result when wait rejects after the turn fails", async () => {
     using tempDir = new TestTempDir("test-task-await-workspace-turn-generic-terminal");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      historyService: history.historyService,
+    };
     const runningSnapshot = {
       kind: "workspace_turn",
       handleId: "wst_failed",
@@ -614,7 +728,10 @@ describe("task_await tool", () => {
 
   it("includes gitFormatPatch artifacts written during waitForAgentReport", async () => {
     using tempDir = new TestTempDir("test-task-await-tool-artifacts");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      historyService: history.historyService,
+    };
 
     const workspaceSessionDir = baseConfig.workspaceSessionDir;
     if (!workspaceSessionDir) {
@@ -683,9 +800,72 @@ describe("task_await tool", () => {
     });
   });
 
+  it("withholds the gitFormatPatch artifact together with a withheld report", async () => {
+    // The patch can embed the same derived text as the report (a commit
+    // message, a file the child wrote): a turn that excludes project skill
+    // content gets neither, while a trusted turn gets both, stamped.
+    const run = async (excludeProjectSkillContent: boolean) => {
+      using tempDir = new TestTempDir("test-task-await-tool-withheld-artifacts");
+      const baseConfig = {
+        ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+        historyService: history.historyService,
+      };
+      const artifactsPath = getSubagentGitPatchArtifactsFilePath(baseConfig.workspaceSessionDir!);
+      const gitFormatPatch = {
+        childTaskId: "t1",
+        parentWorkspaceId: "parent-workspace",
+        createdAtMs: 123,
+        status: "ready",
+        projectArtifacts: [],
+        readyProjectCount: 0,
+        failedProjectCount: 0,
+        skippedProjectCount: 0,
+        totalCommitCount: 0,
+      };
+      const taskService = {
+        listActiveDescendantAgentTaskIds: mock(() => []),
+        isDescendantAgentTask: mock(() => Promise.resolve(true)),
+        waitForAgentReport: mock(async (taskId: string) => {
+          await fs.promises.writeFile(
+            artifactsPath,
+            JSON.stringify({ version: 2, artifactsByChildTaskId: { [taskId]: gitFormatPatch } }),
+            "utf-8"
+          );
+          return { reportMarkdown: "Applied the conventions", carriesProjectSkillContent: true };
+        }),
+      } as unknown as TaskService;
+      const tool = createTaskAwaitTool({
+        ...baseConfig,
+        taskService,
+        ...(excludeProjectSkillContent ? { excludeProjectSkillContent: true } : {}),
+      });
+      return (await Promise.resolve(tool.execute!({ task_ids: ["t1"] }, mockToolCallOptions))) as {
+        results: Array<Record<string, unknown>>;
+      };
+    };
+
+    const trusted = await run(false);
+    expect(trusted.results[0]).toMatchObject({
+      status: "completed",
+      reportMarkdown: "Applied the conventions",
+      carriesProjectSkillContent: true,
+    });
+    expect(trusted.results[0]).toHaveProperty("artifacts");
+    const excluded = await run(true);
+    expect(excluded.results[0]).toMatchObject({
+      status: "completed",
+      reportMarkdown: TASK_REPORT_WITHHELD_MESSAGE,
+    });
+    expect(excluded.results[0]).not.toHaveProperty("artifacts");
+    expect(excluded.results[0]).not.toHaveProperty("carriesProjectSkillContent");
+  });
+
   it("normalizes version 1 gitFormatPatch artifacts into a one-project patch set", async () => {
     using tempDir = new TestTempDir("test-task-await-tool-v1-artifacts");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      historyService: history.historyService,
+    };
 
     const workspaceSessionDir = baseConfig.workspaceSessionDir;
     if (!workspaceSessionDir) {
@@ -745,7 +925,10 @@ describe("task_await tool", () => {
   });
   it("returns completed results for all awaited tasks", async () => {
     using tempDir = new TestTempDir("test-task-await-tool");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      historyService: history.historyService,
+    };
 
     const waitForAgentReport = mock((taskId: string) =>
       Promise.resolve({ reportMarkdown: `report:${taskId}`, title: `title:${taskId}` })
@@ -868,7 +1051,10 @@ describe("task_await tool", () => {
 
   it("propagates report-time AI settings into completed results", async () => {
     using tempDir = new TestTempDir("test-task-await-tool-report-settings");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      historyService: history.historyService,
+    };
 
     const waitForAgentReport = mock(() =>
       Promise.resolve({
@@ -905,7 +1091,10 @@ describe("task_await tool", () => {
 
   it("includes elapsed_ms for completed agent task results when timestamps are available", async () => {
     using tempDir = new TestTempDir("test-task-await-tool-agent-elapsed-completed");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      historyService: history.historyService,
+    };
 
     const taskServices = createFakeTaskServices({
       listActiveDescendantAgentTaskIds: mock(() => ["t1"]),
@@ -939,7 +1128,10 @@ describe("task_await tool", () => {
 
   it("includes elapsed_ms for active agent task results when timestamps are available", async () => {
     using tempDir = new TestTempDir("test-task-await-tool-agent-elapsed-active");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      historyService: history.historyService,
+    };
     const nowMs = Date.parse("2026-01-01T00:00:05.000Z");
     const dateNowSpy = spyOn(Date, "now").mockReturnValue(nowMs);
 
@@ -1006,7 +1198,10 @@ describe("task_await tool", () => {
 
   it("does not list background bash tasks when explicit agent task IDs are valid", async () => {
     using tempDir = new TestTempDir("test-task-await-tool-explicit-valid-agent-with-bash-manager");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      historyService: history.historyService,
+    };
 
     const waitForAgentReport = mock(() => Promise.resolve({ reportMarkdown: "ok" }));
     const listBackgroundProcesses = mock(() => {
@@ -1050,7 +1245,10 @@ describe("task_await tool", () => {
 
   it("rejects explicit workflow-owned agent task IDs", async () => {
     using tempDir = new TestTempDir("test-task-await-tool-explicit-workflow-owned-agent");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      historyService: history.historyService,
+    };
 
     const waitForAgentReport = mock(() => Promise.resolve({ reportMarkdown: "leaked" }));
     const getAgentTaskStatuses = mock((taskIds: string[]) => {
@@ -1089,7 +1287,10 @@ describe("task_await tool", () => {
 
   it("falls back to not_found when bash suggestion discovery fails", async () => {
     using tempDir = new TestTempDir("test-task-await-tool-suggestion-fallback-on-list-error");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      historyService: history.historyService,
+    };
 
     const waitForAgentReport = mock(() => {
       throw new Error("waitForAgentReport should not be called for hallucinated task IDs");
@@ -1129,7 +1330,10 @@ describe("task_await tool", () => {
 
   it("supports filterDescendantAgentTaskIds without losing this binding", async () => {
     using tempDir = new TestTempDir("test-task-await-tool-this-binding");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      historyService: history.historyService,
+    };
 
     const waitForAgentReport = mock(() => Promise.resolve({ reportMarkdown: "ok" }));
     const isDescendantAgentTask = mock(() => Promise.resolve(true));
@@ -1168,7 +1372,10 @@ describe("task_await tool", () => {
 
   it("returns an error with descendant task suggestions for hallucinated IDs", async () => {
     using tempDir = new TestTempDir("test-task-await-tool-hallucinated-descendant-suggestions");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      historyService: history.historyService,
+    };
 
     const waitForAgentReport = mock(() => {
       throw new Error("waitForAgentReport should not be called for hallucinated task IDs");
@@ -1208,7 +1415,10 @@ describe("task_await tool", () => {
 
   it("returns an error with bash task suggestions for out-of-scope IDs", async () => {
     using tempDir = new TestTempDir("test-task-await-tool-hallucinated-bash-suggestions");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      historyService: history.historyService,
+    };
 
     const waitForAgentReport = mock(() => {
       throw new Error("waitForAgentReport should not be called for out-of-scope task IDs");
@@ -1262,7 +1472,10 @@ describe("task_await tool", () => {
 
   it("preserves mixed results when one requested ID is real and one is hallucinated", async () => {
     using tempDir = new TestTempDir("test-task-await-tool-mixed-results");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      historyService: history.historyService,
+    };
 
     const waitForAgentReport = mock(() => Promise.resolve({ reportMarkdown: "ok" }));
     const getAgentTaskStatuses = mock((taskIds: string[]) => {
@@ -1320,7 +1533,10 @@ describe("task_await tool", () => {
 
   it("keeps not_found when no replacement task IDs are available", async () => {
     using tempDir = new TestTempDir("test-task-await-tool-hallucinated-not-found-no-suggestions");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      historyService: history.historyService,
+    };
 
     const waitForAgentReport = mock(() => {
       throw new Error("waitForAgentReport should not be called for hallucinated task IDs");
@@ -1355,7 +1571,10 @@ describe("task_await tool", () => {
 
   it("awaits workflow run ids and returns the consolidated workflow result", async () => {
     using tempDir = new TestTempDir("test-task-await-tool-workflow-completed");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      historyService: history.historyService,
+    };
     const completedRun = createWorkflowRun("completed", [
       {
         sequence: 1,
@@ -1524,7 +1743,10 @@ describe("task_await tool", () => {
 
   it("returns retry_from_checkpoint guidance for checkpoint-retryable failed workflow runs", async () => {
     using tempDir = new TestTempDir("test-task-await-tool-workflow-retryable-failed");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      historyService: history.historyService,
+    };
     const failedRun = createWorkflowRun("failed", [
       {
         sequence: 1,
@@ -1575,7 +1797,10 @@ describe("task_await tool", () => {
 
   it("reports an ordinary failed workflow run with its steps and how to continue it", async () => {
     using tempDir = new TestTempDir("test-task-await-tool-workflow-ordinary-failed");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      historyService: history.historyService,
+    };
     const failedRun = {
       ...createWorkflowRun("failed", [
         {
@@ -1653,7 +1878,10 @@ describe("task_await tool", () => {
 
   it("surfaces compact workflow progress for active workflow awaits", async () => {
     using tempDir = new TestTempDir("test-task-await-tool-workflow-progress");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      historyService: history.historyService,
+    };
     const runningRun = {
       ...createWorkflowRun("running", [
         {
@@ -1742,7 +1970,10 @@ describe("task_await tool", () => {
 
   it("surfaces reservation-only workflow progress while awaiting a run", async () => {
     using tempDir = new TestTempDir("test-task-await-workflow-agent-reservation-progress");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "root-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "root-workspace" }),
+      historyService: history.historyService,
+    };
     const reservingRun = {
       ...createWorkflowRun("running", [
         {
@@ -1793,7 +2024,10 @@ describe("task_await tool", () => {
 
   it("discovers active workflow runs when task_ids is omitted", async () => {
     using tempDir = new TestTempDir("test-task-await-tool-workflow-discovery");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      historyService: history.historyService,
+    };
     const backgroundedRun = {
       ...createWorkflowRun("backgrounded", [
         {
@@ -1846,7 +2080,10 @@ describe("task_await tool", () => {
 
   it("polls a backgrounded workflow run until the final result is available", async () => {
     using tempDir = new TestTempDir("test-task-await-tool-workflow-poll");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      historyService: history.historyService,
+    };
     const backgroundedRun = {
       ...createWorkflowRun("backgrounded"),
       id: "wfr_poll",
@@ -1903,7 +2140,10 @@ describe("task_await tool", () => {
 
   it("returns interrupted status with workflow_resume guidance for interrupted workflow runs", async () => {
     using tempDir = new TestTempDir("test-task-await-tool-workflow-interrupted");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      historyService: history.historyService,
+    };
     const interruptedRun = createWorkflowRun("interrupted", [
       {
         sequence: 1,
@@ -1971,7 +2211,10 @@ describe("task_await tool", () => {
 
   it("defaults to waiting on all active descendant tasks when task_ids is omitted", async () => {
     using tempDir = new TestTempDir("test-task-await-tool-descendants");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      historyService: history.historyService,
+    };
 
     const listActiveDescendantAgentTaskIds = mock(() => ["t1"]);
     const isDescendantAgentTask = mock(() => Promise.resolve(true));
@@ -2005,7 +2248,10 @@ describe("task_await tool", () => {
 
   it("omitted task_ids await a reactivated child only through its stable task ID", async () => {
     using tempDir = new TestTempDir("test-task-await-tool-reactivated-descendant");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      historyService: history.historyService,
+    };
     const continuation = {
       kind: "workspace_turn",
       handleId: "wst_continuation",
@@ -2053,7 +2299,10 @@ describe("task_await tool", () => {
 
   it("returns running status when foreground wait is backgrounded", async () => {
     using tempDir = new TestTempDir("test-task-await-tool-backgrounded");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      historyService: history.historyService,
+    };
 
     const waitForAgentReport = mock(() => Promise.reject(new ForegroundWaitBackgroundedError()));
     const getAgentTaskStatus = mock(() => "running" as const);
@@ -2083,7 +2332,10 @@ describe("task_await tool", () => {
 
   it("maps wait errors to running/not_found/error statuses", async () => {
     using tempDir = new TestTempDir("test-task-await-tool-errors");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      historyService: history.historyService,
+    };
 
     const waitForAgentReport = mock((taskId: string) => {
       if (taskId === "timeout") {
@@ -2157,7 +2409,10 @@ describe("task_await tool", () => {
 
   it("treats timeout_secs=0 as non-blocking for agent tasks", async () => {
     using tempDir = new TestTempDir("test-task-await-tool-timeout-zero");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      historyService: history.historyService,
+    };
 
     const waitForAgentReport = mock(() => {
       throw new Error("waitForAgentReport should not be called for timeout_secs=0");
@@ -2184,7 +2439,10 @@ describe("task_await tool", () => {
 
   it("awaits a reawakened child through its stable task ID", async () => {
     using tempDir = new TestTempDir("test-task-await-reactivated-child");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      historyService: history.historyService,
+    };
     const taskServices = createFakeTaskServices({
       listActiveDescendantAgentTaskIds: mock(() => ["child-agent"]),
       isDescendantAgentTask: mock(() => Promise.resolve(true)),
@@ -2223,7 +2481,10 @@ describe("task_await tool", () => {
 
   it("returns completed result when timeout_secs=0 and a cached report is available", async () => {
     using tempDir = new TestTempDir("test-task-await-tool-timeout-zero-cached");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      historyService: history.historyService,
+    };
 
     const getAgentTaskStatus = mock(() => null);
     const waitForAgentReport = mock(() =>
@@ -2266,7 +2527,10 @@ describe("task_await tool", () => {
 
   it("returns after the first completion by default, leaving the rest running", async () => {
     using tempDir = new TestTempDir("test-task-await-tool-min-completed-default");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      historyService: history.historyService,
+    };
 
     let t1Signal: AbortSignal | undefined;
     let t2Signal: AbortSignal | undefined;
@@ -2318,7 +2582,10 @@ describe("task_await tool", () => {
 
   it("waits for every task when min_completed equals the batch size", async () => {
     using tempDir = new TestTempDir("test-task-await-tool-min-completed-total");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      historyService: history.historyService,
+    };
 
     const waitForAgentReport = mock((taskId: string) => {
       if (taskId === "t1") {
@@ -2365,7 +2632,10 @@ describe("task_await tool", () => {
 
   it("returns after the k-th completion when min_completed=k", async () => {
     using tempDir = new TestTempDir("test-task-await-tool-min-completed-k");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      historyService: history.historyService,
+    };
 
     const waitForAgentReport = mock((taskId: string, opts?: { abortSignal?: AbortSignal }) => {
       if (taskId === "t1" || taskId === "t2") {
@@ -2414,7 +2684,10 @@ describe("task_await tool", () => {
 
   it("clamps min_completed above the awaited count to wait for all", async () => {
     using tempDir = new TestTempDir("test-task-await-tool-min-completed-clamp");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      historyService: history.historyService,
+    };
 
     const waitForAgentReport = mock((taskId: string) =>
       Promise.resolve({ reportMarkdown: `report:${taskId}`, title: `title:${taskId}` })
@@ -2454,7 +2727,10 @@ describe("task_await tool", () => {
 
   it("returns promptly when min_completed can no longer be reached", async () => {
     using tempDir = new TestTempDir("test-task-await-tool-min-completed-unreachable");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      historyService: history.historyService,
+    };
 
     const waitForAgentReport = mock((taskId: string) => {
       if (taskId === "t1") {
@@ -2494,7 +2770,10 @@ describe("task_await tool", () => {
 
   it("keeps a previously-running task awaitable on a later call", async () => {
     using tempDir = new TestTempDir("test-task-await-tool-min-completed-reawait");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      historyService: history.historyService,
+    };
 
     let t2Ready = false;
     const waitForAgentReport = mock((taskId: string, opts?: { abortSignal?: AbortSignal }) => {
@@ -2556,7 +2835,10 @@ describe("task_await tool", () => {
 
   it("treats timeout_secs=0 as non-blocking regardless of min_completed", async () => {
     using tempDir = new TestTempDir("test-task-await-tool-min-completed-timeout-zero");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      historyService: history.historyService,
+    };
 
     const waitForAgentReport = mock(() => {
       throw new Error("waitForAgentReport should not be called for timeout_secs=0");
@@ -2590,7 +2872,10 @@ describe("task_await tool", () => {
 
   it("surfaces a waiter that rejects outside its internal catches without stalling", async () => {
     using tempDir = new TestTempDir("test-task-await-tool-min-completed-reject");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const baseConfig = {
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      historyService: history.historyService,
+    };
 
     const waitForAgentReport = mock(() =>
       Promise.resolve({ reportMarkdown: "report:t1", title: "title:t1" })

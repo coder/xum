@@ -5940,6 +5940,46 @@ export class HistoryService {
   }
 
   /**
+   * Stamp preStreamRejected onto already-persisted rows (the accepted user
+   * row and its snapshot rows) when a late consent gate rejects the turn
+   * post-acceptance: request construction filters on the ROW metadata, so a
+   * sidecar marker alone would leave the rejected turn provider-eligible.
+   * Missing ids are skipped (a concurrent truncation is not an error).
+   */
+  async markMessagesPreStreamRejected(
+    workspaceId: string,
+    messageIds: string[]
+  ): Promise<Result<void>> {
+    if (messageIds.length === 0) {
+      return Ok(undefined);
+    }
+    return this.withRecoveredHistoryWriteResultLock(
+      workspaceId,
+      "Failed to mark rejected messages",
+      async () => {
+        const ids = new Set(messageIds);
+        const historyPath = this.getChatHistoryPath(workspaceId);
+        const { rows } = await this.readHistoryForRewrite(historyPath);
+        let changed = false;
+        const updated = this.serializeHistoryRewrite(rows, workspaceId, (row) => {
+          if (!ids.has(row.id) || row.metadata?.preStreamRejected === true) return row;
+          changed = true;
+          return { ...row, metadata: { ...row.metadata, preStreamRejected: true as const } };
+        });
+        if (!changed) {
+          return Ok(undefined);
+        }
+        this.getAppendProvenance(workspaceId).invalidate();
+        // Unlike a context-budget rejection, this does not advance the compaction generation: the
+        // stamp also runs as a repair inside a send that captured it. A compactor that read these
+        // rows re-checks their eligibility before its request instead.
+        await this.files.writeFileAtomic(historyPath, updated);
+        return Ok(undefined);
+      }
+    );
+  }
+
+  /**
    * Truncate history after a specific message ID.
    *
    * By default this removes the target message and all subsequent messages. Callers can retain the

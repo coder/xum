@@ -9,11 +9,14 @@
  *   rebuild, as for a flat call's media; the model sees a placeholder in the result.
  * - `ui_only.new_context`: its new_context call asked for a new window, which starts once the
  *   step settles (StreamManager.settleStepBudget). ui_only never reaches a request.
+ * - `ui_only.project_skill_content`: the stream's context held project skill content by then, so
+ *   what bash printed can repeat it (toolOutputCarriesProjectSkillContent).
  */
 import type { EndedBridgeCallRecord } from "@/common/types/stream";
 import type {
   BashToolResult,
   NewContextUiOnlyPayload,
+  ProjectSkillContentUiOnlyPayload,
   ToolOutputUiOnly,
 } from "@/common/types/tools";
 import { isMediaPart, type AISDKMediaPart } from "@/common/utils/attachments/toolAttachmentParts";
@@ -39,19 +42,31 @@ function requestsNewContext(call: EndedBridgeCallRecord): boolean {
 }
 
 const NEW_CONTEXT_REQUESTED: NewContextUiOnlyPayload = { requested: true };
+const PROJECT_SKILL_CONTENT_CARRIED: ProjectSkillContentUiOnlyPayload = { carried: true };
 
-/** `result` with what the calls it took carry. */
+/**
+ * `result` with what the calls it took carry. `projectSkillContentInContext` is the stream's live
+ * provenance (ToolConfiguration.projectSkillContentInContext) rather than a scan of `calls`: a
+ * bridged read that ended after its own bash call moved to the background is in no call's take,
+ * and the model sees it through a later bash call.
+ */
 export function withResultCalls(
   result: BashToolResult,
-  calls: readonly BashResultCall[]
+  calls: readonly BashResultCall[],
+  options?: { projectSkillContentInContext: boolean }
 ): BashToolResult {
   const attachments = calls.flatMap((call) => call.media);
+  const carriesProjectSkillContent = options?.projectSkillContentInContext === true;
   const newContext = calls.some((call) => requestsNewContext(call.record));
   // Neither field is in the bash result schema.
-  const uiOnly: ToolOutputUiOnly = { ...result.ui_only, new_context: NEW_CONTEXT_REQUESTED };
+  const uiOnly: ToolOutputUiOnly = {
+    ...result.ui_only,
+    ...(newContext ? { new_context: NEW_CONTEXT_REQUESTED } : {}),
+    ...(carriesProjectSkillContent ? { project_skill_content: PROJECT_SKILL_CONTENT_CARRIED } : {}),
+  };
   return {
     ...result,
     ...(attachments.length > 0 ? { attachments } : {}),
-    ...(newContext ? { ui_only: uiOnly } : {}),
+    ...(newContext || carriesProjectSkillContent ? { ui_only: uiOnly } : {}),
   };
 }

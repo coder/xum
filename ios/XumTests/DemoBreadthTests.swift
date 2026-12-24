@@ -346,6 +346,7 @@ struct DemoBreadthTests {
         try await perform(SettingsCalls.taskSettings(tasks))
         try await perform(ModelCalls.setDefault("openai:gpt-6"))
         try await perform(ModelCalls.setHidden(["anthropic:claude-haiku-5-5"]))
+        try await perform(ModelClassSettings.call("small", "haiku+0"))
         try await perform(HeartbeatSettings.promptCall("Check in"))
         try await perform(HeartbeatSettings.intervalCall("10"))
         try await perform(RuntimeCalls.archiveBehavior(coder: "delete", worktree: "snapshot"))
@@ -359,10 +360,13 @@ struct DemoBreadthTests {
         #expect(saved["heartbeatDefaultPrompt"]?.string == "Check in" && saved["heartbeatDefaultIntervalMs"]?.int == 600_000)
         #expect(saved["coderWorkspaceArchiveBehavior"]?.string == "delete" && saved["worktreeArchiveBehavior"]?.string == "snapshot")
         #expect(saved["runtimeEnablement"]?["docker"]?.bool == false && saved["runtimeEnablement"]?["ssh"]?.bool == true)
+        #expect(ModelClassSettings.map(saved)["small"] == "haiku+0")
         try await perform(HeartbeatSettings.promptCall(""))
         #expect(try await config()["heartbeatDefaultPrompt"] == nil)
-        await demoWait { changes >= 11 }
-        #expect(changes == 11)
+        try await perform(ModelClassSettings.call("small", nil))
+        #expect(ModelClassSettings.map(try await config())["small"] == nil)
+        await demoWait { changes >= 13 }
+        #expect(changes == 13)
 
         // Providers and models. The key itself is never kept or sent back.
         try await perform(ProviderCalls.set("google", ["apiKey"], "not-a-real-key"))

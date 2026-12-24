@@ -481,7 +481,7 @@ describe("a user's answer to a reported sub-agent's question (real host)", () =>
         agentId: "explore",
       });
 
-      expect(await s.answerQuestion()).toEqual(Ok(undefined));
+      expect(await s.answerQuestion()).toEqual(Ok({ queued: true }));
       expect(s.streamsOf(CHILD)).toEqual([childTurn!]);
       expect(findWorkspaceInConfig(s.config, CHILD)?.taskExecutionId).toBeUndefined();
       await s.endStream(childTurn, "Asked the user which color.", "tool-calls");
