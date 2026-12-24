@@ -107,6 +107,26 @@ struct BackgroundCheckTests {
         #expect(Set(rig.net.polls.map(\.host)) == ["current.test", "new.test"])
     }
 
+    @Test func switchingServersMovesTheOneLeftPastWhatItsLiveAlertsShowed() async throws {
+        let rig = try Rig(["a.test", "b.test"])
+        rig.servers.currentID = rig.id("a.test")
+        let model = AppModel(servers: rig.servers)
+        var left: [String] = []
+        model.leftServer = { left.append($0) }
+        model.connectCurrent()
+        #expect(left.isEmpty)
+        model.switchServer(rig.id("b.test"))
+        #expect(left == [rig.id("a.test")])
+
+        rig.defaults.set("e:1", forKey: BackgroundCheck.cursorKey(rig.id("a.test")))
+        rig.net.answer("a.test", 200, ["cursor": "e:5", "items": [item("w1")]])
+        var posted = 0
+        await BackgroundCheck(servers: rig.servers, defaults: rig.defaults) { _, _ in posted += 1 }.leftServer(rig.id("a.test"))
+        #expect(posted == 0)
+        #expect(rig.defaults.string(forKey: BackgroundCheck.cursorKey(rig.id("a.test"))) == "e:5")
+        model.list?.stop()
+    }
+
     @Test func aServerOutOfReachIsAskedAtItsOtherAddress() async throws {
         let rig = try Rig(["home.test"])
         _ = rig.servers.addAddress(ServerAddress(url: URL(string: "https://away.test/")!), to: rig.id("home.test"))

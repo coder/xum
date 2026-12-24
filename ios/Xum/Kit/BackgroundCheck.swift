@@ -88,6 +88,12 @@ final class BackgroundCheck {
         }
     }
 
+    /// The app switched away from this server, whose news its live alerts covered until now.
+    func leftServer(_ id: String) async {
+        guard isOn, let server = servers.server(id), !server.isDemo else { return }
+        await check(server, announce: false)
+    }
+
     // MARK: Checking
 
     /// One check of every saved server.
