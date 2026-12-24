@@ -2,11 +2,12 @@ import type { z } from "zod";
 import type { ChatEventDetailSchema } from "@/common/orpc/schemas/stream";
 import type { OnChatEvent } from "@/common/orpc/types";
 import { isPlainObject } from "@/common/utils/isPlainObject";
+import { pairSafeStart } from "@/common/utils/tools/pageToolText";
 
 /**
  * How much of each chat event a client on a slow link wants (`workspace.onChat` `detail`).
  * - `trimmed`: everything a transcript draws, without large payloads. A trimmed part carries
- *   `trimmed: true`; `workspace.history.getPart` returns it whole.
+ *   `trimmed: true`; `workspace.history.getParts` returns it whole.
  * - `waits`: only what tells whether the chat waits for the user, for a client that follows many
  *   chats it does not show.
  */
@@ -28,9 +29,11 @@ const READ_BRIDGED_TOOLS = new Set(["ask_user_question", "todo_write"]);
 
 type Fields = Record<string, unknown>;
 
+/** Half an emoji's surrogate pair makes JSON that Foundation refuses: the phone drops the event. */
 function trimString(text: string): string {
   if (text.length <= TRIM_ABOVE_CHARS) return text;
-  return `${text.slice(0, KEPT_END_CHARS)}\n…\n${text.slice(-KEPT_END_CHARS)}`;
+  const head = text.slice(0, pairSafeStart(text, KEPT_END_CHARS));
+  return `${head}\n…\n${text.slice(pairSafeStart(text, text.length - KEPT_END_CHARS))}`;
 }
 
 function trimObject(value: Fields): Fields {
@@ -89,7 +92,10 @@ function waitsParts<T extends MessagePart>(parts: readonly T[]): T[] {
     return WAITING_TOOLS.has(part.toolName ?? "") ? [part] : [];
   });
   const first = parts.find((part) => part.type === "text");
-  return first ? [{ ...first, text: text.trim().slice(0, WAITS_TEXT_CHARS) }, ...waiting] : waiting;
+  const shown = text.trim();
+  return first
+    ? [{ ...first, text: shown.slice(0, pairSafeStart(shown, WAITS_TEXT_CHARS)) }, ...waiting]
+    : waiting;
 }
 
 /** Metadata a waiting check reads; usage and provider records make up most of a short row. */

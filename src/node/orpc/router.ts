@@ -201,7 +201,7 @@ import {
   type MCPSettingsReadSnapshot,
 } from "@/common/utils/mcpSettings";
 import { searchModelCatalog } from "@/common/utils/tokens/modelCatalogSearch";
-import { readChatPart } from "@/node/services/chatPartReader";
+import { readChatParts } from "@/node/services/chatPartReader";
 import { atDetail, withPageDetail } from "@/node/orpc/chatEventDetail";
 import { readWorkspaceViewTail } from "@/node/services/workspaceViewTail";
 
@@ -2493,10 +2493,10 @@ export const router = (authToken?: string) => {
               input.detail
             )
           ),
-        getPart: t
-          .input(schemas.workspace.history.getPart.input)
-          .output(schemas.workspace.history.getPart.output)
-          .handler(({ context, input }) => readChatPart(context, input)),
+        getParts: t
+          .input(schemas.workspace.history.getParts.input)
+          .output(schemas.workspace.history.getParts.output)
+          .handler(({ context, input }) => readChatParts(context, input)),
         editFence: t
           .input(schemas.workspace.history.editFence.input)
           .output(schemas.workspace.history.editFence.output)

@@ -2529,19 +2529,24 @@ export const workspace = {
       }),
     },
     /**
-     * The whole part behind one that onChat sent with `trimmed: true`: a tool part by its call id,
-     * a file part by its index in the row. Null when the row or part is gone.
+     * The whole parts behind those that onChat sent with `trimmed: true`, all of one row: a tool
+     * part by its call id, a file part by its index in the row. In the order asked, null for a part
+     * that is gone.
      */
-    getPart: {
+    getParts: {
       input: z.object({
         workspaceId: z.string(),
         messageId: z.string(),
-        part: z.union([
-          z.object({ toolCallId: z.string() }),
-          z.object({ index: z.number().int().nonnegative() }),
-        ]),
+        parts: z
+          .array(
+            z.union([
+              z.object({ toolCallId: z.string() }),
+              z.object({ index: z.number().int().nonnegative() }),
+            ])
+          )
+          .max(1000),
       }),
-      output: z.unknown(),
+      output: z.array(z.unknown()),
     },
     /**
      * `historyEditPrecondition` for an edit of this message as history stands now, for a client

@@ -982,7 +982,7 @@ struct ChatView: View {
                 }
                 VStack(spacing: 6) {
                     ForEach(m.files.filter(\.isTrimmedImage), id: \.trimmedIndex) { file in
-                        TrimmedPartLoader(size: 96) { await store.loadWhole(file, of: m.id) }
+                        TrimmedPartLoader(size: 96) { await store.loadWhole([file], of: m.id) }
                             .frame(maxWidth: .infinity, alignment: .trailing)
                     }
                     if !images.isEmpty {

@@ -433,6 +433,7 @@ class ChatReplay {
             }
             caughtUp = true
             heldTranscript = nil
+            dropGoneFiles()
             heldAnsweredQuestionIds = []
             // A cut-short turn that is not running any more: its open calls will not finish.
             for i in rows.indices where rows[i].isPartial && rows[i].id != streamingMessageId {
@@ -588,6 +589,7 @@ class ChatReplay {
             let answers = deleted.flatMap(\.answersQuestionIds)
             answeredQuestionIds.subtract(answers)
             sentAnswers.subtract(answers)
+            dropGoneFiles()
         default:
             break
         }
@@ -661,7 +663,13 @@ class ChatReplay {
     /// File bytes the rows came without. A later replay sends the rows without them again.
     @ObservationIgnored fileprivate var wholeFiles: [WholeFile: String] = [:]
 
-    /// Puts a fetched part (`history.getPart`) in its row.
+    /// Lets go of the bytes whose messages left the transcript.
+    private func dropGoneFiles() {
+        guard !wholeFiles.isEmpty else { return }
+        wholeFiles = wholeFiles.filter { position(of: $0.key.messageId) != nil }
+    }
+
+    /// Puts a fetched part (`history.getParts`) in its row.
     fileprivate func setWhole(_ part: JSONValue, messageId: String, toolCallId: String) {
         guard let i = position(of: messageId), let p = rows[i].parts.firstIndex(where: { $0.id == toolCallId }),
               case .tool(var tool) = rows[i].parts[p] else { return }
@@ -1434,9 +1442,11 @@ final class ChatStore: ChatReplay {
 
     // MARK: - Trimmed parts
 
-    private func wholePart(_ messageId: String, _ part: JSONValue) async -> JSONValue? {
-        let whole = try? await call("workspace/history/getPart", ["workspaceId": .string(workspaceId), "messageId": .string(messageId), "part": part])
-        return whole.flatMap { $0.object == nil ? nil : $0 }
+    /// The whole parts of one message, in the order asked; nil when they could not be read.
+    private func wholeParts(_ messageId: String, _ parts: [JSONValue]) async -> [JSONValue]? {
+        let reply = try? await call("workspace/history/getParts", ["workspaceId": .string(workspaceId), "messageId": .string(messageId), "parts": .array(parts)])
+        guard let whole = reply?.array, whole.count == parts.count, whole.allSatisfy({ $0.object != nil }) else { return nil }
+        return whole
     }
 
     /// Fetches a call's payloads; false when they could not be read.
@@ -1444,26 +1454,28 @@ final class ChatStore: ChatReplay {
     func loadWhole(_ tool: ToolCall) async -> Bool {
         guard tool.isTrimmed else { return true }
         guard let message = structuralMessages.last(where: { $0.parts.contains { $0.id == tool.id } }),
-              let part = await wholePart(message.id, ["toolCallId": .string(tool.id)]) else { return false }
+              let part = await wholeParts(message.id, [["toolCallId": .string(tool.id)]])?.first else { return false }
         setWhole(part, messageId: message.id, toolCallId: tool.id)
         return true
     }
 
-    /// Fetches a file's bytes; false when they could not be read.
+    /// Fetches the bytes of a message's files in one request; false when they could not be read.
     @discardableResult
-    func loadWhole(_ file: AttachedFile, of messageId: String) async -> Bool {
-        guard let index = file.trimmedIndex else { return true }
-        guard let part = await wholePart(messageId, ["index": .number(Double(index))]) else { return false }
-        setWhole(part, messageId: messageId, fileIndex: index)
+    func loadWhole(_ files: [AttachedFile], of messageId: String) async -> Bool {
+        let indexes = files.compactMap(\.trimmedIndex)
+        guard !indexes.isEmpty else { return true }
+        guard let parts = await wholeParts(messageId, indexes.map { ["index": .number(Double($0))] }) else { return false }
+        for (index, part) in zip(indexes, parts) { setWhole(part, messageId: messageId, fileIndex: index) }
         return true
     }
 
     /// A message with the bytes of all its files, or nil when some could not be read.
     private func withWholeFiles(_ m: ChatMessage) async -> ChatMessage? {
+        guard await loadWhole(m.files, of: m.id) else { return nil }
         var m = m
-        for (i, file) in m.files.enumerated() where file.trimmedIndex != nil {
-            guard let index = file.trimmedIndex, await loadWhole(file, of: m.id),
-                  let url = wholeFiles[WholeFile(messageId: m.id, index: index)] else { return nil }
+        for (i, file) in m.files.enumerated() {
+            guard let index = file.trimmedIndex else { continue }
+            guard let url = wholeFiles[WholeFile(messageId: m.id, index: index)] else { return nil }
             m.files[i].url = url
             m.files[i].trimmedIndex = nil
         }

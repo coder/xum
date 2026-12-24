@@ -1,9 +1,10 @@
 /**
  * What a client on a slow link receives through the real procedures: onChat at `trimmed` and
- * `waits` detail, readWaits for many chats, and history.getPart for the parts that were cut.
+ * `waits` detail, readWaits for many chats, and history.getParts for the parts that were cut.
  */
 import { afterEach, describe, expect, mock, test } from "bun:test";
 import { createRouterClient } from "@orpc/server";
+import { ChatMuxMessageSchema } from "@/common/orpc/schemas/stream";
 import type { OnChatEvent } from "@/common/orpc/types";
 import { createMuxMessage, type MuxMessage } from "@/common/types/message";
 import {
@@ -12,7 +13,7 @@ import {
 } from "@/node/services/agentSession.testHarness";
 import type { ActiveStreamInfo } from "@/node/services/turnEngine/types";
 import { buildHistoryEditPrecondition } from "@/common/utils/history/editTruncation";
-import { atDetail, TRIM_ABOVE_CHARS } from "./chatEventDetail";
+import { atDetail, TRIM_ABOVE_CHARS, withChatDetail } from "./chatEventDetail";
 import { orpcContextFromDoubles } from "./orpcContextDoubles.testHarness";
 import { router } from "./router";
 
@@ -140,6 +141,20 @@ describe("chat event detail", () => {
     expect(ask).toMatchObject({ input: question });
   });
 
+  // Foundation refuses JSON with half a surrogate pair, and the phone drops the event.
+  test("no cut splits an emoji", () => {
+    const isWhole = (event: OnChatEvent) => !/\\ud[89a-f]/i.test(JSON.stringify(event));
+    for (let shift = 0; shift < 2; shift += 1) {
+      const emoji = "x".repeat(shift) + "😀".repeat(TRIM_ABOVE_CHARS) + "y".repeat(shift);
+      const row = createMuxMessage("a3", "assistant", emoji, {}, [
+        tool("bash-3", "bash", {}, { success: true, output: emoji }),
+      ]);
+      const event = ChatMuxMessageSchema.parse({ ...row, type: "message" });
+      expect(isWhole(withChatDetail(event, "trimmed"))).toBe(true);
+      expect(isWhole(withChatDetail(event, "waits"))).toBe(true);
+    }
+  });
+
   describe("a running turn", () => {
     const at = { workspaceId, messageId: "a2", timestamp: 1 };
     const ask = { ...at, toolCallId: "ask-2", toolName: "ask_user_question" };
@@ -207,17 +222,17 @@ describe("chat event detail", () => {
     expect(reply.parts[1]).toMatchObject({ toolCallId: "bash-1", trimmed: true });
   });
 
-  test("getPart returns the whole part from history, and the running turn's from the stream", async () => {
+  test("getParts returns whole parts from history, and the running turn's from the stream", async () => {
     let running: ActiveStreamInfo | undefined = undefined;
     const client = await createClient(() => running);
-    const get = (messageId: string, part: { toolCallId: string } | { index: number }) =>
-      client.workspace.history.getPart({ workspaceId, messageId, part });
-    expect(await get("u1", { index: 1 })).toMatchObject({ type: "file", url: IMAGE });
-    expect(await get("a1", { toolCallId: "bash-1" })).toMatchObject({
-      output: { output: `${LARGE}148 passed` },
-    });
-    expect(await get("a1", { toolCallId: "gone" })).toBeNull();
-    expect(await get("gone", { index: 0 })).toBeNull();
+    const get = (messageId: string, ...parts: Array<{ toolCallId: string } | { index: number }>) =>
+      client.workspace.history.getParts({ workspaceId, messageId, parts });
+    expect(await get("u1", { index: 1 })).toMatchObject([{ type: "file", url: IMAGE }]);
+    // One answer for each part asked for, in that order.
+    expect(
+      await get("a1", { toolCallId: "gone" }, { toolCallId: "bash-1" }, { index: 0 })
+    ).toMatchObject([null, { output: { output: `${LARGE}148 passed` } }, { type: "text" }]);
+    expect(await get("gone", { index: 0 })).toEqual([null]);
 
     const live = {
       type: "dynamic-tool" as const,
@@ -228,7 +243,7 @@ describe("chat event detail", () => {
       output: { success: true, output: "live" },
     };
     running = { ...STREAM_INFO, messageId: "a1", parts: [live] };
-    expect(await get("a1", { toolCallId: "bash-1" })).toEqual(live);
+    expect(await get("a1", { toolCallId: "bash-1" })).toEqual([live]);
   });
 
   test("editFence is the evidence a client with whole rows computes", async () => {

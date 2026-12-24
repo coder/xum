@@ -22,7 +22,7 @@ function isLowSurrogate(code: number): boolean {
 }
 
 /** `offset`, or one unit earlier when it sits between the halves of a surrogate pair. */
-function pairSafeStart(text: string, offset: number): number {
+export function pairSafeStart(text: string, offset: number): number {
   const insidePair =
     isHighSurrogate(text.charCodeAt(offset - 1)) && isLowSurrogate(text.charCodeAt(offset));
   return insidePair ? offset - 1 : offset;

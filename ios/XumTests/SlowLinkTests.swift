@@ -160,19 +160,45 @@ struct SlowLinkTests {
         let file = try #require(s.messages[0].files.first)
         #expect(file.isTrimmedImage && !file.isImage && file.filePart == nil)
 
-        #expect(await s.loadWhole(file, of: "u0") == false)
-        server.answers["workspace/history/getPart"] = ["type": "file", "mediaType": "image/png", "url": "data:image/png;base64,AAAA"]
-        #expect(await s.loadWhole(file, of: "u0"))
-        #expect(server.bodies("workspace/history/getPart").last?["part"] == ["index": 1])
+        #expect(await s.loadWhole([file], of: "u0") == false)
+        server.answers["workspace/history/getParts"] = [["type": "file", "mediaType": "image/png", "url": "data:image/png;base64,AAAA"]]
+        #expect(await s.loadWhole([file], of: "u0"))
+        #expect(server.bodies("workspace/history/getParts").last?["parts"] == [["index": 1]])
         #expect(s.messages[0].files.first?.filePart?.url == "data:image/png;base64,AAAA")
         replay()
         #expect(s.messages[0].files.first?.filePart?.url == "data:image/png;base64,AAAA")
 
-        server.answers["workspace/history/getPart"] = ["type": "dynamic-tool", "toolCallId": "b1", "input": ["script": "ls"], "output": ["success": true, "output": "all of it"]]
+        server.answers["workspace/history/getParts"] = [["type": "dynamic-tool", "toolCallId": "b1", "input": ["script": "ls"], "output": ["success": true, "output": "all of it"]]]
         #expect(await s.loadWhole(try #require(s.messages[1].tools.first)))
         let tool = try #require(s.messages[1].tools.first)
         #expect(!tool.isTrimmed)
         #expect(tool.output?["output"]?.string == "all of it")
+    }
+
+    @Test func aMessagesFilesComeInOneRequestAndLeaveWithIt() async {
+        let server = FakeServer()
+        let s = chat(RecordedStreams(), ManualClock(), server)
+        func replay(_ rows: JSONValue...) {
+            s.beginReplay()
+            rows.forEach(s.receive)
+            s.receive(["type": "caught-up"])
+        }
+        let message = row("u0", "user", seq: 0, [text("look"), shot, shot])
+        replay(message)
+        server.answers["workspace/history/getParts"] = [["type": "file", "url": "data:image/png;base64,AAAA"], ["type": "file", "url": "data:image/png;base64,BBBB"]]
+        #expect(await s.loadWhole(s.messages[0].files, of: "u0"))
+        let asked = server.bodies("workspace/history/getParts")
+        #expect(asked.count == 1 && asked.first?["parts"] == [["index": 1], ["index": 2]])
+        #expect(s.messages[0].files.map(\.url) == ["data:image/png;base64,AAAA", "data:image/png;base64,BBBB"])
+
+        // Deleted, or gone from a later replay: the bytes are not kept for a message like it.
+        s.receive(["type": "delete", "historySequences": [0]])
+        s.receive(message)
+        #expect(s.messages[0].files.map(\.isTrimmedImage) == [true, true])
+        #expect(await s.loadWhole(s.messages[0].files, of: "u0"))
+        replay()
+        replay(message)
+        #expect(s.messages[0].files.map(\.isTrimmedImage) == [true, true])
     }
 
     @Test func aResultThatArrivesInAnOpenStepIsFetchedToo() async throws {
@@ -185,19 +211,19 @@ struct SlowLinkTests {
         let running = try #require(s.messages.last?.tools.first)
 
         // The result comes while the call's input is fetched: that reply has no result yet.
-        server.held = ["workspace/history/getPart"]
-        server.answers["workspace/history/getPart"] = ["type": "dynamic-tool", "toolCallId": "r1", "input": ["path": "whole"], "state": "input-available"]
+        server.held = ["workspace/history/getParts"]
+        server.answers["workspace/history/getParts"] = [["type": "dynamic-tool", "toolCallId": "r1", "input": ["path": "whole"], "state": "input-available"]]
         let early = Task { await s.loadWhole(running) }
-        await eventually { server.bodies("workspace/history/getPart").count == 1 }
+        await eventually { server.bodies("workspace/history/getParts").count == 1 }
         s.receive(["type": "tool-call-end", "messageId": "a1", "toolCallId": "r1", "toolName": "file_read", "result": ["success": true, "content": "head"], "trimmed": true, "timestamp": 2])
-        server.release("workspace/history/getPart")
+        server.release("workspace/history/getParts")
         _ = await early.value
         let finished = try #require(s.messages.last?.tools.first)
         #expect(finished.isTrimmed)
         // What the open step's detail watches.
         #expect(finished.wholeKey != running.wholeKey)
 
-        server.answers["workspace/history/getPart"] = ["type": "dynamic-tool", "toolCallId": "r1", "input": ["path": "whole"], "output": ["success": true, "content": "all"]]
+        server.answers["workspace/history/getParts"] = [["type": "dynamic-tool", "toolCallId": "r1", "input": ["path": "whole"], "output": ["success": true, "content": "all"]]]
         await s.loadWhole(finished)
         #expect(s.messages.last?.tools.first?.output?["content"]?.string == "all")
         #expect(s.messages.last?.tools.first?.isTrimmed == false)

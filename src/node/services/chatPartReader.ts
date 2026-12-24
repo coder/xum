@@ -12,26 +12,27 @@ function findPart(parts: readonly unknown[], ref: PartRef): unknown {
 }
 
 /**
- * A part of a chat row, whole (`workspace.history.getPart`). The running turn comes first: its
+ * Parts of a chat row, whole (`workspace.history.getParts`). The running turn comes first: its
  * partial.json lags behind it, and history holds only an empty row until the turn ends.
  */
-export async function readChatPart(
+export async function readChatParts(
   deps: {
     streamManager: Pick<StreamManager, "getStreamInfo">;
     historyService: Pick<HistoryService, "readPartial" | "iterateFullHistory">;
   },
-  input: { workspaceId: string; messageId: string; part: PartRef }
-): Promise<unknown> {
-  const { workspaceId, messageId, part } = input;
+  input: { workspaceId: string; messageId: string; parts: PartRef[] }
+): Promise<unknown[]> {
+  const { workspaceId, messageId } = input;
+  const from = (parts: readonly unknown[]) => input.parts.map((ref) => findPart(parts, ref));
   const stream = deps.streamManager.getStreamInfo(workspaceId);
-  if (stream?.messageId === messageId) return findPart(stream.parts, part);
+  if (stream?.messageId === messageId) return from(stream.parts);
   const partial = await deps.historyService.readPartial(workspaceId);
-  if (partial?.id === messageId) return findPart(partial.parts, part);
+  if (partial?.id === messageId) return from(partial.parts);
   let row: MuxMessage | undefined;
   // Newest first, and it stops at the row: a chat's older epochs are read only for their own parts.
   await deps.historyService.iterateFullHistory(workspaceId, "backward", (messages) => {
     row = messages.find((message) => message.id === messageId);
     return row === undefined;
   });
-  return row ? findPart(row.parts, part) : null;
+  return from(row?.parts ?? []);
 }
