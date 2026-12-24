@@ -175,6 +175,34 @@ struct SlowLinkTests {
         #expect(tool.output?["output"]?.string == "all of it")
     }
 
+    @Test func aResultThatArrivesInAnOpenStepIsFetchedToo() async throws {
+        let server = FakeServer()
+        let s = chat(RecordedStreams(), ManualClock(), server)
+        s.beginReplay()
+        s.receive(["type": "caught-up"])
+        s.receive(["type": "stream-start", "messageId": "a1", "model": "m", "historySequence": 1, "startTime": 1])
+        s.receive(["type": "tool-call-start", "messageId": "a1", "toolCallId": "r1", "toolName": "file_read", "args": ["path": "head"], "trimmed": true, "timestamp": 1])
+        let running = try #require(s.messages.last?.tools.first)
+
+        // The result comes while the call's input is fetched: that reply has no result yet.
+        server.held = ["workspace/history/getPart"]
+        server.answers["workspace/history/getPart"] = ["type": "dynamic-tool", "toolCallId": "r1", "input": ["path": "whole"], "state": "input-available"]
+        let early = Task { await s.loadWhole(running) }
+        await eventually { server.bodies("workspace/history/getPart").count == 1 }
+        s.receive(["type": "tool-call-end", "messageId": "a1", "toolCallId": "r1", "toolName": "file_read", "result": ["success": true, "content": "head"], "trimmed": true, "timestamp": 2])
+        server.release("workspace/history/getPart")
+        _ = await early.value
+        let finished = try #require(s.messages.last?.tools.first)
+        #expect(finished.isTrimmed)
+        // What the open step's detail watches.
+        #expect(finished.wholeKey != running.wholeKey)
+
+        server.answers["workspace/history/getPart"] = ["type": "dynamic-tool", "toolCallId": "r1", "input": ["path": "whole"], "output": ["success": true, "content": "all"]]
+        await s.loadWhole(finished)
+        #expect(s.messages.last?.tools.first?.output?["content"]?.string == "all")
+        #expect(s.messages.last?.tools.first?.isTrimmed == false)
+    }
+
     @Test func anEditOverTrimmedRowsIsFencedByTheServer() async {
         let server = FakeServer()
         let s = chat(RecordedStreams(), ManualClock(), server)

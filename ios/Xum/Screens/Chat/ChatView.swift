@@ -222,8 +222,9 @@ struct ChatView: View {
         .sheet(isPresented: toolSheetShown) {
             if let tool = selectedTool {
                 ToolDetailSheet(tool: tool, onAsk: askAbout, steps: steps(around: tool), onNavigate: inspectTool)
-                    // The step in full: the transcript came without large payloads.
-                    .task(id: tool.id) { await store?.loadWhole(tool) }
+                    // The step in full: the transcript came without large payloads. Again when an
+                    // open step's result arrives.
+                    .task(id: tool.wholeKey) { await store?.loadWhole(tool) }
                     // Each step opens at its top with its own tab, as in a new sheet.
                     .id(tool.id)
             }

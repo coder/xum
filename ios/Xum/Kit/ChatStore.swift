@@ -18,6 +18,8 @@ struct ToolCall: Identifiable, Hashable, Sendable {
     var attachmentCards: [ToolAttachmentCard] = []
     /// The server cut this call's large payloads: `ChatStore.loadWhole` fetches them.
     var isTrimmed = false
+    /// Changes when there is something new to fetch.
+    var wholeKey: [String] { [id, state.label, String(isTrimmed)] }
 
     /// Nil for a finished call whose end time is unknown (persisted parts carry no end time).
     var duration: TimeInterval? {
@@ -663,6 +665,8 @@ class ChatReplay {
     fileprivate func setWhole(_ part: JSONValue, messageId: String, toolCallId: String) {
         guard let i = position(of: messageId), let p = rows[i].parts.firstIndex(where: { $0.id == toolCallId }),
               case .tool(var tool) = rows[i].parts[p] else { return }
+        // Read before the call ended: its result, which arrived meanwhile, is still cut.
+        if tool.state != .running, tool.output != nil, part["output"] == nil { return }
         tool.input = part["input"] ?? tool.input
         tool.output = part["output"] ?? tool.output
         tool.isTrimmed = false
