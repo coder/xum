@@ -253,54 +253,83 @@ struct ImageViewer: View {
     @GestureState private var pinch: CGFloat = 1
     @State private var sharedFile: SharedImageFile?
 
+    @Environment(\.hasVerticalToolbar) private var hasVerticalToolbar
+
     var body: some View {
-        ZStack(alignment: .topTrailing) {
-            Color.black.ignoresSafeArea()
-            if let image {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFit()
-                    .scaleEffect(zoom * pinch)
-                    .gesture(MagnifyGesture().updating($pinch) { v, s, _ in s = v.magnification }
-                        .onEnded { v in zoom = min(6, max(1, zoom * v.magnification)) })
-                    .onTapGesture(count: 2) { zoom = zoom > 1 ? 1 : 2.5 }
-                    .accessibilityLabel(part.filename ?? "Image")
-            } else {
-                ProgressView().tint(.white).frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-            VStack(spacing: 12) {
-                Button(action: onClose) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 40, height: 40)
-                        // Tinted dark so the white mark reads over a light image too.
-                        .glassEffect(.regular.tint(.black.opacity(0.55)), in: Circle())
+        NavigationStack {
+            ZStack(alignment: .topTrailing) {
+                Color.black.ignoresSafeArea()
+                if let image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .scaleEffect(zoom * pinch)
+                        .gesture(MagnifyGesture().updating($pinch) { v, s, _ in s = v.magnification }
+                            .onEnded { v in zoom = min(6, max(1, zoom * v.magnification)) })
+                        .onTapGesture(count: 2) { zoom = zoom > 1 ? 1 : 2.5 }
+                        .accessibilityLabel(part.filename ?? "Image")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ProgressView().tint(.white).frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                .accessibilityLabel("Close")
-                // Inline base64 parts (attachment previews) share as a real named file,
-                // like the transcript's file cards; a URL part is shared by the system
-                // already. Visibility uses the cheap URL check only: `part.data` decodes
-                // the whole payload, which must not rerun per body evaluation (pinch frames).
-                if part.url.hasPrefix("data:"), part.url.contains(";base64,") {
-                    Button {
-                        guard let data = part.data else { return }
-                        let type = UTType(mimeType: part.mediaType) ?? .png
-                        sharedFile = ShareFile.make(data: data, name: part.filename ?? "image", type: type).map(SharedImageFile.init)
-                    } label: {
-                        Image(systemName: "square.and.arrow.up")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 40, height: 40)
-                            .glassEffect(.regular.tint(.black.opacity(0.55)), in: Circle())
+                if !hasVerticalToolbar {
+                    VStack(spacing: 12) {
+                        closeButton
+                        if canShare { shareButton }
                     }
-                    .accessibilityLabel("Share")
+                    .buttonStyle(FloatingButtonStyle())
+                    .padding(16)
                 }
             }
-            .padding(16)
+            // The Duo's vertical bar has room beside the image, so the buttons do not cover it there.
+            .toolbar {
+                if hasVerticalToolbar {
+                    ToolbarItem(placement: .topBarTrailing) { closeButton }
+                    if canShare { ToolbarItem(placement: .topBarTrailing) { shareButton } }
+                }
+            }
+            .toolbarVisibility(hasVerticalToolbar ? .automatic : .hidden, for: .navigationBar)
+            // The backdrop is black in both themes.
+            .toolbarColorScheme(.dark, for: .navigationBar)
         }
+        .tint(.white)
         .sheet(item: $sharedFile) { shared in ShareSheet(url: shared.url) }
         .task { image = await DataImageCache.image(part, maxPixel: 4096) }
+    }
+
+    private var closeButton: some View {
+        Button(action: onClose) { Image(systemName: "xmark") }
+            .accessibilityLabel("Close")
+    }
+
+    /// Inline base64 parts (attachment previews) share as a real named file, like the
+    /// transcript's file cards; a URL part is shared by the system already. This uses the cheap
+    /// URL check only: `part.data` decodes the whole payload, which must not rerun per body
+    /// evaluation (pinch frames).
+    private var canShare: Bool { part.url.hasPrefix("data:") && part.url.contains(";base64,") }
+
+    private var shareButton: some View {
+        Button {
+            guard let data = part.data else { return }
+            let type = UTType(mimeType: part.mediaType) ?? .png
+            sharedFile = ShareFile.make(data: data, name: part.filename ?? "image", type: type).map(SharedImageFile.init)
+        } label: {
+            Image(systemName: "square.and.arrow.up")
+        }
+        .accessibilityLabel("Share")
+    }
+
+    /// A round button over the image, tinted dark so its white mark reads over a light image too.
+    private struct FloatingButtonStyle: ButtonStyle {
+        func makeBody(configuration: Configuration) -> some View {
+            configuration.label
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 40, height: 40)
+                .contentShape(Circle())
+                .glassEffect(.regular.tint(.black.opacity(0.55)), in: Circle())
+                .opacity(configuration.isPressed ? 0.6 : 1)
+        }
     }
 
     private struct SharedImageFile: Identifiable {
