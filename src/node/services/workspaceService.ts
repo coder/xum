@@ -52,8 +52,7 @@ import type {
   UserNotificationKind,
   UserNotificationPoll,
 } from "@/common/orpc/schemas/userNotifications";
-import { UserNotificationFeed } from "@/node/services/userNotificationFeed";
-import { getToolOutputUiOnly } from "@/common/utils/tools/toolOutputUiOnly";
+import { notifiableWorkspace, UserNotificationFeed } from "@/node/services/userNotificationFeed";
 import {
   comparePinnedOrder,
   isWorkspacePinned,
@@ -630,11 +629,7 @@ import {
 } from "@/node/services/subagentTranscriptArtifacts";
 import { getErrorMessage } from "@/common/utils/errors";
 import { readBridgeCalls } from "@/node/services/xumToolBridge/bridgeCallLog";
-import type {
-  BashSandboxApprovalEvent,
-  BridgeCallRecord,
-  StreamEndEvent,
-} from "@/common/types/stream";
+import type { BashSandboxApprovalEvent, BridgeCallRecord } from "@/common/types/stream";
 import type { PlanReviewError } from "@/common/types/errors";
 import type { PlanReviewState } from "@/common/utils/planReview/planReviewState";
 import {
@@ -4996,9 +4991,9 @@ export class WorkspaceService
 
     this.aiService.on("stream-end", (data: unknown) => {
       if (isStreamEndEvent(data)) {
-        this.recordTurnEnd(data);
         void this.trackWorkspaceCleanup(() => this.handleStreamCompletion(data.workspaceId));
         this.scheduleBashMonitorWakeReconcile(data.workspaceId);
+        this.userNotifications.streamEnded(data);
       }
     });
 
@@ -5057,61 +5052,23 @@ export class WorkspaceService
       ) {
         this.todosWritten(data.workspaceId);
       }
-      this.recordAsyncQuestion(data.workspaceId, data.toolCallId, data.toolName, data.result);
+      this.userNotifications.toolEnded(
+        data.workspaceId,
+        data.toolCallId,
+        data.toolName,
+        data.result
+      );
     });
 
     this.aiService.on("bridge-call", (data: unknown) => this.bridgeCallEnded(data));
 
-    this.aiService.on("bash-sandbox-approval", (data: BashSandboxApprovalEvent) => {
-      if (data.pending) {
-        const command = data.script.trim().split("\n")[0];
-        this.userNotifications.asked(data.workspaceId, data.toolCallId, `Approve: ${command}`);
-      } else {
-        this.userNotifications.answered(data.workspaceId, data.toolCallId);
-      }
-    });
+    this.aiService.on("bash-sandbox-approval", (data: BashSandboxApprovalEvent) =>
+      this.userNotifications.sandboxApproval(data)
+    );
 
     this.on("history-reset", ({ workspaceId }) =>
       this.userNotifications.contextDropped(workspaceId)
     );
-  }
-
-  private recordTurnEnd(event: StreamEndEvent): void {
-    // Compaction is context upkeep: it neither answers the user nor replaces what the last turn said.
-    if (event.metadata.agentId === "compact" || event.metadata.mode === "compact") return;
-    const plan = event.parts.findLast(
-      (part) => part.type === "dynamic-tool" && part.toolName === "propose_plan"
-    );
-    if (
-      plan?.type === "dynamic-tool" &&
-      plan.state === "output-available" &&
-      isSuccessfulToolResult(plan.output)
-    ) {
-      this.userNotifications.turnEnded(event.workspaceId, "needs_you", "Plan ready to review");
-      return;
-    }
-    const lastOther = event.parts.findLastIndex((part) => part.type !== "text");
-    const finalText = event.parts
-      .slice(lastOther + 1)
-      .map((part) => (part.type === "text" ? part.text : ""))
-      .join("");
-    this.userNotifications.turnEnded(
-      event.workspaceId,
-      "finished",
-      finalText.trim() || "Response complete"
-    );
-  }
-
-  /** A question that waits for a chat message, asked directly or through `xum tool`. */
-  private recordAsyncQuestion(
-    workspaceId: string,
-    toolCallId: string,
-    toolName: string,
-    result: unknown
-  ): void {
-    if (toolName !== "ask_user_question" || !isAsyncAskUserQuestionOutput(result)) return;
-    const question = getToolOutputUiOnly(result)?.ask_user_question?.questions[0]?.question;
-    this.userNotifications.asked(workspaceId, toolCallId, question ?? "Waiting on you");
   }
 
   /** What the user should hear about since `after`, by their notification settings. */
@@ -5123,24 +5080,9 @@ export class WorkspaceService
       const metadata = await this.config.getWorkspaceMetadataById(workspaceId, {
         probeCheckouts: false,
       });
-      if (!metadata) {
-        this.userNotifications.forget(workspaceId);
-        return null;
-      }
-      // A side chat is part of its main chat's flow, as in App.tsx.
-      if (
-        metadata.sideChatParentWorkspaceId != null ||
-        isWorkspaceArchived(metadata.archivedAt, metadata.unarchivedAt) ||
-        !this.shouldExposeWorkspaceMetadata(metadata)
-      ) {
-        return null;
-      }
-      const { userPreferences } = this.config.loadConfigOrDefault();
-      return {
-        title: metadata.title ?? metadata.name,
-        notifyOnResponse:
-          userPreferences?.notifications?.notifyOnResponseByWorkspace?.[workspaceId] === true,
-      };
+      if (!metadata) this.userNotifications.forget(workspaceId);
+      if (!metadata || !this.shouldExposeWorkspaceMetadata(metadata)) return null;
+      return notifiableWorkspace(metadata, this.config.loadConfigOrDefault().userPreferences);
     });
   }
 
@@ -5155,7 +5097,9 @@ export class WorkspaceService
     }
     if (data.call.result?.ok === true) {
       const { callId, toolName, result } = data.call;
-      this.recordAsyncQuestion(data.workspaceId, callId, toolName, { ui_only: result.ui_only });
+      this.userNotifications.toolEnded(data.workspaceId, callId, toolName, {
+        ui_only: result.ui_only,
+      });
     }
   }
 
@@ -17197,9 +17141,7 @@ export class WorkspaceService
       // launch's brief, whose row must prove the brief reached history).
       return this.sendMessageWithIds(workspaceId, message, optionsWithoutSendId, internal);
     }
-    for (const { toolCallId } of parseAskUserQuestionAnswerMetadata(options.muxMetadata) ?? []) {
-      this.userNotifications.answered(workspaceId.trim(), toolCallId);
-    }
+    this.userNotifications.answersSent(workspaceId.trim(), options.muxMetadata);
     const digest = computeSendDigest({
       message: message.trim(),
       fileParts: options.fileParts,

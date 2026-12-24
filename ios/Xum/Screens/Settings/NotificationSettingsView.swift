@@ -1,12 +1,16 @@
 import SwiftUI
 import UserNotifications
 
-/// This iPhone > Notifications: the permission and one toggle per alert kind.
+/// This iPhone > Notifications: the permission, one toggle per alert kind and the background check.
 struct NotificationSettingsView: View {
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage(AlertKind.finished.settingKey) private var finished = true
     @AppStorage(AlertKind.needsYou.settingKey) private var needsYou = true
     @AppStorage(AlertKind.failed.settingKey) private var failed = true
+    @AppStorage(BackgroundCheck.enabledKey) private var background = true
+    @AppStorage(BackgroundCheck.minutesKey) private var minutes = BackgroundCheck.defaultMinutes
+    @AppStorage(BackgroundCheck.lastCheckKey) private var lastCheck = 0.0
+    @State private var refreshStatus = UIBackgroundRefreshStatus.available
     private var notifications: LocalNotifications { .shared }
 
     var body: some View {
@@ -24,21 +28,73 @@ struct NotificationSettingsView: View {
                     .foregroundStyle(XumColor.contentSecondary)
             }
             .disabled(!allowed)
+            backgroundSection
         }
         .surfaceList()
         .navigationTitle("Notifications")
         .navigationBarTitleDisplayMode(.inline)
         // Back from the Settings app with a changed permission.
-        .task(id: scenePhase) { await notifications.refreshAuthorization() }
+        .task(id: scenePhase) {
+            refreshStatus = UIApplication.shared.backgroundRefreshStatus
+            await notifications.refreshAuthorization()
+        }
     }
 
-    static let footer = "Xum has no push service. It watches your workspaces while it is open on this iPhone: once you leave it and iOS suspends it, turns that end are not announced, then or later. The chat on screen never alerts."
+    static let footer = "While Xum is open, alerts arrive as things happen, except for the chat on screen. Finished turns alert only in chats with Notify on all responses on."
 
-    private var allowed: Bool {
-        switch notifications.authorization {
-        case .authorized, .provisional, .ephemeral: true
-        default: false
+    static let backgroundFooter = "Xum has no push service. Instead, iOS wakes it now and then for one small request per server. iOS picks the moment, often later than the time above, and never after you force quit Xum."
+
+    private var allowed: Bool { notifications.isAllowed }
+
+    private var backgroundSection: some View {
+        Section {
+            Toggle(isOn: $background) {
+                Text("Check in the background").textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary)
+            }
+            .toggleStyle(.xumSwitch)
+            .surfaceListRow(minHeight: 52)
+            if background {
+                Picker(selection: $minutes) {
+                    ForEach(BackgroundCheck.minuteChoices, id: \.self) { Text(Self.intervalLabel($0)).tag($0) }
+                } label: {
+                    Text("At most every").textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary)
+                }
+                .pickerStyle(.menu)
+                .surfaceListRow(minHeight: 52)
+                if refreshStatus != .available {
+                    ErrorAlertBox(message: "Background App Refresh is off for Xum", detail: "iOS will not wake Xum until it is on in the Settings app. Low Power Mode also turns it off.") {
+                        openSettingsButton
+                    }
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets())
+                }
+            }
+        } header: {
+            SectionLabel("While Xum is closed").textCase(nil).padding(.horizontal, -16)
+        } footer: {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(Self.backgroundFooter)
+                if background, lastCheck > 0 {
+                    Text("Last check: \(Date(timeIntervalSince1970: lastCheck).formatted(.relative(presentation: .named)))")
+                }
+            }
+            .textStyle(.caption)
+            .foregroundStyle(XumColor.contentSecondary)
         }
+        .disabled(!allowed)
+    }
+
+    static func intervalLabel(_ minutes: Int) -> String {
+        Duration.seconds(minutes * 60).formatted(.units(allowed: [.hours, .minutes], width: .wide))
+    }
+
+    private var openSettingsButton: some View {
+        Button("Open Settings") {
+            if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+        }
+        .buttonStyle(.plain)
+        .textStyle(.callout)
+        .foregroundStyle(XumColor.contentLink)
     }
 
     @ViewBuilder private var permissionSection: some View {
@@ -61,12 +117,7 @@ struct NotificationSettingsView: View {
         case .denied:
             Section {
                 ErrorAlertBox(message: "Notifications are off for Xum", detail: "Turn them on in the Settings app to get these alerts.") {
-                    Button("Open Settings") {
-                        if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
-                    }
-                    .buttonStyle(.plain)
-                    .textStyle(.callout)
-                    .foregroundStyle(XumColor.contentLink)
+                    openSettingsButton
                 }
                 .listRowBackground(Color.clear)
                 .listRowInsets(EdgeInsets())

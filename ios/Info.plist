@@ -22,6 +22,15 @@
 		<key>NSAllowsArbitraryLoads</key>
 		<true/>
 	</dict>
+	<!-- The background check for alerts (BackgroundCheck.swift). -->
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>fetch</string>
+	</array>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>com.coder.xum.ios.check</string>
+	</array>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_mux-api._tcp</string>

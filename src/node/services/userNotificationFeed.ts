@@ -1,9 +1,53 @@
 import { randomUUID } from "node:crypto";
+import type { FrontendWorkspaceMetadata } from "@/common/types/workspace";
+import type { BashSandboxApprovalEvent, StreamEndEvent } from "@/common/types/stream";
+import type { UserPreferences } from "@/common/config/schemas/userPreferences";
+import { log } from "@/node/services/log";
+import { isWorkspaceArchived } from "@/common/utils/archive";
+import { isSuccessfulToolResult } from "@/node/services/aiServiceEventGuards";
+import {
+  isAsyncAskUserQuestionOutput,
+  parseAskUserQuestionAnswerMetadata,
+} from "@/common/utils/tools/askUserQuestionSummary";
+import { getToolOutputUiOnly } from "@/common/utils/tools/toolOutputUiOnly";
 import type {
   UserNotificationItem,
   UserNotificationKind,
   UserNotificationPoll,
 } from "@/common/orpc/schemas/userNotifications";
+
+const PLAN_READY = "Plan ready to review";
+
+/** What a finished turn tells the user, or null for compaction: context upkeep that neither
+ * answers them nor replaces what the last turn said. */
+function describeTurnEnd(
+  event: StreamEndEvent
+): { kind: UserNotificationKind; body: string } | null {
+  const { agentId, mode } = event.metadata;
+  if (agentId === "compact" || mode === "compact") return null;
+  if (event.parts.some(isFinishedPlan)) return { kind: "needs_you", body: PLAN_READY };
+  return { kind: "finished", body: finalText(event.parts) || "Response complete" };
+}
+
+type TurnPart = StreamEndEvent["parts"][number];
+
+function isFinishedPlan(part: TurnPart): boolean {
+  return (
+    part.type === "dynamic-tool" &&
+    part.toolName === "propose_plan" &&
+    part.state === "output-available" &&
+    isSuccessfulToolResult(part.output)
+  );
+}
+
+/** The text after the turn's last tool call. */
+function finalText(parts: TurnPart[]): string {
+  return parts
+    .slice(parts.findLastIndex((part) => part.type !== "text") + 1)
+    .map((part) => (part.type === "text" ? part.text : ""))
+    .join("")
+    .trim();
+}
 
 /** Newest first; a client away for long needs the latest news, not a backlog. */
 export const MAX_USER_NOTIFICATIONS = 20;
@@ -29,6 +73,21 @@ export interface NotifiableWorkspace {
   title: string;
   /** Notify on all responses is on (userPreferences.notifications). */
   notifyOnResponse: boolean;
+}
+
+/** A side chat is part of its main chat's flow (App.tsx), and an archived chat is put away. */
+export function notifiableWorkspace(
+  metadata: FrontendWorkspaceMetadata,
+  preferences: UserPreferences | undefined
+): NotifiableWorkspace | null {
+  if (
+    metadata.sideChatParentWorkspaceId != null ||
+    isWorkspaceArchived(metadata.archivedAt, metadata.unarchivedAt)
+  ) {
+    return null;
+  }
+  const notify = preferences?.notifications?.notifyOnResponseByWorkspace?.[metadata.id];
+  return { title: metadata.title ?? metadata.name, notifyOnResponse: notify === true };
 }
 
 /**
@@ -75,6 +134,36 @@ export class UserNotificationFeed {
     this.entries(workspaceId).turn = this.entry(kind, body);
   }
 
+  streamEnded(event: StreamEndEvent): void {
+    // Runs inside the turn's own stream-end listeners: a malformed event must not stop them.
+    try {
+      const end = describeTurnEnd(event);
+      if (end) this.turnEnded(event.workspaceId, end.kind, end.body);
+    } catch (error) {
+      log.error("Failed to note a turn's end for notifications", { error });
+    }
+  }
+
+  sandboxApproval(event: BashSandboxApprovalEvent): void {
+    if (!event.pending) return this.answered(event.workspaceId, event.toolCallId);
+    const command = event.script.trim().split("\n")[0];
+    this.asked(event.workspaceId, event.toolCallId, `Approve: ${command}`);
+  }
+
+  /** A finished tool call, made directly or through `xum tool`: notes a non-blocking question. */
+  toolEnded(workspaceId: string, toolCallId: string, toolName: string, result: unknown): void {
+    if (toolName !== "ask_user_question" || !isAsyncAskUserQuestionOutput(result)) return;
+    const question = getToolOutputUiOnly(result)?.ask_user_question?.questions[0]?.question;
+    this.asked(workspaceId, toolCallId, question ?? "Waiting on you");
+  }
+
+  /** The user's message carries answers to non-blocking questions. */
+  answersSent(workspaceId: string, muxMetadata: unknown): void {
+    for (const { toolCallId } of parseAskUserQuestionAnswerMetadata(muxMetadata) ?? []) {
+      this.answered(workspaceId, toolCallId);
+    }
+  }
+
   asked(workspaceId: string, toolCallId: string, body: string): void {
     this.ask(workspaceId, toolCallId, body, false);
   }
@@ -119,31 +208,35 @@ export class UserNotificationFeed {
   ): Promise<UserNotificationPoll> {
     const cursor = `${this.epoch}:${this.seq}`;
     if (input.after == null) return { cursor, items: [] };
-    const after = this.seqOf(input.after);
 
+    const items: UserNotificationItem[] = [];
+    for (const { workspaceId, entries } of this.newsAfter(this.seqOf(input.after), input.kinds)) {
+      if (items.length === MAX_USER_NOTIFICATIONS) break;
+      const workspace = await lookup(workspaceId);
+      const entry = entries.find((e) => e.kind !== "finished" || workspace?.notifyOnResponse);
+      if (!workspace || !entry) continue;
+      const { kind, body, at } = entry;
+      items.push({ workspaceId, kind, title: workspace.title, body, at });
+    }
+    return { cursor, items };
+  }
+
+  /** Workspaces with news after `after`, newest first, each with its candidates in order. */
+  private newsAfter(
+    after: number,
+    kinds: readonly UserNotificationKind[]
+  ): Array<{ workspaceId: string; entries: FeedEntry[] }> {
     const news: Array<{ workspaceId: string; entries: FeedEntry[] }> = [];
     for (const [workspaceId, { asks, turn }] of this.workspaces) {
       // A new question comes before the end of its own turn, which says less. One the client
       // already knows does not silence later turns.
       const entries = [[...asks.values()].at(-1), turn].filter(
         (entry): entry is FeedEntry =>
-          entry != null && entry.seq > after && input.kinds.includes(entry.kind)
+          entry != null && entry.seq > after && kinds.includes(entry.kind)
       );
       if (entries.length > 0) news.push({ workspaceId, entries });
     }
-    news.sort((a, b) => b.entries[0].seq - a.entries[0].seq);
-
-    const items: UserNotificationItem[] = [];
-    for (const { workspaceId, entries } of news) {
-      if (items.length === MAX_USER_NOTIFICATIONS) break;
-      const workspace = await lookup(workspaceId);
-      if (!workspace) continue;
-      const entry = entries.find((e) => e.kind !== "finished" || workspace.notifyOnResponse);
-      if (!entry) continue;
-      const { kind, body, at } = entry;
-      items.push({ workspaceId, kind, title: workspace.title, body, at });
-    }
-    return { cursor, items };
+    return news.sort((a, b) => b.entries[0].seq - a.entries[0].seq);
   }
 
   /** Another epoch, or a cursor this server never made, counts from the start. */
