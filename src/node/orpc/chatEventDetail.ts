@@ -137,7 +137,9 @@ type StreamEnd = Extract<OnChatEvent, { type: "stream-end" }>;
 function rowAtDetail(row: RowEvent, detail: ChatEventDetail): RowEvent {
   if (detail === "trimmed") return { ...row, parts: row.parts.map(trimPart) };
   const metadata = waitsMetadata(row.metadata) as RowEvent["metadata"];
-  return { type: row.type, id: row.id, role: row.role, parts: waitsParts(row.parts), metadata };
+  // Only a reply's text is read, for the alert that announces it.
+  const parts = row.role === "assistant" ? waitsParts(row.parts) : [];
+  return { type: row.type, id: row.id, role: row.role, parts, metadata };
 }
 
 function streamEndAtDetail(event: StreamEnd, detail: ChatEventDetail): StreamEnd {

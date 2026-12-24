@@ -2494,6 +2494,15 @@ export const router = (authToken?: string) => {
           .input(schemas.workspace.history.getPart.input)
           .output(schemas.workspace.history.getPart.output)
           .handler(({ context, input }) => readChatPart(context, input)),
+        editFence: t
+          .input(schemas.workspace.history.editFence.input)
+          .output(schemas.workspace.history.editFence.output)
+          .handler(({ context, input }) =>
+            context.historyService.readHistoryEditPrecondition(
+              input.workspaceId,
+              input.editMessageId
+            )
+          ),
         // The static first view's read: bounded and cheap, no replay (see workspaceViewTail.ts).
         tail: t
           .input(schemas.workspace.history.tail.input)

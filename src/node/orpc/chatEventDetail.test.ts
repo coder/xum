@@ -11,6 +11,7 @@ import {
   type AgentSessionHarness,
 } from "@/node/services/agentSession.testHarness";
 import type { ActiveStreamInfo } from "@/node/services/turnEngine/types";
+import { buildHistoryEditPrecondition } from "@/common/utils/history/editTruncation";
 import { TRIM_ABOVE_CHARS } from "./chatEventDetail";
 import { orpcContextFromDoubles } from "./orpcContextDoubles.testHarness";
 import { router } from "./router";
@@ -162,6 +163,19 @@ describe("chat event detail", () => {
     expect(await get("a1", { toolCallId: "bash-1" })).toEqual(live);
   });
 
+  test("editFence is the evidence a client with whole rows computes", async () => {
+    const client = await createClient();
+    const whole = rowsOf(await replay(await client.workspace.onChat({ workspaceId })));
+    const fence = await client.workspace.history.editFence({ workspaceId, editMessageId: "u1" });
+    expect<unknown>(fence).toEqual({
+      success: true,
+      data: buildHistoryEditPrecondition(whole as unknown as MuxMessage[], "u1"),
+    });
+    expect(
+      await client.workspace.history.editFence({ workspaceId, editMessageId: "gone" })
+    ).toEqual({ success: true, data: null });
+  });
+
   test("readWaits answers for each known chat with what it waits for, then ends", async () => {
     const client = await createClient();
     const replays = [];
@@ -174,7 +188,8 @@ describe("chat event detail", () => {
     const [{ events }] = replays;
     expect(events.at(-1)).toMatchObject({ type: "caught-up", historyReplayStatus: "complete" });
     expect(JSON.stringify(events).length).toBeLessThan(TRIM_ABOVE_CHARS);
-    const reply = rowsOf(events)[1];
+    const [prompt, reply] = rowsOf(events);
+    expect(prompt).toMatchObject({ role: "user", parts: [] });
     // The alert's text and the open question.
     expect(reply.parts).toMatchObject([
       { type: "text", text: "Done." },

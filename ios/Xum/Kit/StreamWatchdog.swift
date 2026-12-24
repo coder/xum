@@ -89,6 +89,12 @@ final class WatchedStream {
         return events
     }
 
+    /// Bytes arrived for the current attempt, though maybe no whole event yet.
+    var progress: @Sendable () -> Void {
+        let liveness = liveness, now = clock.now
+        return { liveness.record(nil, at: now()) }
+    }
+
     /// The attempt is over: nothing to end until the next `attach`.
     func detach() { current = nil }
 
@@ -120,7 +126,7 @@ final class WatchedStream {
 nonisolated private final class Liveness: Sendable {
     private let state = Mutex((last: Date.distantPast, heartbeats: false))
 
-    /// `nil` marks a new attempt. Only a stream that has carried a heartbeat counts its silence
+    /// `nil` marks a new attempt, or bytes of an event that is not complete yet. Only a stream that has carried a heartbeat counts its silence
     /// (a server that sends none would otherwise be reconnected every `StreamWatchdog.timeout`).
     func record(_ ev: JSONValue?, at date: Date) {
         let beat = ev?["type"]?.string == "heartbeat"

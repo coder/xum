@@ -217,6 +217,7 @@ final class ComposerDraft {
         let first = !loaded
         loaded = true
         pendingSends = (v["pendingSends"]?.array ?? []).compactMap(Self.pendingSend)
+        if let list = v["attachments"]?.array { storedAttachmentIds = Set(list.compactMap { $0["id"]?.string }) }
         let remote = v["text"]?.string ?? ""
         if !dirty {
             text = remote
@@ -274,7 +275,13 @@ final class ComposerDraft {
             return
         }
         let keys = list.map(DraftAttachment.metadataKey)
-        if attachments.map(\.metadataKey) == keys { return payloadsLoaded() }
+        // Every listed payload is here already, as after a send that settled: nothing to download.
+        let held = Dictionary(attachments.map { ($0.metadataKey, $0) }) { first, _ in first }
+        let known = keys.compactMap { held[$0] }
+        if known.count == keys.count {
+            if known.map(\.id) != attachments.map(\.id) { attachments = known }
+            return payloadsLoaded()
+        }
         payloadsPending = true
         // Meanwhile show the loaded ones the server still lists.
         let ids = Set(list.compactMap { $0["id"]?.string })
@@ -636,14 +643,14 @@ final class ComposerDraft {
             "scope": scope,
             "pendingSend": ["sendId": .string(sendId), "receiverId": .string(receiver), "text": .string(sentText),
                             "attachmentIds": .array(pending.attachmentIds.map { .string($0) }), "request": pending.request],
-            "attachments": .array(sent.map(\.json)),
             "text": .string(visible),
             "basisSends": basisSends,
         ]
         if typedAfter { body["localTake"] = ["kind": "typed-after"] }
         if edited { body["localTake"] = ["kind": "edited"] }
         do {
-            let v = try await call("drafts/beginSend", .object(body))
+            let v = try await beginSend(body, sent)
+            if v["takesDraftFileParts"]?.bool == true { draftFileReceivers.insert(receiver) }
             if edit == taken { savedEdit = taken }
             applyReply(v)
             self.taken.subtract(pending.attachmentIds)
@@ -667,6 +674,30 @@ final class ComposerDraft {
         unconfirmed[sendId] = receiver
         Task { [weak self] in await self?.issue(pending) }
         return sendId
+    }
+
+    /// Attachments the backend's draft holds, by its last answer. Picking a file uploads it, so a
+    /// send names it instead of uploading it again.
+    @ObservationIgnored private var storedAttachmentIds: Set<String> = []
+    /// Backends that take a send's files from the draft (`draftFileParts`).
+    @ObservationIgnored private var draftFileReceivers: Set<String> = []
+
+    /// `drafts/beginSend` with the payloads the backend lacks.
+    private func beginSend(_ body: [String: JSONValue], _ sent: [DraftAttachment]) async throws -> JSONValue {
+        func request(_ attachments: [DraftAttachment]) -> JSONValue {
+            .object(body.merging(["attachments": .array(attachments.map(\.json))]) { $1 })
+        }
+        if !sent.isEmpty {
+            // An upload under way may be these very files.
+            await writing?.value
+        }
+        let missing = sent.filter { !storedAttachmentIds.contains($0.id) }
+        do {
+            return try await call("drafts/beginSend", request(missing))
+        } catch APIError.http where missing.count < sent.count {
+            // Another client can have removed a stored file meanwhile.
+            return try await call("drafts/beginSend", request(sent))
+        }
     }
 
     private func issue(_ send: PendingSend) async {
@@ -731,7 +762,10 @@ final class ComposerDraft {
                 applyView(v)
             }
             let parts = send.attachmentIds.compactMap { id in attachments.first { $0.id == id }?.filePart }
-            if !parts.isEmpty { options["fileParts"] = .array(parts.map(\.json)) }
+            if !parts.isEmpty {
+                if draftFileReceivers.contains(send.receiverId) { options["draftFileParts"] = true }
+                else { options["fileParts"] = .array(parts.map(\.json)) }
+            }
         }
         return ["workspaceId": .string(workspaceId), "message": send.request["message"] ?? .string(send.text), "options": .object(options)]
     }

@@ -204,6 +204,40 @@ struct ImageThumbnail: View {
     }
 }
 
+extension EnvironmentValues {
+    /// Loads the attachments of the tool calls whose payloads the transcript came without.
+    @Entry var trimmedToolStore: ChatStore?
+}
+
+/// Stands where an image goes until its bytes, which the transcript came without, are here. It
+/// loads once it is on screen; a tap tries again after a failure.
+struct TrimmedPartLoader: View {
+    var size: CGFloat
+    let load: @MainActor () async -> Bool
+
+    @State private var attempt = 0
+    @State private var failed = false
+
+    var body: some View {
+        Button { attempt += 1 } label: {
+            ZStack {
+                XumColor.surfaceTertiary
+                if failed { Image(systemName: "arrow.clockwise").foregroundStyle(XumColor.contentSecondary) } else { ProgressView() }
+            }
+            .frame(width: size, height: size)
+            .clipShape(RoundedRectangle(cornerRadius: XumMetrics.tileRadius))
+        }
+        .buttonStyle(.plain)
+        .disabled(!failed)
+        .accessibilityLabel(failed ? "Attachment not loaded. Try again" : "Loading attachment")
+        .task(id: attempt) {
+            failed = false
+            let loaded = await load()
+            if !Task.isCancelled { failed = !loaded }
+        }
+    }
+}
+
 /// Image file parts in a row; tapping one opens it full screen.
 struct ImageThumbnailRow: View {
     let parts: [FilePart]

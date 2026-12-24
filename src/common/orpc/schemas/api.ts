@@ -95,6 +95,7 @@ import {
   CompletedMessagePartSchema,
   HeartbeatEventSchema,
   ChatEventDetailSchema,
+  HistoryEditPreconditionSchema,
   OnChatModeSchema,
   SendMessageOptionsSchema,
   AcpPromptCorrelationSchema,
@@ -2541,6 +2542,14 @@ export const workspace = {
         ]),
       }),
       output: z.unknown(),
+    },
+    /**
+     * `historyEditPrecondition` for an edit of this message as history stands now, for a client
+     * whose rows were trimmed and cannot be hashed. The client checks that it holds the same rows.
+     */
+    editFence: {
+      input: z.object({ workspaceId: z.string(), editMessageId: z.string() }),
+      output: ResultSchema(HistoryEditPreconditionSchema.nullable(), z.string()),
     },
     /** The static first view's newest rows (T3 #5971): fixed server caps, null = no view. */
     tail: {

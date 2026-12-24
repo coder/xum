@@ -5940,6 +5940,34 @@ export class HistoryService {
   }
 
   /**
+   * The content evidence of an edit of `editMessageId` as history stands now, for a client whose
+   * rows came without their large payloads and which so cannot hash them. Null when the message
+   * cannot be fenced (gone, or nothing committed from it on).
+   */
+  async readHistoryEditPrecondition(
+    workspaceId: string,
+    editMessageId: string
+  ): Promise<Result<HistoryEditPrecondition | null>> {
+    return this.withRecoveredHistoryResultLock(
+      workspaceId,
+      "Failed to read history edit precondition",
+      async () => {
+        const { messages: active } = await this.readHistoryForRewrite(
+          this.getChatHistoryPath(workspaceId)
+        );
+        if (active.some((message) => message.id === editMessageId)) {
+          return Ok(buildHistoryEditPrecondition(toWireProjection(active), editMessageId) ?? null);
+        }
+        const { messages: archived } = await this.readHistoryForRewrite(
+          this.getChatArchivePath(workspaceId)
+        );
+        const rows = toWireProjection([...archived, ...active]);
+        return Ok(buildHistoryEditPrecondition(rows, editMessageId) ?? null);
+      }
+    );
+  }
+
+  /**
    * Truncate history after a specific message ID.
    *
    * By default this removes the target message and all subsequent messages. Callers can retain the
