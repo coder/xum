@@ -14,10 +14,19 @@ Public work (issues/PRs/commits) must use 🤖 in the title and include this foo
 
 _Generated with `xum` • Model: `<modelString>` • Thinking: `<thinkingLevel>` • Cost: `$<costs>`_
 
-<!-- mux-attribution: model=<modelString> thinking=<thinkingLevel> costs=<costs> -->
+<!-- mux-attribution: model=<modelString> thinking=<thinkingLevel> costs=<costs> work=<work> -->
 ```
 
-Always check `$XUM_MODEL_STRING`, `$XUM_THINKING_LEVEL`, and `$XUM_COSTS_USD` via bash before creating or updating PRs—include them in the footer if set.
+Always check `$XUM_MODEL_STRING` and `$XUM_THINKING_LEVEL` via bash before creating or updating PRs, and include them in the footer if set.
+
+`bun scripts/pr_cost.ts` prints the values for `costs=` and `work=`. Never use `$XUM_COSTS_USD`: it is the session's lifetime total, so in a long chat every PR would claim the cost of all earlier ones.
+
+- **New PR**: run it on the PR branch without arguments. It counts from the turn that created the branch. If the work started in an earlier turn, or the branch is older than the work, pass the start time instead (`xum tool session_history --scope project --action search --query <text>` shows each message's `ts`).
+- **Update**: pass the `work=` value from the PR body, so the cost covers all work on the PR. If the last span is this chat's and it did nothing else since, first drop that span's `..<end>`: it then runs to now. After other work, or in another chat, append `,<time the work on this PR resumed>`, or `,now` when that is the current turn.
+- A comment without `work=` holds a session total: discard its number and start as for a new PR. If another chat did that work, add its span, or treat the cost as unknown.
+- Sub-agents count automatically. For a workspace that `xum run` started for this PR, append `,<workspace ID>@<start>`.
+- A turn counts in full. If a counted turn also worked on another PR, write `$<costs> (shared with #<number>)`.
+- When the script fails or the cost is unknown, write `Cost: unknown` and `costs=unknown`, and keep an existing `work=`.
 
 Scheduled automation (non-AI) commits and PRs from GitHub Actions workflows use this footer instead, since model/thinking/cost do not apply:
 
