@@ -15,6 +15,11 @@ extension View {
 }
 
 extension EnvironmentValues {
+    /// The system shows this view's toolbar items in the Duo's vertical bar.
+    var hasVerticalToolbar: Bool {
+        if #available(iOS 27.1, *) { toolbarVerticalEdge != nil } else { false }
+    }
+
     /// How wide the top bar over this view is for its items: from the view's leading edge to
     /// its trailing edge or to the system's status items, whichever comes first. `nil` until
     /// measured.
