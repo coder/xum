@@ -191,6 +191,23 @@ struct SlowLinkTests {
         #expect(asked.count == 1 && asked.first?["parts"] == [["index": 1], ["index": 2]])
         #expect(s.messages[0].files.map(\.url) == ["data:image/png;base64,AAAA", "data:image/png;base64,BBBB"])
 
+        // On screen each image loads on its own, all in the same moment: still one request.
+        s.receive(["type": "delete", "historySequences": [0]])
+        s.receive(message)
+        let shown = s.messages[0].files
+        let loads = shown.map { file in Task { await s.loadWhole([file], of: "u0") } }
+        for load in loads { #expect(await load.value) }
+        #expect(server.bodies("workspace/history/getParts").count == 2)
+        #expect(s.messages[0].files.map(\.url) == ["data:image/png;base64,AAAA", "data:image/png;base64,BBBB"])
+        // A part that is gone fails only the view that asked for it.
+        s.receive(["type": "delete", "historySequences": [0]])
+        s.receive(message)
+        server.answers["workspace/history/getParts"] = [["type": "file", "url": "data:image/png;base64,AAAA"], .null]
+        let kept = Task { await s.loadWhole([shown[0]], of: "u0") }, gone = Task { await s.loadWhole([shown[1]], of: "u0") }
+        #expect(await kept.value)
+        #expect(await gone.value == false)
+        server.answers["workspace/history/getParts"] = [["type": "file", "url": "data:image/png;base64,AAAA"], ["type": "file", "url": "data:image/png;base64,BBBB"]]
+
         // Deleted, or gone from a later replay: the bytes are not kept for a message like it.
         s.receive(["type": "delete", "historySequences": [0]])
         s.receive(message)

@@ -1442,11 +1442,26 @@ final class ChatStore: ChatReplay {
 
     // MARK: - Trimmed parts
 
+    /// Parts of one message that views asked for at the same moment, as when it comes on screen
+    /// with several images: they share one request.
+    private struct PartBatch { var parts: [JSONValue]; var reply: Task<[JSONValue]?, Never> }
+    @ObservationIgnored private var partBatches: [String: PartBatch] = [:]
+
     /// The whole parts of one message, in the order asked; nil when they could not be read.
     private func wholeParts(_ messageId: String, _ parts: [JSONValue]) async -> [JSONValue]? {
-        let reply = try? await call("workspace/history/getParts", ["workspaceId": .string(workspaceId), "messageId": .string(messageId), "parts": .array(parts)])
-        guard let whole = reply?.array, whole.count == parts.count, whole.allSatisfy({ $0.object != nil }) else { return nil }
-        return whole
+        // The request starts in a later main actor job than the views' tasks that are queued now.
+        var batch = partBatches[messageId] ?? PartBatch(parts: [], reply: Task { [weak self] in await self?.sendPartBatch(messageId) })
+        let first = batch.parts.count
+        batch.parts += parts
+        partBatches[messageId] = batch
+        guard let whole = await batch.reply.value?.dropFirst(first).prefix(parts.count),
+              whole.count == parts.count, whole.allSatisfy({ $0.object != nil }) else { return nil }
+        return Array(whole)
+    }
+
+    private func sendPartBatch(_ messageId: String) async -> [JSONValue]? {
+        guard let parts = partBatches.removeValue(forKey: messageId)?.parts else { return nil }
+        return try? await call("workspace/history/getParts", ["workspaceId": .string(workspaceId), "messageId": .string(messageId), "parts": .array(parts)]).array
     }
 
     /// Fetches a call's payloads; false when they could not be read.
