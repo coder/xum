@@ -48,6 +48,12 @@ import type { CoderWorkspaceArchiveBehavior } from "@/common/config/coderArchive
 import { DEFAULT_CODER_ARCHIVE_BEHAVIOR } from "@/common/config/coderArchiveBehavior";
 import type { WorktreeArchiveSnapshot } from "@/common/schemas/project";
 import { isWorkspaceArchived } from "@/common/utils/archive";
+import type {
+  UserNotificationKind,
+  UserNotificationPoll,
+} from "@/common/orpc/schemas/userNotifications";
+import { UserNotificationFeed } from "@/node/services/userNotificationFeed";
+import { getToolOutputUiOnly } from "@/common/utils/tools/toolOutputUiOnly";
 import {
   comparePinnedOrder,
   isWorkspacePinned,
@@ -624,7 +630,11 @@ import {
 } from "@/node/services/subagentTranscriptArtifacts";
 import { getErrorMessage } from "@/common/utils/errors";
 import { readBridgeCalls } from "@/node/services/xumToolBridge/bridgeCallLog";
-import type { BridgeCallRecord } from "@/common/types/stream";
+import type {
+  BashSandboxApprovalEvent,
+  BridgeCallRecord,
+  StreamEndEvent,
+} from "@/common/types/stream";
 import type { PlanReviewError } from "@/common/types/errors";
 import type { PlanReviewState } from "@/common/utils/planReview/planReviewState";
 import {
@@ -3086,6 +3096,8 @@ export class WorkspaceService
   // can tag the stream, letting the frontend suppress notifications for maintenance work.
   private readonly idleCompactingWorkspaces = new Set<string>();
 
+  private readonly userNotifications = new UserNotificationFeed(() => nodeClock.nowMs());
+
   // Reports the terminal outcome of an idle compaction (success or failure, including
   // mid-stream failures like model_not_found) back to IdleCompactionService so it can
   // stop re-attempting a persistently failing workspace. Wired in ServiceContainer.
@@ -4967,6 +4979,7 @@ export class WorkspaceService
           this.compactionStreamGenerations.set(data.workspaceId, generation);
         } else {
           this.compactionStreamGenerations.delete(data.workspaceId);
+          this.userNotifications.turnStarted(data.workspaceId);
         }
         // These metadata writes stay unawaited (EventEmitter does not await listeners) but go
         // through the cleanup tracker so the shutdown join waits for them (#5055). The tracker
@@ -4983,6 +4996,7 @@ export class WorkspaceService
 
     this.aiService.on("stream-end", (data: unknown) => {
       if (isStreamEndEvent(data)) {
+        this.recordTurnEnd(data);
         void this.trackWorkspaceCleanup(() => this.handleStreamCompletion(data.workspaceId));
         this.scheduleBashMonitorWakeReconcile(data.workspaceId);
       }
@@ -5009,6 +5023,8 @@ export class WorkspaceService
             success: false,
             modelNotFound: data.errorType === "model_not_found",
           });
+        } else {
+          this.userNotifications.turnEnded(data.workspaceId, "failed", data.error);
         }
         void this.trackWorkspaceCleanup(() => this.stopStreamingStatus(data.workspaceId));
         this.scheduleBashMonitorWakeReconcile(data.workspaceId);
@@ -5041,9 +5057,91 @@ export class WorkspaceService
       ) {
         this.todosWritten(data.workspaceId);
       }
+      this.recordAsyncQuestion(data.workspaceId, data.toolCallId, data.toolName, data.result);
     });
 
     this.aiService.on("bridge-call", (data: unknown) => this.bridgeCallEnded(data));
+
+    this.aiService.on("bash-sandbox-approval", (data: BashSandboxApprovalEvent) => {
+      if (data.pending) {
+        const command = data.script.trim().split("\n")[0];
+        this.userNotifications.asked(data.workspaceId, data.toolCallId, `Approve: ${command}`);
+      } else {
+        this.userNotifications.answered(data.workspaceId, data.toolCallId);
+      }
+    });
+
+    this.on("history-reset", ({ workspaceId }) =>
+      this.userNotifications.contextDropped(workspaceId)
+    );
+  }
+
+  private recordTurnEnd(event: StreamEndEvent): void {
+    // Compaction is context upkeep: it neither answers the user nor replaces what the last turn said.
+    if (event.metadata.agentId === "compact" || event.metadata.mode === "compact") return;
+    const plan = event.parts.findLast(
+      (part) => part.type === "dynamic-tool" && part.toolName === "propose_plan"
+    );
+    if (
+      plan?.type === "dynamic-tool" &&
+      plan.state === "output-available" &&
+      isSuccessfulToolResult(plan.output)
+    ) {
+      this.userNotifications.turnEnded(event.workspaceId, "needs_you", "Plan ready to review");
+      return;
+    }
+    const lastOther = event.parts.findLastIndex((part) => part.type !== "text");
+    const finalText = event.parts
+      .slice(lastOther + 1)
+      .map((part) => (part.type === "text" ? part.text : ""))
+      .join("");
+    this.userNotifications.turnEnded(
+      event.workspaceId,
+      "finished",
+      finalText.trim() || "Response complete"
+    );
+  }
+
+  /** A question that waits for a chat message, asked directly or through `xum tool`. */
+  private recordAsyncQuestion(
+    workspaceId: string,
+    toolCallId: string,
+    toolName: string,
+    result: unknown
+  ): void {
+    if (toolName !== "ask_user_question" || !isAsyncAskUserQuestionOutput(result)) return;
+    const question = getToolOutputUiOnly(result)?.ask_user_question?.questions[0]?.question;
+    this.userNotifications.asked(workspaceId, toolCallId, question ?? "Waiting on you");
+  }
+
+  /** What the user should hear about since `after`, by their notification settings. */
+  async pollUserNotifications(input: {
+    after?: string | null;
+    kinds: UserNotificationKind[];
+  }): Promise<UserNotificationPoll> {
+    return this.userNotifications.poll(input, async (workspaceId) => {
+      const metadata = await this.config.getWorkspaceMetadataById(workspaceId, {
+        probeCheckouts: false,
+      });
+      if (!metadata) {
+        this.userNotifications.forget(workspaceId);
+        return null;
+      }
+      // A side chat is part of its main chat's flow, as in App.tsx.
+      if (
+        metadata.sideChatParentWorkspaceId != null ||
+        isWorkspaceArchived(metadata.archivedAt, metadata.unarchivedAt) ||
+        !this.shouldExposeWorkspaceMetadata(metadata)
+      ) {
+        return null;
+      }
+      const { userPreferences } = this.config.loadConfigOrDefault();
+      return {
+        title: metadata.title ?? metadata.name,
+        notifyOnResponse:
+          userPreferences?.notifications?.notifyOnResponseByWorkspace?.[workspaceId] === true,
+      };
+    });
   }
 
   /**
@@ -5054,6 +5152,10 @@ export class WorkspaceService
     if (!isBridgeCallEvent(data)) return;
     if (data.call.toolName === "todo_write" && data.call.result?.ok === true) {
       this.todosWritten(data.workspaceId);
+    }
+    if (data.call.result?.ok === true) {
+      const { callId, toolName, result } = data.call;
+      this.recordAsyncQuestion(data.workspaceId, callId, toolName, { ui_only: result.ui_only });
     }
   }
 
@@ -5184,6 +5286,11 @@ export class WorkspaceService
    * emitWorkspaceActivity reads the live question state, so overlapping calls agree.
    */
   public async emitPendingQuestionActivity(workspaceId: string): Promise<void> {
+    const pending = askUserQuestionManager.getLatestPending(workspaceId);
+    this.userNotifications.blockingQuestion(
+      workspaceId,
+      pending && { toolCallId: pending.toolCallId, body: pending.questions[0].question }
+    );
     try {
       this.emitWorkspaceActivity(
         workspaceId,
@@ -5889,6 +5996,7 @@ export class WorkspaceService
         this.forgetPromptCachePrefix(workspaceId);
       },
       onCompactionComplete: (metadata) => {
+        this.userNotifications.contextDropped(workspaceId);
         this.schedulePostCompactionMetadataRefresh(workspaceId);
         // Compaction marks a long session with accumulated learnings: harvest
         // the compacted epoch first, then let Dream sweep/merge the candidates.
@@ -17089,6 +17197,9 @@ export class WorkspaceService
       // launch's brief, whose row must prove the brief reached history).
       return this.sendMessageWithIds(workspaceId, message, optionsWithoutSendId, internal);
     }
+    for (const { toolCallId } of parseAskUserQuestionAnswerMetadata(options.muxMetadata) ?? []) {
+      this.userNotifications.answered(workspaceId.trim(), toolCallId);
+    }
     const digest = computeSendDigest({
       message: message.trim(),
       fileParts: options.fileParts,
@@ -20316,6 +20427,7 @@ export class WorkspaceService
       if (!appendResult.success) {
         return Err(`Failed to append summary message: ${appendResult.error}`);
       }
+      this.userNotifications.contextDropped(workspaceId);
 
       this.forgetPromptCachePrefix(workspaceId);
       this.sessions.get(workspaceId)?.clearUsageState();
