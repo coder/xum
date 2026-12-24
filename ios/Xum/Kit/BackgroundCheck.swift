@@ -80,7 +80,7 @@ final class BackgroundCheck {
     @objc private func leftTheApp() {
         schedule()
         guard isOn else { return }
-        let work = Task { await skipWhatTheAppShowed() }
+        let work = Task { await setStartingPoints() }
         let id = UIApplication.shared.beginBackgroundTask { work.cancel() }
         Task {
             await work.value
@@ -101,11 +101,16 @@ final class BackgroundCheck {
         if !Task.isCancelled { defaults.set(Date().timeIntervalSince1970, forKey: Self.lastCheckKey) }
     }
 
-    /// While the app was open its live alerts covered the current server: the next check starts
-    /// from here. The other servers were not watched, so theirs still count.
-    func skipWhatTheAppShowed() async {
-        guard let server = servers.current, !server.isDemo else { return }
-        await check(server, announce: false)
+    /// Where the next check starts, set as the app is left. Live alerts covered the current server
+    /// until now. The others were not watched: they keep their cursor. One without a cursor
+    /// gets its first now: a check without one only sets it, and would lose the news until then.
+    func setStartingPoints() async {
+        await withTaskGroup(of: Void.self) { group in
+            for server in servers.servers where !server.isDemo {
+                guard server.id == servers.currentID || defaults.string(forKey: Self.cursorKey(server.id)) == nil else { continue }
+                group.addTask { await self.check(server, announce: false) }
+            }
+        }
     }
 
     private func check(_ server: ServerRecord, announce: Bool) async {

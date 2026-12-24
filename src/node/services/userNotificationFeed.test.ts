@@ -71,6 +71,27 @@ describe("UserNotificationFeed", () => {
     expect((await feed.poll({ after: cursor, kinds: ALL }, named)).items).toEqual([]);
   });
 
+  test("a later question under a reused tool call id is news again", async () => {
+    const feed = new UserNotificationFeed(() => 0);
+    const start = await feed.poll({ kinds: ALL }, named);
+    feed.asked("a", "call_0", "First?");
+    feed.asked("a", "call_1", "Other?");
+    const first = await feed.poll({ after: start.cursor, kinds: ALL }, named);
+    feed.asked("a", "call_0", "Second?");
+    const second = await feed.poll({ after: first.cursor, kinds: ALL }, named);
+    expect(second.items.map((item) => item.body)).toEqual(["Second?"]);
+  });
+
+  test("a blocking question reported twice is news once", async () => {
+    const feed = new UserNotificationFeed(() => 0);
+    const start = await feed.poll({ kinds: ALL }, named);
+    feed.blockingQuestion("a", { toolCallId: "q", body: "Now?" });
+    const first = await feed.poll({ after: start.cursor, kinds: ALL }, named);
+    expect(first.items).toHaveLength(1);
+    feed.blockingQuestion("a", { toolCallId: "q", body: "Now?" });
+    expect((await feed.poll({ after: first.cursor, kinds: ALL }, named)).items).toEqual([]);
+  });
+
   test("sends the newest news when there is more than one reply holds", async () => {
     const feed = new UserNotificationFeed(() => 0);
     const { cursor } = await feed.poll({ kinds: ALL }, named);
@@ -182,6 +203,13 @@ describe("WorkspaceService.pollUserNotifications", () => {
     });
     endTurn("loud", [{ type: "text", text: "Summary" }], "compact");
     expect((await poll()).map((item) => item.body)).toEqual(["All done."]);
+  });
+
+  test("clearing a chat drops what its last turn said", async () => {
+    endTurn("loud", [{ type: "text", text: "All done." }]);
+    expect(await poll()).toHaveLength(1);
+    expect((await harness.service.truncateHistory("loud", 1)).success).toBe(true);
+    expect(await poll()).toEqual([]);
   });
 
   test("a finished plan needs the user, whatever the workspace's setting", async () => {

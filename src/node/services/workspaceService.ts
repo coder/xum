@@ -5066,9 +5066,7 @@ export class WorkspaceService
       this.userNotifications.sandboxApproval(data)
     );
 
-    this.on("history-reset", ({ workspaceId }) =>
-      this.userNotifications.contextDropped(workspaceId)
-    );
+    this.on("history-reset", ({ workspaceId }) => this.userNotifications.forget(workspaceId));
   }
 
   /** What the user should hear about since `after`, by their notification settings. */
@@ -5940,7 +5938,7 @@ export class WorkspaceService
         this.forgetPromptCachePrefix(workspaceId);
       },
       onCompactionComplete: (metadata) => {
-        this.userNotifications.contextDropped(workspaceId);
+        this.userNotifications.compacted(workspaceId);
         this.schedulePostCompactionMetadataRefresh(workspaceId);
         // Compaction marks a long session with accumulated learnings: harvest
         // the compacted epoch first, then let Dream sweep/merge the candidates.
@@ -20369,7 +20367,7 @@ export class WorkspaceService
       if (!appendResult.success) {
         return Err(`Failed to append summary message: ${appendResult.error}`);
       }
-      this.userNotifications.contextDropped(workspaceId);
+      this.userNotifications.forget(workspaceId);
 
       this.forgetPromptCachePrefix(workspaceId);
       this.sessions.get(workspaceId)?.clearUsageState();

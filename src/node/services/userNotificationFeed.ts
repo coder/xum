@@ -164,13 +164,16 @@ export class UserNotificationFeed {
     }
   }
 
+  /** A new question or approval. Providers may reuse a tool call id: the later one replaces the
+   * earlier, as in getAskUserQuestionOccurrences. */
   asked(workspaceId: string, toolCallId: string, body: string): void {
     this.ask(workspaceId, toolCallId, body, false);
   }
 
   private ask(workspaceId: string, id: string, body: string, blockingQuestion: boolean): void {
     const { asks } = this.entries(workspaceId);
-    if (asks.has(id)) return;
+    // Deleted first, so the newest ask is always the map's last.
+    asks.delete(id);
     asks.set(id, { ...this.entry("needs_you", body), blockingQuestion });
   }
 
@@ -183,17 +186,21 @@ export class UserNotificationFeed {
     workspaceId: string,
     question: { toolCallId: string; body: string } | null
   ): void {
-    for (const [id, ask] of this.workspaces.get(workspaceId)?.asks ?? []) {
-      if (ask.blockingQuestion && id !== question?.toolCallId) this.answered(workspaceId, id);
+    const { asks } = this.entries(workspaceId);
+    for (const [id, ask] of asks) {
+      if (ask.blockingQuestion && id !== question?.toolCallId) asks.delete(id);
     }
-    if (question) this.ask(workspaceId, question.toolCallId, question.body, true);
+    // Told of every change, so the question may be a known one that still waits.
+    if (question && asks.get(question.toolCallId)?.blockingQuestion !== true)
+      this.ask(workspaceId, question.toolCallId, question.body, true);
   }
 
-  /** The chat was cleared, reset or compacted: its earlier questions take no answer any more. */
-  contextDropped(workspaceId: string): void {
+  /** The chat was compacted: its earlier questions take no answer any more. */
+  compacted(workspaceId: string): void {
     this.workspaces.get(workspaceId)?.asks.clear();
   }
 
+  /** The chat was cleared, reset or removed: nothing it said is news any more. */
   forget(workspaceId: string): void {
     this.workspaces.delete(workspaceId);
   }

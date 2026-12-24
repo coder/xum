@@ -92,16 +92,19 @@ struct BackgroundCheckTests {
         #expect(rig.net.polls.count == 1)
     }
 
-    @Test func leavingTheAppSkipsWhatTheCurrentServerAlreadyShowed() async throws {
-        let rig = try Rig(["a.test", "b.test"])
-        rig.servers.currentID = rig.id("a.test")
+    @Test func leavingTheAppSetsWhereEachServersNextCheckStarts() async throws {
+        let rig = try Rig(["current.test", "known.test", "new.test"])
+        rig.servers.currentID = rig.id("current.test")
+        for host in ["current.test", "known.test"] { rig.defaults.set("e:1", forKey: BackgroundCheck.cursorKey(rig.id(host))) }
+        for host in ["current.test", "known.test", "new.test"] { rig.net.answer(host, 200, ["cursor": "e:5", "items": [item("w1")]]) }
         var posted = 0
         let check = BackgroundCheck(servers: rig.servers, defaults: rig.defaults) { _, _ in posted += 1 }
-        rig.net.answer("a.test", 200, ["cursor": "e:5", "items": [item("w1")]])
-        await check.skipWhatTheAppShowed()
+        await check.setStartingPoints()
         #expect(posted == 0)
-        #expect(rig.net.polls.map(\.host) == ["a.test"])
-        #expect(rig.defaults.string(forKey: BackgroundCheck.cursorKey(rig.id("a.test"))) == "e:5")
+        // Live alerts covered the current server; the known one's news still counts.
+        let cursors = ["current.test", "known.test", "new.test"].map { rig.defaults.string(forKey: BackgroundCheck.cursorKey(rig.id($0))) }
+        #expect(cursors == ["e:5", "e:1", "e:5"])
+        #expect(Set(rig.net.polls.map(\.host)) == ["current.test", "new.test"])
     }
 
     @Test func aServerOutOfReachIsAskedAtItsOtherAddress() async throws {
