@@ -737,6 +737,20 @@ class ChatReplay {
 @Observable
 final class ChatStore: ChatReplay {
     let workspaceId: String
+    let voice: VoiceAssistant
+    @ObservationIgnored private var spokenStream: String?
+
+    func toggleListening() {
+        // Tokens already received before the tap belong to the muted interval.
+        flushDeltas()
+        if voice.listening { voice.mute() } else { voice.listen() }
+    }
+
+    private func interruptSpeech() {
+        spokenStream = nil
+        if voice.listening { voice.interrupt() }
+    }
+
     /// Sends that start a turn, shown after `messages` from the tap until their rows arrive: on a
     /// slow link the row can come seconds after the composer clears.
     private(set) var sendingMessages: [ChatMessage] = []
@@ -772,6 +786,7 @@ final class ChatStore: ChatReplay {
     init(workspaceId: String, client: APIClient, call injected: RPCCall? = nil, clock: StreamClock = .live) {
         self.workspaceId = workspaceId
         self.client = client
+        voice = VoiceAssistant(client: client)
         self.clock = clock
         stream = WatchedStream(clock: clock)
         call = injected ?? client.call
@@ -907,6 +922,7 @@ final class ChatStore: ChatReplay {
     }
 
     func stop() {
+        voice.mute()
         task?.cancel()
         task = nil
         flushDeltas()
@@ -949,6 +965,7 @@ final class ChatStore: ChatReplay {
                 connectionError = error.localizedDescription
             }
             if Task.isCancelled { return }
+            interruptSpeech()
             stream.detach()
             reconnectAttempt += 1
             let delay = ReconnectBackoff.delay(attempt: reconnectAttempt)
@@ -976,6 +993,7 @@ final class ChatStore: ChatReplay {
     }
 
     override func beginReplay() {
+        interruptSpeech()
         super.beginReplay()
         // The replay sends them again.
         pendingDeltas = []
@@ -1066,6 +1084,7 @@ final class ChatStore: ChatReplay {
         case "stream-lifecycle":
             let phase = ev["phase"]?.string
             lifecyclePhase = phase
+            if phase == "interrupted" || phase == "failed" { interruptSpeech() }
             if phase == "preparing" || phase == "streaming" || caughtUp { startingSendArrived() }
             if phase != nil, phase != "preparing", !startingTurn { awaitingStart = false }
             if phase == "interrupted" || phase == "failed" || phase == "idle" { runtimeDetail = nil }
@@ -1077,6 +1096,15 @@ final class ChatStore: ChatReplay {
         case "stream-start":
             guard let id = ev["messageId"]?.string else { return }
             evidence.streamStarted(id: id, historySequence: ev["historySequence"])
+            let meta = ev["metadata"] ?? ev
+            let kind = meta["muxMetadata"]?["type"]?.string
+            let maintenance = ["context-budget-warning", "context-window-lead-in", "compaction-request"].contains(kind)
+            let hidden = SpecialMessage.isHidden(role: "assistant", meta: meta)
+            if !maintenance, !hidden, let index = position(of: id), rows[index].compaction == nil {
+                spokenStream = id
+            } else {
+                spokenStream = nil
+            }
             startingSendArrived()
             awaitingStart = false
             runtimeDetail = nil
@@ -1085,7 +1113,25 @@ final class ChatStore: ChatReplay {
             if let level = ev["thinkingLevel"]?.string.flatMap(ThinkingLevel.init(rawValue:)) {
                 streamThinking = (ev["model"]?.string, ev["agentId"]?.string, level)
             }
+        case "stream-delta":
+            if caughtUp, let spokenStream, spokenStream == ev["messageId"]?.string,
+               ev["replay"]?.bool != true, (ev["workspaceId"]?.string ?? workspaceId) == workspaceId,
+               let delta = ev["delta"]?.string {
+                voice.append(delta)
+            }
+        case "stream-rewind":
+            if voice.listening { voice.interrupt() }
+        case "tool-call-start":
+            if let spokenStream, spokenStream == ev["messageId"]?.string { voice.flush() }
         case "stream-end":
+            if let spokenStream, spokenStream == ev["messageId"]?.string {
+                if ev["metadata"]?["partial"]?.bool == true || ev["metadata"]?["error"]?.string != nil {
+                    voice.interrupt()
+                } else {
+                    voice.flush()
+                }
+                self.spokenStream = nil
+            }
             evidence.streamEnded(ev, aborted: false)
             autoRetry = nil
             draft.onSendEvent()
@@ -1115,6 +1161,7 @@ final class ChatStore: ChatReplay {
             // A released held input is no longer pending: its send resolves.
             draft.onSendEvent()
         case "stream-abort":
+            interruptSpeech()
             spawnRollback()
             lastAbortReason = ev["abortReason"]?.string ?? lastAbortReason
             evidence.streamEnded(ev, aborted: true)
@@ -1123,6 +1170,7 @@ final class ChatStore: ChatReplay {
             // The retries ended without another stream-end or stream-abort.
             spawnRollback()
         case "stream-error", "error":
+            interruptSpeech()
             if caughtUp { startingSendArrived() }
             if !startingTurn { awaitingStart = false }
         case "usage-delta":
@@ -1161,6 +1209,10 @@ final class ChatStore: ChatReplay {
             }
         }
         evidence.record(ev)
+        if caughtUp, ev["role"]?.string == "user", let id = ev["id"]?.string, position(of: id) == nil,
+           ev["metadata"]?["synthetic"]?.bool != true, !SpecialMessage.isHidden(role: "user", meta: ev["metadata"]) {
+            interruptSpeech()
+        }
         super.upsertPersisted(ev)
     }
 
@@ -1291,6 +1343,7 @@ final class ChatStore: ChatReplay {
 
     /// A send that starts a turn: "Starting…" from the tap until the server reports the turn.
     private func beginStartingTurn(sendId: String? = nil, at tap: Date? = nil) {
+        interruptSpeech()
         awaitingStart = true
         startingTurn = true
         startingSendId = sendId
@@ -1626,6 +1679,7 @@ final class ChatStore: ChatReplay {
         guard let q = queued, isStreaming, sendingQueuedNowId != q.id else { return }
         queuedActionError = nil
         sendingQueuedNowId = q.id
+        interruptSpeech()
         do {
             _ = try await call("workspace/interruptStream", ["workspaceId": .string(workspaceId), "options": ["sendQueuedImmediately": true]])
         } catch {
@@ -2121,6 +2175,7 @@ final class ChatStore: ChatReplay {
 
     /// Stop, as the web client's stopStream: fence the draft's re-sends first, then interrupt.
     func interrupt() async throws {
+        interruptSpeech()
         await draft.abortRetries()
         // A new chat's first message still on its way (no draft entry) is fenced the same way:
         // looked up first, so one that has not arrived is refused instead of starting after Stop.
@@ -2149,6 +2204,7 @@ final class ChatStore: ChatReplay {
 
     /// RetryBarrier's Stop while an automatic retry is armed: stopStream with disableAutoRetry.
     func stopRetrying() async {
+        interruptSpeech()
         retryError = nil
         await draft.abortRetries()
         do {

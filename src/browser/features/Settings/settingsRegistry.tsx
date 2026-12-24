@@ -760,6 +760,13 @@ export const SETTING_DEFINITIONS = {
     description: "When a model refuses to respond, retry the turn with other models in order.",
     keywords: ["refuses", "retry", "fallback chain"],
   },
+  "voice-assistant": {
+    section: "models",
+    label: "Voice assistant",
+    description: "Choose the OpenAI speech model and voice for spoken replies.",
+    keywords: ["listen", "audio", "tts", "text to speech"],
+    experiment: EXPERIMENT_IDS.VOICE_ASSISTANT,
+  },
   "auto-routing": {
     section: "models",
     label: "Auto routing tiers",

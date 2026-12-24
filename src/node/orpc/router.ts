@@ -2927,6 +2927,12 @@ export const router = (authToken?: string) => {
         .handler(({ context, signal }) => subscribeOpenSettings(context, signal)),
     },
     voice: {
+      speak: t
+        .input(schemas.voice.speak.input)
+        .output(schemas.voice.speak.output)
+        .handler(({ context, input, signal }) =>
+          context.voiceService.speak(input, context.experimentsService, signal)
+        ),
       transcribe: t
         .input(schemas.voice.transcribe.input)
         .output(schemas.voice.transcribe.output)

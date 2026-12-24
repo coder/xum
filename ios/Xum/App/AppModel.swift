@@ -115,6 +115,7 @@ final class AppModel {
     /// The chat on screen (set by ChatView): its alerts are not posted and its turns count as read.
     var visibleChatId: String? {
         didSet {
+            if let oldValue, oldValue != visibleChatId { chatStores[oldValue]?.voice.mute() }
             if let id = visibleChatId, id != oldValue, let serverID = servers.currentID {
                 servers.defaults.set(id, forKey: Self.lastWorkspaceKey(serverID))
             }

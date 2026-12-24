@@ -1209,6 +1209,58 @@ export function buildOnChatInput(
   return { input, legacyAutoRetryEnabled };
 }
 
+interface SpeechSink {
+  text(delta: string): void;
+  flush(): void;
+  interrupt(): void;
+}
+
+interface SpeechSubscription {
+  workspaceId: string;
+  sink: SpeechSink;
+  interruptedId?: string;
+}
+
+function interruptsSpeech(event: WorkspaceChatMessage): boolean {
+  if (isMuxMessage(event)) return event.role === "user" && !event.metadata?.synthetic;
+  if (isStreamLifecycle(event)) return event.phase === "interrupted" || event.phase === "failed";
+  return isStreamAbort(event) || isStreamError(event);
+}
+
+function speechPart(
+  event: WorkspaceChatMessage,
+  workspaceId: string,
+  messageId: string | undefined
+) {
+  if (
+    event.type !== "stream-delta" &&
+    event.type !== "tool-call-start" &&
+    event.type !== "stream-end" &&
+    event.type !== "stream-rewind"
+  )
+    return;
+  if (event.workspaceId !== workspaceId || event.messageId !== messageId) return;
+  return event;
+}
+
+function speakActivePart(
+  speech: SpeechSubscription,
+  event: WorkspaceChatMessage,
+  aggregator: StreamingMessageAggregator
+): void {
+  const part = speechPart(event, speech.workspaceId, aggregator.getActiveStreamMessageId());
+  if (
+    !part ||
+    part.messageId === speech.interruptedId ||
+    aggregator.isCompacting() ||
+    aggregator.hasInterruptingStream()
+  )
+    return;
+  if (part.type === "stream-rewind") speech.sink.interrupt();
+  else if (part.type === "stream-delta") speech.sink.text(part.delta);
+  else speech.sink.flush();
+}
+
 /**
  * External store for workspace aggregators and streaming state.
  *
@@ -1272,6 +1324,8 @@ export class WorkspaceStore {
 
   // Workspace selected in the UI (set from WorkspaceContext routing state).
   private activeWorkspaceId: string | null = null;
+  private speech?: SpeechSubscription;
+
   private toolCardsPreloadScheduled = false;
   // Split tabsets can show several side chats at once. Count their mounted owners so closing
   // one pane never unsubscribes another, without keeping hidden background chats subscribed.
@@ -2195,6 +2249,7 @@ export class WorkspaceStore {
     }
 
     const previousActiveId = this.activeWorkspaceId;
+    if (previousActiveId) this.interruptSpeech(previousActiveId, "turn");
     this.activeWorkspaceId = workspaceId;
     if (workspaceId) {
       // Chat-switch User Timing origin (#4504): every switch milestone is measured from here.
@@ -3833,12 +3888,43 @@ export class WorkspaceStore {
     this.settleTranscriptRefresh(workspaceId, { kind: "target-not-found" });
   }
 
+  subscribeToSpeech(workspaceId: string, sink: SpeechSink): () => void {
+    if (isSessionTapeReplayRenderer()) return () => undefined;
+    this.speech = { workspaceId, sink };
+    return () => {
+      if (this.speech?.sink === sink) this.speech = undefined;
+    };
+  }
+
+  private interruptSpeech(workspaceId: string, scope: "playback" | "turn"): void {
+    if (this.speech?.workspaceId !== workspaceId) return;
+    if (scope === "turn") {
+      this.speech.interruptedId = this.aggregators.get(workspaceId)?.getActiveStreamMessageId();
+    }
+    this.speech.sink.interrupt();
+  }
+
+  private forwardLiveSpeech(
+    workspaceId: string,
+    aggregator: StreamingMessageAggregator,
+    event: WorkspaceChatMessage,
+    caughtUp: boolean
+  ): void {
+    const speech = this.speech;
+    if (speech?.workspaceId !== workspaceId || this.activeWorkspaceId !== workspaceId || !caughtUp)
+      return;
+    if ("replay" in event && event.replay === true) return;
+    if (interruptsSpeech(event)) return this.interruptSpeech(workspaceId, "turn");
+    speakActivePart(speech, event, aggregator);
+  }
+
   /**
    * Mark the current active stream as "interrupting" (transient state).
    * Call this before invoking interruptStream so the UI shows "interrupting..."
    * immediately, avoiding a visual flash when the backend confirmation arrives.
    */
   setInterrupting(workspaceId: string): void {
+    this.interruptSpeech(workspaceId, "turn");
     const aggregator = this.aggregators.get(workspaceId);
     if (aggregator) {
       aggregator.setInterrupting();
@@ -5094,6 +5180,7 @@ export class WorkspaceStore {
       this.currentOnChatAttempts.delete(workspaceId);
     }
     if (!this.isWorkspaceRegistered(workspaceId)) return;
+    this.interruptSpeech(workspaceId, "playback");
     this.clearReplayBuffers(workspaceId);
     // An attempt that ended without caught-up (transport error, stall watchdog) opens
     // the replay gate anyway, so deferred git/PR probes cannot wait forever on retries.
@@ -5919,6 +6006,9 @@ export class WorkspaceStore {
       }
       return;
     }
+
+    // Buffered events also pass through processStreamEvent. Only this path is live.
+    this.forwardLiveSpeech(workspaceId, aggregator, data, transient.caughtUp);
 
     // Process event immediately (already caught up or not a stream event)
     this.processStreamEvent(workspaceId, aggregator, data);

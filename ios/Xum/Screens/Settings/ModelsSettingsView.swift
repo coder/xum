@@ -11,6 +11,27 @@ extension View {
     }
 }
 
+private struct VoiceSettingsSection: View {
+    @AppStorage(SpeechModel.key) private var model = SpeechModel.mini
+    @AppStorage(SpeechVoice.key) private var voice = SpeechVoice.alloy
+
+    var body: some View {
+        Section {
+            Picker("Speech model", selection: $model) {
+                ForEach(SpeechModel.allCases, id: \.self) { Text($0.rawValue) }
+            }
+            .surfaceListRow()
+            .settingsAnchor(.voiceAssistant)
+            Picker("Voice", selection: $voice) {
+                ForEach(SpeechVoice.allCases, id: \.self) { Text($0.rawValue.capitalized) }
+            }
+            .surfaceListRow()
+        } header: { SettingsHeader("Voice assistant") } footer: {
+            SettingsFooter("While listening, new assistant text goes to your configured OpenAI provider for AI-generated speech and may incur charges.")
+        }
+    }
+}
+
 /// Server > Models (ModelsSection.tsx).
 struct ModelsSettingsView: View {
     @Environment(AppModel.self) private var model
@@ -92,6 +113,7 @@ struct ModelsSettingsView: View {
                 .padding(.vertical, 6)
                 .surfaceListRow()
             } header: { SettingsHeader("Quick Shortcuts") }
+            if s.experiment(Experiment.voiceAssistant) { VoiceSettingsSection() }
             if s.experiment(Experiment.autoModelRouting) {
                 Section {
                     NavigationLink { AutoRoutingView(providers: providers) } label: {

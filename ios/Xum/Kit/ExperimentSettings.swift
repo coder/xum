@@ -14,6 +14,8 @@ enum ExperimentSettings {
     /// src/browser/features/Settings/iosSettingsMirror.test.ts). Platform restrictions are left out:
     /// like the web in a browser, iOS does not know the server's platform, so none applies.
     static let all: [Definition] = [
+        Definition(id: "voice-assistant", name: "Voice assistant", showInSettings: true,
+                   description: "Listen to spoken replies in a chat. While listening, new assistant text goes to your configured OpenAI provider for AI-generated speech and may incur charges."),
         Definition(id: "tokenBudget", name: "Token-budget context windows", showInSettings: false,
                    description: "Start fresh context windows instead of automatic summaries, with session_history for retrieval and a /memories/session/ checkpoint. Requires Agent Memory and session_history; continuous compaction takes precedence."),
         Definition(id: "continuous-compaction", name: "Continuous Compaction", showInSettings: false,

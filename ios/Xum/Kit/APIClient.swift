@@ -337,6 +337,8 @@ struct APIClient: RPCClient, Sendable {
         return e?["provider"]?.string.map { "\(readable): \($0)" } ?? readable
     }
 
+    static let speechProcedure = "voice/speak"
+
     /// Subscription: yields each SSE `data:` payload as JSON. Ends when the server closes the
     /// stream or the consuming task is cancelled. `opened` runs once the server accepted it,
     /// before any event is read.
@@ -344,6 +346,8 @@ struct APIClient: RPCClient, Sendable {
     func subscribe(_ procedure: String, _ body: JSONValue? = nil,
                    buffering: AsyncThrowingStream<JSONValue, Error>.Continuation.BufferingPolicy = .unbounded,
                    opened: (@MainActor @Sendable () async -> Void)? = nil) -> AsyncThrowingStream<JSONValue, Error> {
+        // Speech ends normally at EOF, but losing even one PCM chunk corrupts playback.
+        let isSpeech = procedure == Self.speechProcedure
         let req = request(procedure, body: body, stream: true)
         let session = Self.streamSession
         let open: HTTPTransport.Stream? = if let coder {
@@ -369,17 +373,22 @@ struct APIClient: RPCClient, Sendable {
                         guard (200..<300).contains(code) else { throw APIError.http(code, "") }
                         await opened?()
                     }
+                    let emit: (JSONValue) -> Void = { event in
+                        if case .dropped = continuation.yield(event), isSpeech {
+                            continuation.finish(throwing: APIError.transport("The response exceeded the stream buffer."))
+                        }
+                    }
                     if let open {
                         let (chunks, response) = try await open(req)
                         try await accept(response)
-                        try await Self.readEvents(chunks: chunks) { continuation.yield($0) }
+                        try await Self.readEvents(chunks: chunks, emit)
                     } else {
                         let (bytes, response) = try await session.bytes(for: req)
                         try await accept(response)
-                        try await Self.readEvents(bytes) { continuation.yield($0) }
+                        try await Self.readEvents(bytes, emit)
                     }
                     // A stream the server closed can mean it went away.
-                    if !Task.isCancelled { await onTransportFailure?() }
+                    if !isSpeech, !Task.isCancelled { await onTransportFailure?() }
                     continuation.finish()
                 } catch {
                     if !Task.isCancelled, !(error is APIError), !Self.isCancellation(error) { await onTransportFailure?() }

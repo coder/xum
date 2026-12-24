@@ -1,3 +1,4 @@
+import AVFAudio
 import PhotosUI
 import SwiftUI
 import UIKit
@@ -17,6 +18,7 @@ struct Composer: View {
     @Binding var modelId: String
     @Binding var thinking: ThinkingLevel
     var agents: [AgentDescriptor]?
+    var voiceChat: ChatStore?
     /// The auto model routing experiment is on and Auto is the model dimension's pick: the chip
     /// reads Auto and the picker pins its row (ModelSelector's trigger).
     var autoRouting = false
@@ -97,6 +99,9 @@ struct Composer: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
+            if let error = voiceChat?.voice.error {
+                Text(error).textStyle(.caption).foregroundStyle(XumColor.destructive)
+            }
             if let onCancelEdit { editBanner(onCancel: onCancelEdit) }
             if !reviews.isEmpty {
                 ComposerReviewStrip(reviews: reviews, onDetach: onDetachReview, onDelete: onDeleteReview)
@@ -136,7 +141,7 @@ struct Composer: View {
     }
 
     private var controls: some View {
-        let buttons: CGFloat = isStreaming && showsSend ? 4 : 3
+        let buttons: CGFloat = (isStreaming && showsSend ? 4 : 3) + (voiceChat == nil ? 0 : 1)
         let wrap = (rowWidth ?? .infinity) < buttonInset + chipSpace + buttons * XumMetrics.touchTarget
         let layout = wrap ? AnyLayout(VStackLayout(alignment: .trailing, spacing: 0))
                           : AnyLayout(HStackLayout(spacing: 0))
@@ -359,6 +364,21 @@ struct Composer: View {
     /// Stop never leaves while a turn runs: alone on an empty field, beside Send (which queues)
     /// once there is text (docs/02 §5).
     @ViewBuilder private var actionButtons: some View {
+        if let voiceChat {
+            let listening = voiceChat.voice.listening
+            Button(action: voiceChat.toggleListening) {
+                Image(systemName: listening ? "speaker.wave.2.fill" : "speaker.slash")
+                    .composerRoundButton(prominent: listening)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(listening ? "Mute spoken replies" : "Listen to spoken replies")
+            .keyboardShortcut("l", modifiers: [.command, .shift])
+            .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { note in
+                if note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt == AVAudioSession.InterruptionType.began.rawValue {
+                    voiceChat.voice.mute()
+                }
+            }
+        }
         if isStreaming {
             Button(action: onStop) {
                 Image(systemName: "stop.fill")

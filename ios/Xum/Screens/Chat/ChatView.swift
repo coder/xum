@@ -154,6 +154,7 @@ struct ChatView: View {
             model.visibleChatId = workspaceId
             model.list?.markRead(workspaceId)
         }
+        .onChange(of: voiceAvailable) { if !voiceAvailable { store?.voice.mute() } }
         // useUnreadTracking: the visible chat is read again when the app regains focus.
         .onChange(of: scenePhase) { if scenePhase == .active { model.list?.markRead(workspaceId) } }
         // Reload on return to the app too: the plan file may have been edited elsewhere.
@@ -559,6 +560,11 @@ struct ChatView: View {
     /// The reasoning, speed and Auto send options under the composer's picks.
     private var selectionOptions: [String: JSONValue] {
         selection.sendOptions(autoRouting: autoRoutingOn)
+    }
+
+    private var voiceAvailable: Bool {
+        model.serverConfig?["experiments"]?[Experiment.voiceAssistant]?.bool == true &&
+            model.visibleChatId == workspaceId && scenePhase == .active
     }
 
     /// The auto model routing experiment gates the picker's Auto row and the send's Auto flags.
@@ -1233,6 +1239,7 @@ struct ChatView: View {
                     modelId: Binding(get: { modelId }, set: { pickedModel = $0; selection.autoModel = false; rememberPick(); choices.picks[workspaceId]?.modelPicked = true }),
                     thinking: Binding(get: { effectiveThinking }, set: { thinking = $0; selection.autoThinking = false; rememberPick() }),
                     agents: store.agents,
+                    voiceChat: voiceAvailable ? store : nil,
                     // The Auto row turns Auto back on and keeps the current model as the fallback.
                     autoRouting: autoRoutingOn,
                     autoActive: autoRoutingOn && selection.autoModel,

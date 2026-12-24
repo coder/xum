@@ -12,6 +12,7 @@ struct ExperimentsSettingsView: View {
         Experiment.configurableBindURL: .serverAccess,
         Experiment.memoryConsolidation: .memory,
         Experiment.artifacts: .sandbox,
+        Experiment.voiceAssistant: .models,
         Experiment.autoModelRouting: .models,
     ]
 

@@ -2,10 +2,11 @@ import Foundation
 import Testing
 @testable import Xum
 
-/// `workspace/onChat` streams the test writes to: each subscribe opens the next one, and none
+/// Event streams the test writes to: each subscribe opens the next one, and none
 /// ends unless the client lets go of it.
 @MainActor
-private final class ChatStreams {
+final class ChatStreams {
+    private(set) var requests: [URLRequest] = []
     private var streams: [AsyncThrowingStream<Data, Error>.Continuation] = []
     private(set) var closed = 0
     var opened: Int { streams.count }
@@ -20,6 +21,7 @@ private final class ChatStreams {
         let (body, c) = AsyncThrowingStream<Data, Error>.makeStream()
         c.onTermination = { _ in Task { @MainActor in self.closed += 1 } }
         streams.append(c)
+        requests.append(req)
         let response = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "text/event-stream"])!
         return (body, response)
     }

@@ -30,7 +30,7 @@ import { useWorkspaceContext } from "@/browser/contexts/WorkspaceContext";
 import { useProjectContext } from "@/browser/contexts/ProjectContext";
 import { useAgent } from "@/browser/contexts/AgentContext";
 import { ThinkingSelector } from "@/browser/components/ThinkingSelector/ThinkingSelector";
-import { useAPI, type APIClient, useLiveAPI } from "@/browser/contexts/API";
+import { useAPI, useLiveAPI } from "@/browser/contexts/API";
 import { CONNECTION_LOST_MESSAGE } from "@/browser/contexts/connectionLink";
 import { useExperimentValue } from "@/browser/hooks/useExperiments";
 import { normalizeSelectedModel } from "@/common/utils/ai/models";
@@ -175,6 +175,7 @@ import { useTutorial } from "@/browser/contexts/TutorialContext";
 import { useContextMenuPosition } from "@/browser/hooks/useContextMenuPosition";
 import { usePowerMode } from "@/browser/contexts/PowerModeContext";
 import { useVoiceInput } from "@/browser/hooks/useVoiceInput";
+import { SpeechButton, useSpeechControl } from "./SpeechButton";
 import { VoiceInputButton } from "./VoiceInputButton";
 import {
   formatPendingFileStagingError,
@@ -263,38 +264,6 @@ interface ReviewsForSend {
   ids: string[];
   /** The attached notes could not be loaded, so none are included (#5011). */
   unavailable?: boolean;
-}
-
-/**
- * Calls `onChange` for each provider config change until `signal` aborts.
- * A plain function because React Compiler can't lower `for await` inside a component.
- * Some oRPC iterators don't eagerly close on abort alone, so `onIterator` hands the
- * iterator to the caller, whose cleanup must `return()` it so backend subscriptions
- * release their EventEmitter listeners.
- */
-async function forEachProviderConfigChange(
-  api: APIClient,
-  signal: AbortSignal,
-  onIterator: (iterator: AsyncIterator<unknown>) => void,
-  onChange: () => void
-): Promise<void> {
-  try {
-    const subscribedIterator = await api.providers.onConfigChanged(undefined, { signal });
-
-    if (signal.aborted) {
-      void subscribedIterator.return?.();
-      return;
-    }
-
-    onIterator(subscribedIterator);
-
-    for await (const _ of subscribedIterator) {
-      if (signal.aborted) break;
-      onChange();
-    }
-  } catch {
-    // Subscription cancelled via abort signal - expected on cleanup
-  }
 }
 
 /**
@@ -687,10 +656,10 @@ const ChatInputInner: React.FC<ChatInputProps> = (props) => {
   );
   const { startSequence: startTutorial } = useTutorial();
 
-  // Track transcription provider prerequisites from Settings → Providers.
-  const [openAIKeySet, setOpenAIKeySet] = useState(false);
-  const [openAIProviderEnabled, setOpenAIProviderEnabled] = useState(true);
-  const isTranscriptionAvailable = openAIProviderEnabled && openAIKeySet;
+  const { config: providersConfig } = useProvidersConfig();
+  // Codex OAuth alone cannot transcribe or speak. Key files and environment keys work for both.
+  const voiceAvailable =
+    providersConfig?.openai?.isEnabled !== false && hasOpenAIApiKey(providersConfig?.openai);
 
   // Voice input - appends transcribed text to input
   const voiceInput = useVoiceInput({
@@ -704,11 +673,12 @@ const ChatInputInner: React.FC<ChatInputProps> = (props) => {
       pushToast({ type: "error", message: error });
     },
     onSend: () => void handleSend(),
-    isTranscriptionAvailable,
+    isTranscriptionAvailable: voiceAvailable,
     useRecordingKeybinds: true,
     api: liveApi,
   });
 
+  const speech = useSpeechControl(paneScope === "main" ? workspaceId : null);
   const voiceInputUnavailableMessage =
     "Voice input requires an enabled OpenAI provider with an API key. Configure in Settings → Providers.";
 
@@ -770,7 +740,6 @@ const ChatInputInner: React.FC<ChatInputProps> = (props) => {
   const workspaceIdForUsage = variant === "workspace" ? props.workspaceId : "";
   const usage = useWorkspaceUsage(workspaceIdForUsage);
   const { has1MContext } = useProviderOptions();
-  const { config: providersConfig } = useProvidersConfig();
   const lastUsage = usage?.liveUsage ?? usage?.lastContextUsage;
   // Token counts come from usage metadata, but context limits/1M eligibility should
   // follow the currently selected model unless a stream is actively running.
@@ -1569,51 +1538,6 @@ const ChatInputInner: React.FC<ChatInputProps> = (props) => {
       isMounted = false;
     };
   }, [api, variant, workspaceId, atMentionProjectPath, isTranscriptCaughtUp, store]);
-
-  // Voice input: track transcription provider availability (subscribe to provider config changes)
-  useEffect(() => {
-    if (!api) return;
-
-    const abortController = new AbortController();
-    const { signal } = abortController;
-
-    // Set by forEachProviderConfigChange; returned on cleanup.
-    let iterator: AsyncIterator<unknown> | null = null;
-
-    const checkTranscriptionConfig = () =>
-      runWithCatch(
-        async () => {
-          const config = await api.providers.getConfig();
-          if (!signal.aborted) {
-            // VoiceService resolves keys from config, key files and env vars alike. Codex OAuth
-            // alone cannot transcribe, so isConfigured is not enough.
-            setOpenAIKeySet(hasOpenAIApiKey(config?.openai));
-            setOpenAIProviderEnabled(config?.openai?.isEnabled ?? true);
-          }
-        },
-        () => {
-          // Ignore errors fetching config
-        }
-      );
-
-    // Initial fetch
-    void checkTranscriptionConfig();
-
-    // Subscribe to provider config changes via oRPC
-    void forEachProviderConfigChange(
-      api,
-      signal,
-      (subscribedIterator) => {
-        iterator = subscribedIterator;
-      },
-      () => void checkTranscriptionConfig()
-    );
-
-    return () => {
-      abortController.abort();
-      void iterator?.return?.();
-    };
-  }, [api]);
 
   // Allow external components (e.g., CommandPalette, Queued message edits) to insert text
   useEffect(() => {
@@ -3094,6 +3018,8 @@ const ChatInputInner: React.FC<ChatInputProps> = (props) => {
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (speech.handleShortcut(e)) return;
+
     // Handle voice input toggle (Ctrl+D / Cmd+D)
     if (matchesKeybind(e, KEYBINDS.TOGGLE_VOICE_INPUT) && voiceInput.shouldShowUI) {
       e.preventDefault();
@@ -3535,7 +3461,12 @@ const ChatInputInner: React.FC<ChatInputProps> = (props) => {
               >
                 <div className="flex min-w-0 flex-1 items-center gap-1.5">
                   <div
-                    className="min-w-0 [@container(max-width:320px)]:hidden"
+                    className={cn(
+                      "min-w-0",
+                      speech.workspaceId
+                        ? "[@container(max-width:364px)]:hidden"
+                        : "[@container(max-width:320px)]:hidden"
+                    )}
                     data-tutorial="mode-selector"
                   >
                     <AgentModePicker
@@ -3659,6 +3590,17 @@ const ChatInputInner: React.FC<ChatInputProps> = (props) => {
                       onFiles={handleAttachFiles}
                       disabled={disabled || sendLocksTyping || !!editingMessageForUi}
                     />
+                    {/* Remount to end listening when switching chats, recording or losing the provider or connection. */}
+                    {speech.workspaceId && (
+                      <SpeechButton
+                        key={`${speech.workspaceId}:${voiceInput.state === "idle"}:${voiceAvailable}:${liveApi != null}`}
+                        workspaceId={speech.workspaceId}
+                        buttonRef={speech.buttonRef}
+                        micActive={voiceInput.state !== "idle"}
+                        providerAvailable={voiceAvailable}
+                        onError={(message) => pushToast({ type: "error", message })}
+                      />
+                    )}
                     <VoiceInputButton
                       state={voiceInput.state}
                       isAvailable={voiceInput.isAvailable}

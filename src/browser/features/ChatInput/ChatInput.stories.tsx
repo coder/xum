@@ -13,6 +13,7 @@ import {
 } from "@/browser/stories/storyPlayHelpers.js";
 import { expect, within, userEvent, waitFor } from "storybook/test";
 import { wrapAsyncIterator } from "@orpc/shared";
+import type { SpeechEvent } from "@/common/orpc/schemas/api";
 import type { ProviderConfigInfo } from "@/common/orpc/types";
 import { createAsyncMessageQueue } from "@/common/utils/asyncMessageQueue";
 import { MOBILE_TOUCH_TARGET_PX, NARROW_VIEWPORT_MAX_WIDTH_PX } from "@/constants/layout";
@@ -48,6 +49,99 @@ export const VoiceInputNoApiKey: AppStory = {
           "Shows the voice input button in disabled state when OpenAI API key is not configured. Hover over the mic icon in the chat input to see the user education tooltip.",
       },
     },
+  },
+};
+
+let sendReply: ((text: string, done?: boolean) => void) | undefined;
+let queuedAfterTurn = false;
+const speechRequests: string[] = [];
+
+export const VoiceAssistant: AppStory = {
+  globals: { viewport: { value: "mobile1", isRotated: false } },
+  parameters: { ...appMeta.parameters, pixel: { matrix: { viewports: ["phone", "laptop"] } } },
+  render: () => (
+    <AppWithMocks
+      setup={() => {
+        speechRequests.length = 0;
+        queuedAfterTurn = false;
+        const client = setupSimpleChatStory({
+          workspaceId: "ws-spoken-replies",
+          messages: [
+            createUserMessage("question", "How are the checks going?", { historySequence: 1 }),
+          ],
+          experiments: { [EXPERIMENT_IDS.VOICE_ASSISTANT]: true },
+          providersConfig: { openai: { apiKeySet: true, isEnabled: true, isConfigured: true } },
+          onChat: (workspaceId, emit) => {
+            const stream = { workspaceId, messageId: "reply" };
+            const model = "mock-model";
+            let reply = "";
+            sendReply = (delta, done) => {
+              if (!reply) {
+                emit({
+                  type: "stream-start",
+                  ...stream,
+                  model,
+                  historySequence: 2,
+                  startTime: STABLE_TIMESTAMP,
+                });
+              }
+              reply += delta;
+              emit({
+                type: "stream-delta",
+                ...stream,
+                delta,
+                tokens: 3,
+                timestamp: STABLE_TIMESTAMP + reply.length,
+              });
+              if (done) {
+                emit({
+                  type: "stream-end",
+                  ...stream,
+                  metadata: { model },
+                  parts: [{ type: "text", text: reply }],
+                });
+              }
+            };
+          },
+        });
+        client.workspace.sendMessage = ({ options }) => {
+          queuedAfterTurn = options.queueDispatchMode === "turn-end";
+          return Promise.resolve({ success: true, data: {} });
+        };
+        client.voice = {
+          ...client.voice,
+          speak: ({ text }) => {
+            speechRequests.push(text);
+            const silence = createAsyncMessageQueue<SpeechEvent>();
+            silence.push({ type: "audio", audioBase64: "AAA=" });
+            silence.end();
+            return Promise.resolve(wrapAsyncIterator(silence.iterate(), {}));
+          },
+        };
+        return client;
+      }}
+    />
+  ),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await canvas.findByText("How are the checks going?");
+    if (!sendReply) throw new Error("Chat subscription did not open");
+    const listen = await canvas.findByRole("button", { name: "Listen to spoken replies" });
+    await userEvent.click(listen);
+    const mute = await canvas.findByRole("button", { name: "Mute spoken replies" });
+    await expect(mute).toHaveAttribute("aria-pressed", "true");
+    sendReply("Tests passed.");
+    await waitFor(() => expect(speechRequests).toEqual(["Tests passed."]));
+    await userEvent.type(canvas.getByRole("textbox", { name: "Message" }), "What about lint?");
+    await userEvent.keyboard("{Control>}{Enter}{/Control}");
+    await waitFor(() => expect(queuedAfterTurn).toBe(true));
+    sendReply(" Lint passed.");
+    await waitFor(() => expect(speechRequests).toEqual(["Tests passed.", "Lint passed."]));
+    await userEvent.click(mute);
+    await expect(listen).toHaveAttribute("aria-pressed", "false");
+    sendReply(" Build finished.", true);
+    await canvas.findByText(/Build finished\./);
+    await expect(speechRequests).toEqual(["Tests passed.", "Lint passed."]);
   },
 };
 
@@ -90,6 +184,7 @@ export const VoiceInputEnvApiKey: AppStory = {
     const mic = await canvas.findByRole("button", { name: /^Voice input/ });
     await waitFor(() => expect(mic).toHaveAccessibleName("Voice input"));
     await expect(mic).toBeEnabled();
+    await expect(canvas.queryByRole("button", { name: /spoken replies/ })).toBeNull();
 
     if (!leaveOnlyCodexOauth) throw new Error("mock client was not set up");
     leaveOnlyCodexOauth();

@@ -96,6 +96,8 @@ export const ONBOARDING_VIEWED_KEY = "onboardingWizardViewed";
  * Format: "lastCustomModelProvider"
  */
 export const LAST_CUSTOM_MODEL_PROVIDER_KEY = "lastCustomModelProvider";
+export const SPEECH_MODEL_KEY = "speechModel";
+export const SPEECH_VOICE_KEY = "speechVoice";
 
 /**
  * Get the localStorage key for the currently selected workspace (global)
@@ -918,6 +920,8 @@ export const PERSISTED_KEY_REGISTRY: readonly PersistedKeyRegistration[] = [
   globalKey(AGENT_INTERFACE_VIEW_KEY, "ui", AGENT_INTERFACE_VIEW_MAX_CHARS),
   globalKey(AGENT_INTERFACE_TRANSCRIPT_PEEK_KEY, "ui", 8),
   globalKey(LAST_CUSTOM_MODEL_PROVIDER_KEY, "ui", 128),
+  globalKey(SPEECH_MODEL_KEY, "ui", 64),
+  globalKey(SPEECH_VOICE_KEY, "ui", 64),
   // { workspaceId } (older builds also stored paths; readers use only the id).
   globalKey(SELECTED_WORKSPACE_KEY, "ui", 256),
   globalKey(LAST_VISITED_ROUTE_KEY, "ui", 4096),
