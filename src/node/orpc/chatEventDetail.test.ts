@@ -12,7 +12,7 @@ import {
 } from "@/node/services/agentSession.testHarness";
 import type { ActiveStreamInfo } from "@/node/services/turnEngine/types";
 import { buildHistoryEditPrecondition } from "@/common/utils/history/editTruncation";
-import { TRIM_ABOVE_CHARS } from "./chatEventDetail";
+import { atDetail, TRIM_ABOVE_CHARS } from "./chatEventDetail";
 import { orpcContextFromDoubles } from "./orpcContextDoubles.testHarness";
 import { router } from "./router";
 
@@ -138,6 +138,54 @@ describe("chat event detail", () => {
     expect(edit).toMatchObject({ output: { diff: LARGE } });
     expect(edit).not.toHaveProperty("trimmed");
     expect(ask).toMatchObject({ input: question });
+  });
+
+  describe("a running turn", () => {
+    const at = { workspaceId, messageId: "a2", timestamp: 1 };
+    const ask = { ...at, toolCallId: "ask-2", toolName: "ask_user_question" };
+    const bash = { ...at, toolCallId: "bash-2", toolName: "bash" };
+    const LIVE: OnChatEvent[] = [
+      { type: "stream-delta", ...at, delta: "Working", tokens: 1 },
+      { type: "tool-call-start", ...bash, args: { script: LARGE }, tokens: 1 },
+      { type: "tool-call-end", ...bash, result: { success: true, output: `${LARGE}148 passed` } },
+      {
+        type: "tool-call-start",
+        ...at,
+        toolCallId: "read-2",
+        toolName: "file_read",
+        args: {},
+        tokens: 1,
+      },
+      { type: "tool-call-start", ...ask, args: question, tokens: 1 },
+    ];
+
+    async function seen(detail: "trimmed" | "waits"): Promise<OnChatEvent[]> {
+      const events: OnChatEvent[] = [];
+      const live = (async function* () {
+        yield* await Promise.resolve(LIVE);
+      })();
+      for await (const event of atDetail(live, detail)) events.push(event);
+      return events;
+    }
+
+    test("trimmed cuts large payloads, also of a call that has just ended", async () => {
+      const [delta, start, end, ...rest] = await seen("trimmed");
+      expect(delta).toEqual(LIVE[0]);
+      expect(start).toMatchObject({ toolCallId: "bash-2", trimmed: true });
+      expect(end).toMatchObject({ toolCallId: "bash-2", trimmed: true });
+      expect(JSON.stringify(end)).toContain("148 passed");
+      expect(JSON.stringify([start, end]).length).toBeLessThan(2 * TRIM_ABOVE_CHARS);
+      // Nothing large in these: they arrive as they are, unmarked.
+      expect(rest).toEqual(LIVE.slice(3));
+    });
+
+    test("waits brings the question and the id of a bash call, no words and no output", async () => {
+      expect(await seen("waits")).toEqual([
+        { type: "tool-call-start", ...bash, args: {}, tokens: 1 },
+        { type: "tool-call-end", ...bash, result: null },
+        { type: "tool-call-start", ...ask, args: question, tokens: 1 },
+      ]);
+    });
   });
 
   test("a client that asks for no detail gets the stored rows", async () => {
