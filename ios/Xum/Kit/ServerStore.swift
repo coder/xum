@@ -222,8 +222,8 @@ final class ServerStore {
         return (candidates.first(where: \.mayCarryCredentials) ?? candidates[0]).url
     }
 
-    func client(for server: ServerRecord) -> APIClient {
-        let url = url(for: server)
+    func client(for server: ServerRecord, at address: URL? = nil) -> APIClient {
+        let url = address ?? url(for: server)
         // No address may carry it: call without it, which a server with auth answers with 401.
         let credential = server.address(url)?.mayCarryCredentials == true ? credential(for: server.id) : nil
         let id = server.id
@@ -281,7 +281,7 @@ final class ServerStore {
         }
     }
 
-    var currentClient: APIClient? { current.map(client(for:)) }
+    var currentClient: APIClient? { current.map { client(for: $0) } }
 
     /// Any 401 moves the server to Sign-in needed at once. One from a client built before a
     /// sign-in must not mark the new credential rejected.
@@ -434,6 +434,7 @@ final class ServerStore {
         status[id] = nil
         activeURL[id] = nil
         if currentID == id { currentID = servers.first?.id }
+        defaults.removeObject(forKey: BackgroundCheck.cursorKey(id))
         persist()
     }
 

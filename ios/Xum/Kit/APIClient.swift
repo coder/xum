@@ -119,6 +119,8 @@ struct APIClient: RPCClient, Sendable {
     /// Runs when a call or stream loses the server, so the app can check whether it went Offline
     /// instead of waiting for the next scheduled probe.
     var onTransportFailure: (@MainActor @Sendable () -> Void)?
+    /// Shorter than the session's own limit, for a caller with little time.
+    var timeout: TimeInterval?
     /// Set for a server reached through Coder's app proxy: adds the Coder credential to its requests.
     var coder: CoderGate?
     /// The saved provider options (ModelSettings.sendProviderOptions) for every send and resume,
@@ -209,6 +211,7 @@ struct APIClient: RPCClient, Sendable {
         r.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
         credential?.authorize(&r)
         if stream { r.setValue("text/event-stream", forHTTPHeaderField: "Accept") }
+        if let timeout { r.timeoutInterval = timeout }
         if let body {
             r.setValue("application/json", forHTTPHeaderField: "Content-Type")
             r.httpBody = try? JSONEncoder().encode(body)

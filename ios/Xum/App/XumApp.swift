@@ -6,6 +6,7 @@ struct XumApp: App {
         XumFonts.register()
         XumFonts.styleNavigationTitles()
         LocalNotifications.shared.activate()
+        BackgroundCheck.shared.activate()
     }
 
     var body: some Scene {
@@ -45,5 +46,11 @@ private struct AppWindowContent: View {
 
 extension AppModel {
     /// One model for every window, as the App's `@State` was before the window content moved out of the App.
-    static let shared = AppModel()
+    static let shared = AppModel(servers: .shared)
+}
+
+extension ServerStore {
+    /// Shared with the background check, which runs without a window or an `AppModel`: two stores
+    /// would each renew a Coder sign-in, and the second renewal would invalidate the first.
+    static let shared = ServerStore()
 }

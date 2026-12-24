@@ -2,7 +2,7 @@ import Observation
 import UIKit
 import UserNotifications
 
-/// Posts local alerts (there is no push) and routes a tapped alert to its chat.
+/// Posts local alerts (there is no push; `BackgroundCheck` covers a closed app) and routes a tapped alert to its chat.
 @Observable
 final class LocalNotifications: NSObject, UNUserNotificationCenterDelegate {
     static let shared = LocalNotifications()
@@ -13,6 +13,13 @@ final class LocalNotifications: NSObject, UNUserNotificationCenterDelegate {
         didSet { if let pendingOpen, let open { open(pendingOpen.0, pendingOpen.1); self.pendingOpen = nil } }
     }
     private var pendingOpen: (String, String?)?
+
+    var isAllowed: Bool {
+        switch authorization {
+        case .authorized, .provisional, .ephemeral: true
+        default: false
+        }
+    }
 
     private var center: UNUserNotificationCenter { .current() }
 

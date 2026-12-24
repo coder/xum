@@ -427,6 +427,8 @@ final class AppModel {
     let nearby = NearbyServers()
     /// Posts a workspace's alert as a local notification.
     var postAlert: (LocalAlert, _ serverId: String?) -> Void = { LocalNotifications.shared.post($0, serverId: $1) }
+    /// Told which server the app stops watching live.
+    var leftServer: (_ id: String) -> Void = { id in Task { await BackgroundCheck.shared.leftServer(id) } }
     /// A Coder deployment no saved server uses any more, to offer signing out of.
     var coderSignOutOffer: URL?
     /// The GitHub sign-in in progress. Held here, not in a screen, so folding the Duo (which
@@ -587,6 +589,7 @@ final class AppModel {
         chatStores = [:]
         // The same workspace ID on another server must not inherit a pending model pick.
         if chatsServerID != servers.currentID || servers.currentClient == nil { composerChoices = ComposerChoiceMemory() }
+        if let left = chatsServerID, left != servers.currentID { leftServer(left) }
         chatsServerID = servers.currentID
         chatOrder = []
         path = []

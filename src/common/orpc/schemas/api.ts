@@ -164,6 +164,7 @@ import {
   WorkspaceHeartbeatSettingsSchema,
   WorkspaceStorageInfoSchema,
 } from "./workspace";
+import { UserNotificationPollInputSchema, UserNotificationPollSchema } from "./userNotifications";
 import { WorkspaceAgentAISettingsSchema, WorkspaceAISettingsSchema } from "./workspaceAiSettings";
 import {
   AgentSkillListResultSchema,
@@ -2647,6 +2648,13 @@ export const workspace = {
         ])
       ),
     },
+  },
+  notifications: {
+    /**
+     * What the user should hear about since the last call, for a client that cannot hold a
+     * stream open (the iOS app's background refresh). Answered from memory, without chat replays.
+     */
+    poll: { input: UserNotificationPollInputSchema, output: UserNotificationPollSchema },
   },
   /**
    * Get the current plan file content for a workspace.

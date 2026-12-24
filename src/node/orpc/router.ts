@@ -2455,6 +2455,12 @@ export const router = (authToken?: string) => {
           .output(schemas.workspace.activity.subscribe.output)
           .handler(({ context, signal }) => subscribeWorkspaceActivity(context, signal)),
       },
+      notifications: {
+        poll: t
+          .input(schemas.workspace.notifications.poll.input)
+          .output(schemas.workspace.notifications.poll.output)
+          .handler(({ context, input }) => context.workspaceService.pollUserNotifications(input)),
+      },
       history: {
         loadMore: t
           .input(schemas.workspace.history.loadMore.input)
