@@ -297,7 +297,7 @@ import {
   type StagedWorkspaceAttachment,
 } from "@/node/utils/attachments/stageWorkspaceAttachment";
 import {
-  deleteAttachmentUpload,
+  expireAttachmentUpload,
   readAttachmentUpload,
   writeAttachmentUploadChunk,
 } from "@/node/utils/attachments/attachmentUploads";
@@ -17065,8 +17065,7 @@ export class WorkspaceService
     const upload = await readAttachmentUpload(this.attachmentUploadsDir, input.uploadId);
     if (!upload.success) return upload;
     const staged = await stageWorkspaceAttachment({ ...target, bytes: upload.data });
-    // After a failure the composer keeps the upload's id for a retry.
-    if (staged.success) await deleteAttachmentUpload(this.attachmentUploadsDir, input.uploadId);
+    if (staged.success) await expireAttachmentUpload(this.attachmentUploadsDir, input.uploadId);
     return staged;
   }
 

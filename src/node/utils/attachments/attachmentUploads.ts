@@ -15,6 +15,7 @@ import { ensurePrivateDir, isErrnoWithCode } from "@/node/utils/fs";
  * go by age.
  */
 const UPLOAD_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const STAGED_UPLOAD_RETENTION_MS = 60 * 60 * 1000;
 
 const UPLOAD_ID_PATTERN = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
 const UPLOAD_GONE = "The uploaded file is no longer on the server. Attach it again.";
@@ -95,14 +96,18 @@ export async function readAttachmentUpload(
   }
 }
 
-/** Best effort: a leftover goes by age. */
-export async function deleteAttachmentUpload(uploadsDir: string, uploadId: string): Promise<void> {
+/**
+ * Let a staged upload go at the next cleanup after a short while. Not at once: when the reply to
+ * the staging call is lost, the composer still has only the upload's id and retries with it.
+ */
+export async function expireAttachmentUpload(uploadsDir: string, uploadId: string): Promise<void> {
   const filePath = uploadPath(uploadsDir, uploadId);
   if (filePath == null) return;
+  const mtime = new Date(Date.now() - UPLOAD_RETENTION_MS + STAGED_UPLOAD_RETENTION_MS);
   try {
-    await fsPromises.rm(filePath, { force: true });
+    await fsPromises.utimes(filePath, mtime, mtime);
   } catch (error) {
-    log.debug("Could not delete an attachment upload", { uploadId, error: getErrorMessage(error) });
+    log.debug("Could not expire an attachment upload", { uploadId, error: getErrorMessage(error) });
   }
 }
 
@@ -113,10 +118,10 @@ async function deleteStaleUploads(uploadsDir: string): Promise<void> {
     try {
       const { mtimeMs } = await fsPromises.stat(filePath);
       if (Date.now() - mtimeMs > UPLOAD_RETENTION_MS)
-        await deleteAttachmentUpload(uploadsDir, name);
+        await fsPromises.rm(filePath, { force: true });
     } catch (error) {
       // Another upload can delete the same leftover first.
-      log.debug("Could not check an attachment upload", { name, error: getErrorMessage(error) });
+      log.debug("Could not clean up an attachment upload", { name, error: getErrorMessage(error) });
     }
   }
 }

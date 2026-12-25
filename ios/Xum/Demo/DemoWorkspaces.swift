@@ -418,11 +418,9 @@ extension DemoServer {
         guard let id = body?["workspaceId"]?.string, let filename = body?["filename"]?.string,
               let size = body?["sizeBytes"]?.int else { return .badRequest }
         guard let workspace = state.workspace(id) else { return Self.workspaceNotFound }
-        let uploadId = body?["uploadId"]?.string
-        let received = uploadId.flatMap { state.uploads[$0] }
+        let received = body?["uploadId"]?.string.flatMap { state.uploads[$0] }
             ?? body?["dataBase64"]?.string.flatMap { Data(base64Encoded: $0)?.count }
         guard received == size else { return .badRequest }
-        if let uploadId { state.uploads[uploadId] = nil }
         let root = workspace["namedWorkspacePath"]?.string ?? "\(Self.home)/.xum/scratch/\(id)"
         let media = body?["mediaType"].flatMap { $0.isNull ? nil : $0.string } ?? "application/octet-stream"
         return .success(["filename": .string(filename), "mediaType": .string(media),

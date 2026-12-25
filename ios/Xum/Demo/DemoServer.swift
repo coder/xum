@@ -295,7 +295,7 @@ actor DemoServer {
             let kind = part["kind"]?.string
             let ok = kind == "provider" && part["url"]?.string != nil
                 || kind == "staged" && part["stagedPath"]?.string != nil
-                || kind == "pending-file" && part["dataBase64"]?.string != nil
+                || kind == "pending-file" && (part["dataBase64"]?.string != nil || part["uploadId"]?.string != nil)
             guard ok, part["mediaType"]?.string != nil else {
                 return .error(status: 400, code: "BAD_REQUEST", message: "Creation draft refused: an attachment's shape or mediaType is not one the schema allows")
             }

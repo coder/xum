@@ -1,4 +1,4 @@
-import { describe, expect, test, spyOn } from "bun:test";
+import { describe, expect, setSystemTime, test, spyOn } from "bun:test";
 import * as fsPromises from "fs/promises";
 import path from "path";
 import { MAX_STAGED_ATTACHMENT_SIZE_BYTES } from "@/common/constants/stagedAttachments";
@@ -212,7 +212,7 @@ describe("WorkspaceService.stageAttachment", () => {
 });
 
 describe("WorkspaceService.uploadAttachmentChunk", () => {
-  test("stages an uploaded file and keeps the upload until staging succeeds", async () => {
+  test("stages an uploaded file and keeps the upload for a retry", async () => {
     const { config, historyService, cleanup } = await createTestHistoryService();
     const workspaceId = "stage-upload";
     const projectPath = path.join(config.rootDir, "project");
@@ -250,9 +250,16 @@ describe("WorkspaceService.uploadAttachmentChunk", () => {
       if (!staged.success) throw new Error(staged.error);
       const stagedFile = path.join(projectPath, staged.data.stagedPath);
       expect(await fsPromises.readFile(stagedFile, "utf8")).toBe("first second");
-      const again = await stage(12);
-      expect(again.success ? "" : again.error).toContain("Attach it again");
+      // A client that lost that reply can only retry with the same upload.
+      expect((await stage(12)).success).toBe(true);
+
+      setSystemTime(new Date(Date.now() + 2 * 60 * 60 * 1000));
+      // Any new upload cleans up.
+      expect((await upload(0, "next")).success).toBe(true);
+      const late = await stage(12);
+      expect(late.success ? "" : late.error).toContain("Attach it again");
     } finally {
+      setSystemTime();
       await cleanup();
     }
   });

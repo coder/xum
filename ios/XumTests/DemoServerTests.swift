@@ -322,6 +322,15 @@ extension DemoServerTests {
     @Test func aLargeFileUploadsAndStages() async throws {
         let client = demoClient()
         let kind = try await AttachmentRules.pendingKind({ try await client.call($0, $1) }, data: Data(count: AttachmentRules.maxInlineStagedBytes + 1))
+        // New chat saves the upload in its draft before the send stages it.
+        let pending = DraftAttachment(kind: kind, mediaType: "application/zip", filename: "big.zip")
+        let scope: JSONValue = ["kind": "creation", "draftId": "ios-upload"]
+        _ = try await client.call("drafts/updateCreation", [
+            "scope": scope, "projectPath": "/demo", "text": "hi", "createdAt": 1, "manualName": .null, "ai": .null,
+            "intent": .null, "auto": .null, "execution": .null, "attachments": [pending.json],
+        ])
+        let saved = try await client.call("drafts/getCreation", ["scope": scope])
+        #expect(saved["attachments"]?.array?.first.flatMap(DraftAttachment.init(json:)) == pending)
         let request = AttachmentRules.stageRequest(workspaceId: workspaceId, kind: kind, filename: "big.zip", mediaType: nil)
         let out = try #require(try await client.call("workspace/stageAttachment", request)["data"])
         #expect(out["sizeBytes"]?.int == AttachmentRules.maxInlineStagedBytes + 1)
