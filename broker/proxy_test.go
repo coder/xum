@@ -10,6 +10,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"slices"
 	"strings"
 	"sync"
@@ -242,5 +244,32 @@ func TestUpgradesWebSockets(t *testing.T) {
 	}
 	if got := <-auth; got != "Bearer "+secret {
 		t.Fatalf("authorization %q", got)
+	}
+}
+
+func TestHTTPSUsesAProxyThatIsSetOnlyForHTTP(t *testing.T) {
+	// Go reads the proxy variables once, so the request runs in a process of its own.
+	if os.Getenv("XUM_TEST_PROXY_CHILD") == "1" {
+		useHTTPProxyForHTTPS()
+		newFixture(t).do("POST", "/v1/forward", "session", map[string]string{headerTarget: "https://provider.test/v1"}, "")
+		return
+	}
+	proxied := make(chan string, 1)
+	proxy := upstream(t, func(w http.ResponseWriter, r *http.Request) {
+		proxied <- r.Method + " " + r.Host
+		w.WriteHeader(502)
+	})
+	child := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$")
+	child.Env = append(cleanEnv([]string{"HOME=" + os.Getenv("HOME"), "http_proxy=" + proxy}), "XUM_TEST_PROXY_CHILD=1")
+	if out, err := child.CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	select {
+	case got := <-proxied:
+		if got != "CONNECT provider.test:443" {
+			t.Fatal(got)
+		}
+	default:
+		t.Fatal("the request did not go through the proxy")
 	}
 }

@@ -33,7 +33,7 @@ type Hello struct {
 
 // The program that starts the broker picks its environment, and may be hostile: GODEBUG can log
 // request headers and SSL_CERT_FILE can add a certificate authority.
-var allowedEnv = []string{"HOME", "USER", "TMPDIR", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"}
+var allowedEnv = []string{"HOME", "USER", "TMPDIR", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy"}
 
 // Marks the second start, so an environment that cannot be cleaned is an error and not a loop.
 const cleanedMark = "XUM_CREDENTIAL_BROKER_CLEANED=1"
@@ -48,6 +48,20 @@ func cleanEnv(environ []string) []string {
 		}
 	}
 	return kept
+}
+
+// useHTTPProxyForHTTPS sends https requests through a proxy that is set only for http, as Xum does
+// for the requests that need no broker (EnvHttpProxyAgent of undici).
+func useHTTPProxyForHTTPS() {
+	if os.Getenv("HTTPS_PROXY") != "" || os.Getenv("https_proxy") != "" {
+		return
+	}
+	for _, name := range []string{"http_proxy", "HTTP_PROXY"} {
+		if proxy := os.Getenv(name); proxy != "" {
+			os.Setenv("HTTPS_PROXY", proxy)
+			return
+		}
+	}
 }
 
 func run() error {
@@ -65,6 +79,7 @@ func run() error {
 		// The Go runtime reads GODEBUG before main, so only a new process image drops it.
 		return syscall.Exec(self, os.Args, append(kept, cleanedMark))
 	}
+	useHTTPProxyForHTTPS()
 	if err := disableCoreDumps(); err != nil {
 		return err
 	}
