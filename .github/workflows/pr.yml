@@ -1287,6 +1287,27 @@ jobs:
           if-no-files-found: error
           archive: false
 
+  test-credential-broker-linux:
+    name: Test / Credential broker (Linux)
+    needs: [changes]
+    if: ${{ needs.changes.outputs.src == 'true' || needs.changes.outputs.config == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: broker/go.mod
+          cache: false # it has no dependencies
+      - run: make test-credential-broker
+      # Installs the helper on the runner and attacks it as the user whose keys it holds.
+      - name: Test the installed helper
+        working-directory: broker
+        run: sudo env "PATH=$PATH" XUM_TEST_INSTALL=1 go test -count=1 -run TestInstalledHelper .
+
   build-credential-broker:
     name: Build / Credential broker (macOS)
     needs: [changes]
@@ -1520,6 +1541,7 @@ jobs:
       - build-macos
       - sign-macos
       - package-macos
+      - test-credential-broker-linux
       - build-credential-broker
       - sign-credential-broker
       - check-credential-broker

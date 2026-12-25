@@ -4069,7 +4069,7 @@ export class Config {
     });
   }
 
-  async updateCredentialStorage(storage: "keychain" | "file"): Promise<void> {
+  async updateCredentialStorage(storage: "protected" | "file"): Promise<void> {
     await this.editConfig((config) => {
       if (storage === "file") config.credentialStorage = "file";
       else delete config.credentialStorage;

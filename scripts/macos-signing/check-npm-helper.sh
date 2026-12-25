@@ -38,7 +38,7 @@ for tool in npm bun; do
       bun add --ignore-scripts --omit=optional "$tarball" >install.log 2>&1
     fi
   ) || fail "$tool could not install the package: $(tail -5 "$work/$tool/install.log")"
-  native="$(echo "$work/$tool"/node_modules/@coder/xum/dist/native)"
+  native="$work/$tool/node_modules/@coder/xum/dist/native"
   for name in x64 arm64; do
     codesign "${verify[@]}" "$native/xum-credential-broker-darwin-$name" || fail "$tool: the $name helper has no valid signature"
   done

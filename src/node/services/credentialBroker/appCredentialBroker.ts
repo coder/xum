@@ -7,24 +7,40 @@ import writeFileAtomic from "@/node/utils/writeFileAtomic";
 import { CredentialBroker, launchBroker } from "./credentialBroker";
 
 const FILE_NAME = `xum-credential-broker-${process.platform}-${process.arch}`;
+/** Where `xum credentials setup` installs the helper on Linux (see broker/store_linux.go). */
+export const INSTALLED_BROKER = "/usr/local/libexec/xum-credential-broker";
+
+/** The helper that this build ships, whether it exists or not. */
+export function shippedBrokerPath(distDir: string = path.resolve(__dirname, "../../..")): string {
+  return (
+    path
+      .join(distDir, "native", FILE_NAME)
+      // The system cannot start a program that is inside the app archive.
+      .replace(`app.asar${path.sep}`, `app.asar.unpacked${path.sep}`)
+  );
+}
 
 async function readIfPresent(file: string): Promise<Buffer | undefined> {
   return fs.readFile(file).catch(() => undefined);
 }
 
 /**
- * The desktop app and an npm `xum` share the Xum home, and so the references in it. An install
- * without a helper runs the copy that another one left there: the keychain knows the program by its
- * signature, not by its path.
+ * On macOS, the desktop app and an npm `xum` share the Xum home, and so the references in it. An
+ * install without a helper runs the copy that another one left there: the keychain knows the
+ * program by its signature, not by its path. On Linux the installed helper is the protected one;
+ * the shipped one only says that it is not set up.
  */
 export async function resolveBrokerBinary(
   xumHome: string,
-  distDir: string = path.resolve(__dirname, "../../..")
+  shipped: string = shippedBrokerPath(),
+  platform: NodeJS.Platform = process.platform
 ): Promise<string | undefined> {
-  const shipped = path
-    .join(distDir, "native", FILE_NAME)
-    // The system cannot start a program that is inside the app archive.
-    .replace(`app.asar${path.sep}`, `app.asar.unpacked${path.sep}`);
+  if (platform === "linux") {
+    for (const file of [INSTALLED_BROKER, shipped]) {
+      if ((await fs.stat(file).catch(() => undefined))?.isFile()) return file;
+    }
+    return undefined;
+  }
   const shared = path.join(xumHome, "runtime", "credential-broker", FILE_NAME);
   const [shippedBytes, sharedBytes] = await Promise.all([shipped, shared].map(readIfPresent));
   if (shippedBytes === undefined) return sharedBytes === undefined ? undefined : shared;

@@ -269,15 +269,14 @@ describe("CredentialBroker routing", () => {
 });
 
 test("an install without a helper uses the one that another install shared", async () => {
-  const name = `xum-credential-broker-${process.platform}-${process.arch}`;
-  const [desktop, npm, home] = ["desktop", "npm", "home"].map((dir) => path.join(root, dir));
-  const shipped = path.join(desktop, "native", name);
+  const [shipped, missing] = ["desktop", "npm"].map((dir) => path.join(root, dir, "helper"));
+  const home = path.join(root, "home");
   await fs.mkdir(path.dirname(shipped), { recursive: true });
-  expect(await resolveBrokerBinary(home, npm)).toBeUndefined();
+  expect(await resolveBrokerBinary(home, missing, "darwin")).toBeUndefined();
   for (const version of ["v1", "v2"]) {
     await fs.writeFile(shipped, version);
-    expect(await resolveBrokerBinary(home, desktop)).toBe(shipped);
-    const shared = (await resolveBrokerBinary(home, npm))!;
+    expect(await resolveBrokerBinary(home, shipped, "darwin")).toBe(shipped);
+    const shared = (await resolveBrokerBinary(home, missing, "darwin"))!;
     expect(await fs.readFile(shared, "utf-8")).toBe(version);
     expect((await fs.stat(shared)).mode & 0o777).toBe(0o700);
   }

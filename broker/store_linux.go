@@ -36,7 +36,10 @@ func openStore(string) (Store, error) {
 }
 
 func isolationGap() string {
+	self, _ := os.Executable()
 	switch {
+	case os.Geteuid() == os.Getuid() && self == installedPath:
+		return "the credential helper cannot change its user here (a container or service with no-new-privileges, or a nosuid file system)"
 	case os.Geteuid() == os.Getuid():
 		return "the credential helper is not set up on this computer (run: xum credentials setup)"
 	case os.Geteuid() == 0:

@@ -16,7 +16,8 @@ import type { TestApiOverrides } from "@/browser/testUtils";
 import { CredentialProtectionSettings } from "./CredentialProtectionSettings";
 
 const PROTECTED: CredentialStatus = {
-  storage: "keychain",
+  platform: "macos",
+  storage: "protected",
   protection: { state: "protected" },
   kept: [],
   leftovers: [],

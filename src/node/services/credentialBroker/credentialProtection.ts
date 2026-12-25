@@ -18,6 +18,11 @@ import { CredentialSealer } from "./credentialSealer";
 import { findLeftoverCredentialFiles } from "./leftoverCredentialFiles";
 import { sealProviderCredentials, type SealResult } from "./sealProviderCredentials";
 
+const PLATFORMS: Partial<Record<NodeJS.Platform, CredentialStatus["platform"]>> = {
+  darwin: "macos",
+  linux: "linux",
+};
+
 interface CredentialProtectionDeps {
   broker: CredentialBroker;
   config: Pick<Config, "rootDir" | "loadConfigOrDefault" | "updateCredentialStorage">;
@@ -54,14 +59,15 @@ export class CredentialProtection {
     await this.protect();
     const last = this.sealer.last;
     return {
-      storage: this.keepsFiles() ? "file" : "keychain",
+      platform: PLATFORMS[process.platform] ?? "other",
+      storage: this.keepsFiles() ? "file" : "protected",
       protection: last?.status ?? { state: "unprotected", reason: "the import failed" },
       kept: last?.kept ?? [],
       leftovers: await findLeftoverCredentialFiles(this.deps.config.rootDir),
     };
   }
 
-  async setStorage(storage: "keychain" | "file"): Promise<Result<CredentialStatus, string>> {
+  async setStorage(storage: "protected" | "file"): Promise<Result<CredentialStatus, string>> {
     const before = this.keepsFiles();
     try {
       // First, so that no import moves a credential back while it is written to the file.
@@ -70,7 +76,7 @@ export class CredentialProtection {
       if (storage === "file") await this.moveToFiles();
       return Ok(await this.status());
     } catch (error) {
-      await this.deps.config.updateCredentialStorage(before ? "file" : "keychain");
+      await this.deps.config.updateCredentialStorage(before ? "file" : "protected");
       await this.protect();
       return Err(getErrorMessage(error));
     }
@@ -83,7 +89,7 @@ export class CredentialProtection {
   private async seal(): Promise<SealResult> {
     if (this.keepsFiles()) {
       return {
-        status: { state: "unprotected", reason: "the Keychain is turned off in Settings" },
+        status: { state: "unprotected", reason: "the protection is turned off in Settings" },
         sealed: 0,
         kept: [],
       };

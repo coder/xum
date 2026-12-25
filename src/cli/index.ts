@@ -117,6 +117,10 @@ function startCli(): void {
     prepareHeadlessCommand("trust", env);
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     runMain(require("./trust") as CliModule);
+  } else if (subcommand === "credentials") {
+    process.argv.splice(env.firstArgIndex, 1);
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    runMain(require("./credentials") as CliModule);
   } else if (subcommand === "tool") {
     process.argv.splice(env.firstArgIndex, 1);
     // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -195,6 +199,9 @@ function startCli(): void {
     if (isCommandAvailable("trust", env)) {
       program.command("trust").description("Trust a project so repo-controlled automation can run");
     }
+    program
+      .command("credentials")
+      .description("Protect the provider keys that Xum stores (Linux: one-time setup)");
     program.command("server").description("Start the HTTP/WebSocket ORPC server");
     program.command("acp").description("ACP stdio interface for editor integration");
     program.command("api").description("Interact with the xum API via a running server");

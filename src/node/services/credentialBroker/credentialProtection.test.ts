@@ -76,8 +76,8 @@ test("going back to files restores every credential and stays off until it is tu
   await protection.start();
   expect(await providersFile()).toBe(file);
 
-  expect(await protection.setStorage("keychain")).toMatchObject({
-    data: { storage: "keychain", protection: { state: "protected" } },
+  expect(await protection.setStorage("protected")).toMatchObject({
+    data: { storage: "protected", protection: { state: "protected" } },
   });
   expect(await providersFile()).not.toContain("SYNTH");
 });
@@ -94,7 +94,7 @@ test("a refused confirmation changes nothing", async () => {
   });
   expect(await providersFile()).toBe(before);
   expect(mcp).toEqual(references);
-  expect((await protection.status()).storage).toBe("keychain");
+  expect((await protection.status()).storage).toBe("protected");
 });
 
 test("the startup cleanup keeps every credential that is in use", async () => {

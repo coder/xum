@@ -2,8 +2,10 @@ import { z } from "zod";
 import { ResultSchema } from "./result";
 
 export const CredentialStatusSchema = z.object({
-  /** The setting: "file" keeps credentials in the config files, also where the keychain works. */
-  storage: z.enum(["keychain", "file"]),
+  /** Where the backend runs: each system protects the store in its own way. */
+  platform: z.enum(["macos", "linux", "other"]),
+  /** The setting: "file" keeps credentials in the config files, also where a protected store works. */
+  storage: z.enum(["protected", "file"]),
   protection: z.discriminatedUnion("state", [
     z.object({ state: z.literal("protected") }),
     z.object({ state: z.literal("unprotected"), reason: z.string() }),
@@ -17,9 +19,9 @@ export type CredentialStatus = z.infer<typeof CredentialStatusSchema>;
 
 export const credentials = {
   status: { input: z.void(), output: CredentialStatusSchema },
-  /** "file" moves every credential back to the config files, after a confirmation on the Mac. */
+  /** "file" moves every credential back to the config files, after a confirmation outside Xum. */
   setStorage: {
-    input: z.object({ storage: z.enum(["keychain", "file"]) }),
+    input: z.object({ storage: z.enum(["protected", "file"]) }),
     output: ResultSchema(CredentialStatusSchema, z.string()),
   },
 };

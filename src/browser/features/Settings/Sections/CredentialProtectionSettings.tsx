@@ -6,25 +6,21 @@ import { useAPI, useLiveAPI } from "@/browser/contexts/API";
 import type { CredentialStatus } from "@/common/orpc/schemas/credentials";
 import { getErrorMessage } from "@/common/utils/errors";
 
-const TITLE = "Keep provider keys in the macOS Keychain";
+const TITLE = "Protect provider keys";
 
-function Detail(props: { status: CredentialStatus }) {
-  const { protection, storage } = props.status;
-  if (protection.state === "protected") {
-    return (
-      <>
-        Provider keys and sign-ins are in the Keychain. Agents and other programs you run cannot
-        read them. When you turn this off, macOS asks you to confirm, and Xum writes them back to
-        its config files. Do that before you go back to an older version of Xum.
-      </>
-    );
-  }
-  return (
-    <>
-      Provider keys and sign-ins are in files in the Xum home folder, which every program you run
-      can read{storage === "file" ? "." : `: ${protection.reason}.`}
-    </>
-  );
+const PROTECTED_DETAIL: Record<CredentialStatus["platform"], string> = {
+  macos:
+    "Provider keys and sign-ins are in the macOS Keychain. Agents and other programs you run cannot read them. When you turn this off, macOS asks you to confirm, and Xum writes them back to its config files. Do that before you go back to an older version of Xum.",
+  linux:
+    "Provider keys and sign-ins are in a store that only Xum's credential helper can read, not agents or other programs you run. To go back to an older version of Xum, first run “sudo /usr/local/libexec/xum-credential-broker allow-export”, then turn this off. Xum writes the keys back to its config files.",
+  other: "Provider keys and sign-ins are in a protected store.",
+};
+
+function detailOf({ platform, protection, storage }: CredentialStatus): string {
+  if (protection.state === "protected") return PROTECTED_DETAIL[platform];
+  const where =
+    "Provider keys and sign-ins are in files in the Xum home folder, which every program you run can read";
+  return storage === "file" ? `${where}.` : `${where}: ${protection.reason}.`;
 }
 
 /** Where provider credentials are stored, with what the user should still do about old copies. */
@@ -56,7 +52,7 @@ export function CredentialProtectionSettings() {
     setSaving(true);
     setError(null);
     try {
-      const result = await api.credentials.setStorage({ storage: enabled ? "keychain" : "file" });
+      const result = await api.credentials.setStorage({ storage: enabled ? "protected" : "file" });
       if (result.success) setStatus(result.data);
       else setError(result.error);
     } catch (err) {
@@ -80,9 +76,7 @@ export function CredentialProtectionSettings() {
             <Icon className="h-4 w-4 shrink-0" aria-hidden />
             {TITLE}
           </h3>
-          <p className="text-content-secondary mt-1 text-xs">
-            <Detail status={status} />
-          </p>
+          <p className="text-content-secondary mt-1 text-xs">{detailOf(status)}</p>
         </div>
         <Switch
           checked={isProtected}

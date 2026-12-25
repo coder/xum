@@ -35,6 +35,8 @@ func adminCommand(args []string) (bool, error) {
 // install copies this program to a folder that only root writes, and makes it run as a system user
 // that owns the stored credentials. Running it again updates the program and keeps them.
 func install([]string) error {
+	// Xum starts this with umask 077, which would close the folders to the users of the helper.
+	syscall.Umask(0o022)
 	account, err := user.Lookup(systemUser)
 	if err != nil {
 		out, err := exec.Command("useradd", "--system", "--no-create-home", "--shell", "/usr/sbin/nologin", systemUser).CombinedOutput()

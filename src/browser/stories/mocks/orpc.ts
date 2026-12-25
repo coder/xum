@@ -508,11 +508,12 @@ let mockViewDomainsRevision = 0;
 
 function mockCredentialStatus(storage: CredentialStatus["storage"]): CredentialStatus {
   return {
+    platform: "macos",
     storage,
     protection:
-      storage === "keychain"
+      storage === "protected"
         ? { state: "protected" }
-        : { state: "unprotected", reason: "the Keychain is turned off in Settings" },
+        : { state: "unprotected", reason: "the protection is turned off in Settings" },
     kept: [],
     leftovers: [],
   };
@@ -774,7 +775,7 @@ export function createMockORPCClient(options: MockORPCClientOptions = {}): APICl
   let keepScreenAwake = initialKeepScreenAwake;
   let toolSearchEnabled = true;
   let bashAiProxyEnabled = false;
-  let credentialStatus = options.credentialStatus ?? mockCredentialStatus("keychain");
+  let credentialStatus = options.credentialStatus ?? mockCredentialStatus("protected");
   let agentHeartbeatsEnabled = false;
   let runtimeEnablement: Record<string, boolean> = initialRuntimeEnablement ?? {
     local: true,
@@ -2821,7 +2822,7 @@ export function createMockORPCClient(options: MockORPCClientOptions = {}): APICl
     },
     credentials: {
       status: () => Promise.resolve(credentialStatus),
-      setStorage: (input: { storage: "keychain" | "file" }) => {
+      setStorage: (input: { storage: "protected" | "file" }) => {
         credentialStatus = mockCredentialStatus(input.storage);
         return Promise.resolve({ success: true as const, data: credentialStatus });
       },

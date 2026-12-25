@@ -632,10 +632,10 @@ export const SETTING_DEFINITIONS = {
   },
   "credential-storage": {
     section: "providers",
-    label: "Keep provider keys in the macOS Keychain",
+    label: "Protect provider keys",
     description:
       "Where Xum stores provider keys and sign-ins, and old copies that still hold them.",
-    keywords: ["credentials", "plaintext", "downgrade", "touch id"],
+    keywords: ["credentials", "keychain", "plaintext", "downgrade", "touch id"],
   },
   "bash-ai-calls": {
     section: "providers",
