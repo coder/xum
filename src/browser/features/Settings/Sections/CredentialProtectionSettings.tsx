@@ -23,10 +23,39 @@ function detailOf({ platform, protection, storage }: CredentialStatus): string {
   return storage === "file" ? `${where}.` : `${where}: ${protection.reason}.`;
 }
 
-/** Where provider credentials are stored, with what the user should still do about old copies. */
-export function CredentialProtectionSettings() {
+function KeptCredentials({ kept }: Pick<CredentialStatus, "kept">) {
+  if (kept.length === 0) return null;
+  return (
+    <div className="text-content-secondary text-xs">
+      Still in a file:
+      <ul className="mt-1 list-disc pl-4 break-words">
+        {kept.map(({ provider, field, reason }) => (
+          <li key={`${provider} ${field}`}>
+            {provider} ({field}): {reason}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function LeftoverCopies({ leftovers }: Pick<CredentialStatus, "leftovers">) {
+  if (leftovers.length === 0) return null;
+  return (
+    <div className="text-content-secondary text-xs">
+      Old copies in the Xum home folder still hold keys. Delete them, then replace those keys at
+      their providers, because other programs could have read them:
+      <ul className="mt-1 list-disc pl-4 font-mono break-all">
+        {leftovers.map((name) => (
+          <li key={name}>{name}</li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function useCredentialStorage() {
   const { api } = useAPI();
-  const offline = useLiveAPI() == null;
   const [status, setStatus] = useState<CredentialStatus | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -62,7 +91,15 @@ export function CredentialProtectionSettings() {
     }
   };
 
-  if (status === null) return error && <p className="text-error text-xs">{error}</p>;
+  return { status, saving, error, change };
+}
+
+/** Where provider credentials are stored, with what the user should still do about old copies. */
+export function CredentialProtectionSettings() {
+  const { status, saving, error, change } = useCredentialStorage();
+  const offline = useLiveAPI() == null;
+  const errorLine = error && <p className="text-error text-xs">{error}</p>;
+  if (status === null) return errorLine;
 
   const isProtected = status.protection.state === "protected";
   // Without a helper that works here, the switch could only fail.
@@ -85,30 +122,9 @@ export function CredentialProtectionSettings() {
           aria-label={TITLE}
         />
       </div>
-      {error && <p className="text-error text-xs">{error}</p>}
-      {status.kept.length > 0 && (
-        <div className="text-content-secondary text-xs">
-          Still in a file:
-          <ul className="mt-1 list-disc pl-4 break-words">
-            {status.kept.map(({ provider, field, reason }) => (
-              <li key={`${provider} ${field}`}>
-                {provider} ({field}): {reason}
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
-      {status.leftovers.length > 0 && (
-        <div className="text-content-secondary text-xs">
-          Old copies in the Xum home folder still hold keys. Delete them, then replace those keys at
-          their providers, because other programs could have read them:
-          <ul className="mt-1 list-disc pl-4 font-mono break-all">
-            {status.leftovers.map((name) => (
-              <li key={name}>{name}</li>
-            ))}
-          </ul>
-        </div>
-      )}
+      {errorLine}
+      <KeptCredentials kept={status.kept} />
+      <LeftoverCopies leftovers={status.leftovers} />
     </div>
   );
 }

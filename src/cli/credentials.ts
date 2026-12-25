@@ -42,24 +42,27 @@ async function setup(): Promise<number> {
       return 1;
     }
     await fs.chmod(helper, 0o755);
-    const isRoot = process.getuid?.() === 0;
-    if (!isRoot) console.log("Installing the credential helper needs administrator rights.");
-    const code = isRoot
-      ? await run(helper, ["install"])
-      : await run("sudo", ["--", helper, "install"]);
-    if (code !== 0) return code;
-    if (isRoot) {
-      console.log("Xum itself must run as another user than root to use it.");
-      return 0;
-    }
-    const { hello, stop } = await launchBroker(INSTALLED_BROKER, []);
-    stop();
-    if (hello.isolated) return 0;
-    console.error(`The helper is installed but does not protect keys here: ${hello.reason ?? ""}`);
-    return 1;
+    return process.getuid?.() === 0 ? await installAsRoot(helper) : await installWithSudo(helper);
   } finally {
     await fs.rm(temp, { recursive: true, force: true });
   }
+}
+
+async function installAsRoot(helper: string): Promise<number> {
+  const code = await run(helper, ["install"]);
+  if (code === 0) console.log("Xum itself must run as another user than root to use it.");
+  return code;
+}
+
+async function installWithSudo(helper: string): Promise<number> {
+  console.log("Installing the credential helper needs administrator rights.");
+  const code = await run("sudo", ["--", helper, "install"]);
+  if (code !== 0) return code;
+  const { hello, stop } = await launchBroker(INSTALLED_BROKER, []);
+  stop();
+  if (hello.isolated) return 0;
+  console.error(`The helper is installed but does not protect keys here: ${hello.reason ?? ""}`);
+  return 1;
 }
 
 export async function main(): Promise<number> {

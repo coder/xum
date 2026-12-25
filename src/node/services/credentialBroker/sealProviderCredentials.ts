@@ -121,6 +121,20 @@ function isPlain({ value }: SecretSlot): boolean {
   return !isCredentialPlaceholder(value) && !value.startsWith("op://");
 }
 
+/** Puts credentials in place of the field names: "self" is the one that is stored now. */
+function namedGrants(
+  grants: Record<string, string>,
+  field: string,
+  ids: ReadonlyMap<string, string>
+): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(grants).flatMap(([from, to]) => {
+      const id = to === field ? "self" : ids.get(to);
+      return id === undefined ? [] : [[from, id]];
+    })
+  );
+}
+
 /** Stores the secrets of a group in their order, so a grant names a credential that exists. */
 async function storeGroup(group: PlannedGroup, broker: CredentialBroker): Promise<MovedGroup> {
   const ids = new Map<string, string>();
@@ -133,15 +147,11 @@ async function storeGroup(group: PlannedGroup, broker: CredentialBroker): Promis
         if (!use.origins && !use.exchange) {
           throw new Error("Xum does not know which server gets it");
         }
-        const grants = Object.entries(use.grants ?? {}).map(([from, to]) => [
-          from,
-          to === field ? "self" : ids.get(to),
-        ]);
         id = await broker.store({
           value: slot.value,
           label: `${group.provider} ${slot.path.join(".")}`,
           ...use,
-          ...(use.grants ? { grants: Object.fromEntries(grants) as Record<string, string> } : {}),
+          grants: use.grants && namedGrants(use.grants, field, ids),
         });
         moved.secrets.push({ slot, id });
       }

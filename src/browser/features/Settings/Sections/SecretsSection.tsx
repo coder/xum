@@ -85,6 +85,16 @@ function toRow(secret: Secret): SecretRow {
     : { ...secret, saved: secret.value as string };
 }
 
+function withEditedValue(row: SecretRow, value: Secret["value"]): SecretRow {
+  return { ...row, value: value === "" ? (row.saved ?? "") : value };
+}
+
+/** What the value field shows: a saved value never reaches the client. */
+function editableText(value: Secret["value"]): string {
+  if (isSecretReferenceValue(value)) return value.secret;
+  return typeof value === "string" && savedSecretKey(value) === undefined ? value : "";
+}
+
 function secretValuesEqual(a: Secret["value"], b: Secret["value"]): boolean {
   if (typeof a === "string" && typeof b === "string") {
     return a === b;
@@ -412,8 +422,7 @@ export const SecretsSection: React.FC = () => {
   const updateSecretValue = useCallback((index: number, value: Secret["value"]) => {
     setSecrets((prev) => {
       const next = [...prev];
-      const existing: SecretRow = next[index] ?? { key: "", value: "" };
-      next[index] = { ...existing, value: value === "" ? (existing.saved ?? "") : value };
+      next[index] = withEditedValue(next[index] ?? { key: "", value: "" }, value);
       return next;
     });
   }, []);
@@ -753,15 +762,7 @@ export const SecretsSection: React.FC = () => {
                 ) : (
                   <input
                     type={visibleSecrets.has(index) ? "text" : "password"}
-                    value={
-                      typeof secret.value === "string"
-                        ? isSaved
-                          ? ""
-                          : secret.value
-                        : isSecretReferenceValue(secret.value)
-                          ? secret.value.secret
-                          : ""
-                    }
+                    value={editableText(secret.value)}
                     onChange={(e) => updateSecretValue(index, e.target.value)}
                     placeholder={isSaved ? "Saved. Type to replace" : "secret value"}
                     aria-label="Secret value"

@@ -19,49 +19,62 @@ export function hasPlainMcpSecret({ tokens, clientInformation }: MCPOAuthStoredC
   );
 }
 
+interface SealBatch {
+  broker: Pick<CredentialBroker, "store" | "remove">;
+  serverUrl: string;
+  ids: string[];
+}
+
+/** Stores a plain value and returns its placeholder. Any other value stays as it is. */
+async function sealValue<T extends string | undefined>(
+  { broker, serverUrl, ids }: SealBatch,
+  name: string,
+  value: T,
+  placesOf: () => CredentialUse
+): Promise<T | string> {
+  if (!isPlain(value)) return value;
+  const id = await broker.store({ value, label: `MCP ${name} for ${serverUrl}`, ...placesOf() });
+  ids.push(id);
+  return id;
+}
+
+function exchangeAt(endpoint: string | undefined): string[] {
+  if (endpoint === undefined) throw new Error("Xum does not know the token endpoint");
+  return [endpoint];
+}
+
 /** Stores the secrets of one MCP sign-in in the broker: all of them, or it throws and none. */
 export async function sealMcpCredentials(
   credentials: MCPOAuthStoredCredentials,
-  broker: Pick<CredentialBroker, "store" | "remove">
+  broker: SealBatch["broker"]
 ): Promise<SealedMcpCredentials> {
   const { serverUrl, tokens, clientInformation: client } = credentials;
-  const endpoint = tokens?.token_endpoint ?? client?.token_endpoint;
-  const ids: string[] = [];
-  const store = async (value: string, name: string, use: CredentialUse): Promise<string> => {
-    const id = await broker.store({ value, label: `MCP ${name} for ${serverUrl}`, ...use });
-    ids.push(id);
-    return id;
-  };
-  const exchange = () => {
-    if (endpoint === undefined) throw new Error("Xum does not know the token endpoint");
-    return [endpoint];
-  };
+  const batch: SealBatch = { broker, serverUrl, ids: [] };
+  const exchange = () => exchangeAt(tokens?.token_endpoint ?? client?.token_endpoint);
   try {
     const next: MCPOAuthStoredCredentials = { ...credentials };
     if (tokens) {
-      const access = isPlain(tokens.access_token)
-        ? await store(tokens.access_token, "access token", {
-            origins: [new URL(serverUrl).origin],
-            headers: ["authorization"],
-          })
-        : tokens.access_token;
-      const refresh = isPlain(tokens.refresh_token)
-        ? await store(tokens.refresh_token, "refresh token", {
-            exchange: exchange(),
-            grants: { access_token: access, refresh_token: "self" },
-          })
-        : tokens.refresh_token;
+      const access = await sealValue(batch, "access token", tokens.access_token, () => ({
+        origins: [new URL(serverUrl).origin],
+        headers: ["authorization"],
+      }));
+      const refresh = await sealValue(batch, "refresh token", tokens.refresh_token, () => ({
+        exchange: exchange(),
+        grants: { access_token: access, refresh_token: "self" },
+      }));
       // Nothing reads the ID token, and it names the user.
       const { id_token: _unused, ...rest } = tokens;
       next.tokens = { ...rest, access_token: access, refresh_token: refresh };
     }
-    if (client && isPlain(client.client_secret)) {
-      const secret = await store(client.client_secret, "client secret", { exchange: exchange() });
+    if (client) {
+      const secret = await sealValue(batch, "client secret", client.client_secret, () => ({
+        exchange: exchange(),
+      }));
       next.clientInformation = { ...client, client_secret: secret };
     }
-    return { credentials: next, ids };
+    return { credentials: next, ids: batch.ids };
   } catch (error) {
-    await Promise.allSettled(ids.map((id) => broker.remove(id)));
+    await Promise.allSettled(batch.ids.map((id) => broker.remove(id)));
     throw error;
   }
 }

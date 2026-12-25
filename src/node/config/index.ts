@@ -381,6 +381,11 @@ function parseOptionalBoolean(value: unknown): boolean | undefined {
   return typeof value === "boolean" ? value : undefined;
 }
 
+/** Only the opt-out is kept, so "protected" leaves no key behind. */
+function parseCredentialStorage(value: unknown): "file" | undefined {
+  return value === "file" ? value : undefined;
+}
+
 function parseUpdateChannel(value: unknown): UpdateChannel | undefined {
   if (value === "stable" || value === "nightly" || value === "npm") {
     return value;
@@ -3449,7 +3454,7 @@ export class Config {
       keepScreenAwake: parseOptionalBoolean(parsed.keepScreenAwake),
       toolSearchEnabled: parseOptionalBoolean(parsed.toolSearchEnabled),
       bashAiProxyEnabled: parseOptionalBoolean(parsed.bashAiProxyEnabled),
-      credentialStorage: parsed.credentialStorage === "file" ? "file" : undefined,
+      credentialStorage: parseCredentialStorage(parsed.credentialStorage),
       agentHeartbeatsEnabled: parseOptionalBoolean(parsed.agentHeartbeatsEnabled),
       heartbeatDefaultPrompt: parseOptionalNonEmptyString(parsed.heartbeatDefaultPrompt),
       heartbeatDefaultIntervalMs: parseOptionalHeartbeatIntervalMs(
@@ -3605,7 +3610,7 @@ export class Config {
       if (parseOptionalBoolean(config.bashAiProxyEnabled) === true) {
         data.bashAiProxyEnabled = true;
       }
-      if (config.credentialStorage === "file") data.credentialStorage = "file";
+      data.credentialStorage = parseCredentialStorage(config.credentialStorage);
 
       if (parseOptionalBoolean(config.agentHeartbeatsEnabled) === true) {
         data.agentHeartbeatsEnabled = true;

@@ -47,6 +47,22 @@ import { initializeXumHomeTransition } from "@/node/compat/xumTransition";
 
 ignoreInspectorSignal();
 
+interface CliModule {
+  main: () => Promise<number>;
+}
+
+/** Commands that parse the arguments after their name themselves. Each loads only when it runs. */
+const SELF_CONTAINED_COMMANDS = new Map<string | undefined, () => void>([
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  ["credentials", () => runMain(require("./credentials") as CliModule)],
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  ["tool", () => runMain(require("./tool") as CliModule)],
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  ["server", () => void require("./server")],
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  ["acp", () => void require("./acp")],
+]);
+
 void bootstrapCli();
 
 async function bootstrapCli(): Promise<void> {
@@ -62,10 +78,6 @@ async function bootstrapCli(): Promise<void> {
     // Startup-time compatibility work must never stop the CLI or corrupt command output.
   }
   startCli();
-}
-
-interface CliModule {
-  main: () => Promise<number>;
 }
 
 /** Runs a subcommand module's main() and exits with its code. */
@@ -93,6 +105,7 @@ function prepareHeadlessCommand(command: "run" | "workflow" | "trust", env: CliE
 function startCli(): void {
   const env = detectCliEnvironment();
   const subcommand = getSubcommand(process.argv, env);
+  const startSelfContained = SELF_CONTAINED_COMMANDS.get(subcommand);
 
   function launchDesktop(): void {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -117,22 +130,9 @@ function startCli(): void {
     prepareHeadlessCommand("trust", env);
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     runMain(require("./trust") as CliModule);
-  } else if (subcommand === "credentials") {
+  } else if (startSelfContained) {
     process.argv.splice(env.firstArgIndex, 1);
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    runMain(require("./credentials") as CliModule);
-  } else if (subcommand === "tool") {
-    process.argv.splice(env.firstArgIndex, 1);
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    runMain(require("./tool") as CliModule);
-  } else if (subcommand === "server") {
-    process.argv.splice(env.firstArgIndex, 1);
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    require("./server");
-  } else if (subcommand === "acp") {
-    process.argv.splice(env.firstArgIndex, 1);
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    require("./acp");
+    startSelfContained();
   } else if (subcommand === "api") {
     process.argv.splice(env.firstArgIndex, 1);
     // Must use native import() to load ESM module - trpc-cli requires ESM with top-level await.

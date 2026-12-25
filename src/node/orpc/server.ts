@@ -172,6 +172,27 @@ function extractBearerToken(header: string | undefined): string | null {
   const token = header.slice(7).trim();
   return token.length ? token : null;
 }
+
+type ServerTokens = Pick<OrpcServerOptions, "authToken" | "lockToken">;
+
+/** Turns the lock token into authToken, the only one that the token checks know. */
+function acceptLockToken(
+  headers: http.IncomingHttpHeaders,
+  { authToken, lockToken }: ServerTokens
+): http.IncomingHttpHeaders {
+  const presented = extractBearerToken(headers.authorization);
+  if (authToken && lockToken && presented && safeEq(presented, lockToken)) {
+    headers.authorization = `Bearer ${authToken.trim()}`;
+  }
+  return headers;
+}
+
+function acceptLockTokenMiddleware(tokens: ServerTokens): express.RequestHandler {
+  return (req, _res, next) => {
+    acceptLockToken(req.headers, tokens);
+    next();
+  };
+}
 function escapeHtmlAttribute(value: string): string {
   return value
     .replaceAll("&", "&amp;")
@@ -1018,18 +1039,8 @@ export async function createOrpcServer({
 }: OrpcServerOptions): Promise<OrpcServer> {
   // Express app setup
   const app = express();
-  // Every token check below knows only authToken.
-  function acceptLockToken(headers: http.IncomingHttpHeaders): http.IncomingHttpHeaders {
-    const presented = extractBearerToken(headers.authorization);
-    if (authToken && lockToken && presented && safeEq(presented, lockToken)) {
-      headers.authorization = `Bearer ${authToken.trim()}`;
-    }
-    return headers;
-  }
-  app.use((req, _res, next) => {
-    acceptLockToken(req.headers);
-    next();
-  });
+  const tokens = { authToken, lockToken };
+  app.use(acceptLockTokenMiddleware(tokens));
 
   app.use((req, res, next) => {
     const requestPath = splitRequestUrlPathAndQuery(req.url);
@@ -1924,7 +1935,7 @@ export async function createOrpcServer({
       socket.isAlive = true;
     });
 
-    const headers = acceptLockToken(extractWsHeaders(req));
+    const headers = acceptLockToken(extractWsHeaders(req), tokens);
     // Use Object.defineProperties to copy all property descriptors from
     // the base context as own-properties (required by oRPC's internal
     // property enumeration) while preserving any lazily-resolving getters.

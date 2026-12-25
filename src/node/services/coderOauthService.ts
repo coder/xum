@@ -111,6 +111,35 @@ interface CoderOauthClient {
 }
 
 /** Token endpoint result; invalidGrant distinguishes dead refresh tokens from transient errors. */
+type CoderTokenRequest = {
+  deploymentUrl: string;
+  sessionId: string;
+  client: CoderOauthClient;
+} & (
+  | { kind: "exchange"; code: string; redirectUri: string; codeVerifier: string }
+  | { kind: "refresh"; refreshToken: string }
+);
+
+/** The form of a token request, with the stored credentials in it (see brokeredInit). */
+function buildCoderTokenRequest(input: CoderTokenRequest): {
+  body: URLSearchParams;
+  secrets: string[];
+} {
+  const { clientId, clientSecret } = input.client;
+  if (input.kind === "refresh") {
+    const { refreshToken } = input;
+    return {
+      body: buildCoderRefreshBody({ clientId, clientSecret, refreshToken }),
+      secrets: [clientSecret, refreshToken],
+    };
+  }
+  const { code, redirectUri, codeVerifier } = input;
+  return {
+    body: buildCoderTokenExchangeBody({ clientId, clientSecret, code, redirectUri, codeVerifier }),
+    secrets: [clientSecret],
+  };
+}
+
 type CoderTokenRequestResult =
   | { success: true; auth: CoderOauthAuth }
   | { success: false; error: string; invalidGrant: boolean };
@@ -1921,10 +1950,7 @@ export class CoderOauthService {
         // yet the exchange already consumed the stored refresh token. Like the
         // CAS-lost path below, revoke the orphaned rotation (best-effort) so a
         // full-privilege token no tracking references cannot stay alive.
-        // The credential broker replaces the token in place: the stored reference still names it.
-        if (result.auth.refresh !== current.refresh) {
-          yield* self.revokeTokensEffect(result.auth.deploymentUrl, result.auth);
-        }
+        yield* self.revokeReplacementEffect(result.auth, current);
         return yield* Effect.fail(new CoderOauthError({ reason: persistResult.error }));
       }
 
@@ -1984,23 +2010,7 @@ export class CoderOauthService {
    */
   private requestTokensEffect(
     tokenEndpoint: string,
-    input:
-      | {
-          kind: "exchange";
-          deploymentUrl: string;
-          sessionId: string;
-          client: CoderOauthClient;
-          code: string;
-          redirectUri: string;
-          codeVerifier: string;
-        }
-      | {
-          kind: "refresh";
-          deploymentUrl: string;
-          sessionId: string;
-          client: CoderOauthClient;
-          refreshToken: string;
-        },
+    input: CoderTokenRequest,
     // Always time-bounded; exchanges additionally pass the flow's abort
     // signal so Cancel/flow-timeout kills the in-flight round-trip.
     signal?: AbortSignal
@@ -2013,21 +2023,7 @@ export class CoderOauthService {
         // inside the pre-Effect try/catch, so sync throws must take the same
         // caught path (and mock fetches may return non-Promises).
         try: async () => {
-          const body =
-            input.kind === "exchange"
-              ? buildCoderTokenExchangeBody({
-                  clientId: input.client.clientId,
-                  clientSecret: input.client.clientSecret,
-                  code: input.code,
-                  redirectUri: input.redirectUri,
-                  codeVerifier: input.codeVerifier,
-                })
-              : buildCoderRefreshBody({
-                  clientId: input.client.clientId,
-                  clientSecret: input.client.clientSecret,
-                  refreshToken: input.refreshToken,
-                });
-
+          const { body, secrets } = buildCoderTokenRequest(input);
           const timeoutSignal = AbortSignal.timeout(TOKEN_REQUEST_TIMEOUT_MS);
           return await fetch(
             tokenEndpoint,
@@ -2038,10 +2034,7 @@ export class CoderOauthService {
                 body,
                 signal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal,
               },
-              [
-                input.client.clientSecret,
-                input.kind === "refresh" ? input.refreshToken : undefined,
-              ],
+              secrets,
               { exchange: true }
             )
           );
@@ -2115,6 +2108,19 @@ export class CoderOauthService {
         })
       )
     );
+  }
+
+  /**
+   * Revokes the tokens that `replacement` got, while `stored` stays the saved login. The credential
+   * broker replaces a token in place: the saved reference then names the new one, so it must live.
+   */
+  private revokeReplacementEffect(
+    replacement: CoderOauthAuth,
+    stored: CoderOauthAuth
+  ): Effect.Effect<void> {
+    return replacement.refresh === stored.refresh
+      ? Effect.void
+      : this.revokeTokensEffect(replacement.deploymentUrl, replacement);
   }
 
   /** Best-effort RFC 7009 revocation; failures are logged, never surfaced. */

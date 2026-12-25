@@ -24,36 +24,40 @@ async function readIfPresent(file: string): Promise<Buffer | undefined> {
   return fs.readFile(file).catch(() => undefined);
 }
 
+/** The installed helper is the protected one; the shipped one only says that it is not set up. */
+async function resolveLinuxBroker(shipped: string): Promise<string | undefined> {
+  for (const file of [INSTALLED_BROKER, shipped]) {
+    if ((await fs.stat(file).catch(() => undefined))?.isFile()) return file;
+  }
+  return undefined;
+}
+
+async function shareBroker(shared: string, helper: Buffer): Promise<void> {
+  try {
+    await fs.mkdir(path.dirname(shared), { recursive: true, mode: 0o700 });
+    await writeFileAtomic(shared, helper, { mode: 0o700 });
+  } catch (error) {
+    log.warn("[credential-broker] could not share the helper with other installs", {
+      error: getErrorMessage(error),
+    });
+  }
+}
+
 /**
  * On macOS, the desktop app and an npm `xum` share the Xum home, and so the references in it. An
  * install without a helper runs the copy that another one left there: the keychain knows the
- * program by its signature, not by its path. On Linux the installed helper is the protected one;
- * the shipped one only says that it is not set up.
+ * program by its signature, not by its path.
  */
 export async function resolveBrokerBinary(
   xumHome: string,
   shipped: string = shippedBrokerPath(),
   platform: NodeJS.Platform = process.platform
 ): Promise<string | undefined> {
-  if (platform === "linux") {
-    for (const file of [INSTALLED_BROKER, shipped]) {
-      if ((await fs.stat(file).catch(() => undefined))?.isFile()) return file;
-    }
-    return undefined;
-  }
+  if (platform === "linux") return resolveLinuxBroker(shipped);
   const shared = path.join(xumHome, "runtime", "credential-broker", FILE_NAME);
   const [shippedBytes, sharedBytes] = await Promise.all([shipped, shared].map(readIfPresent));
   if (shippedBytes === undefined) return sharedBytes === undefined ? undefined : shared;
-  if (sharedBytes?.equals(shippedBytes) !== true) {
-    try {
-      await fs.mkdir(path.dirname(shared), { recursive: true, mode: 0o700 });
-      await writeFileAtomic(shared, shippedBytes, { mode: 0o700 });
-    } catch (error) {
-      log.warn("[credential-broker] could not share the helper with other installs", {
-        error: getErrorMessage(error),
-      });
-    }
-  }
+  if (sharedBytes?.equals(shippedBytes) !== true) await shareBroker(shared, shippedBytes);
   return shipped;
 }
 

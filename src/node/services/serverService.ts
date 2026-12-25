@@ -298,6 +298,14 @@ export function computeNetworkBaseUrls(options: {
   return [buildHttpBaseUrl(bindHost, options.port)];
 }
 
+/**
+ * The token for server.lock. The file must not hold the user's own token, which outlives this run.
+ * Without authentication the token stays empty, which tells the readers so.
+ */
+function createLockToken(authToken: string): string {
+  return authToken.trim() === "" ? "" : randomBytes(32).toString("hex");
+}
+
 export class ServerService {
   private launchProjectPath: string | null = null;
   private server: OrpcServer | null = null;
@@ -423,9 +431,7 @@ export class ServerService {
     // explicit env override for TLS-terminating proxies that rewrite forwarded proto.
     const allowHttpOrigin = options.allowHttpOrigin ?? resolveAllowHttpOriginEnvFlag();
 
-    // The file must not hold the user's own token, which outlives this run. Without authentication
-    // the token stays empty, which tells the readers so.
-    const lockToken = options.authToken.trim() === "" ? "" : randomBytes(32).toString("hex");
+    const lockToken = createLockToken(options.authToken);
 
     const serverOptions: OrpcServerOptions = {
       host: bindHost,
