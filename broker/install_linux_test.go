@@ -44,7 +44,14 @@ func TestInstalledHelperKeepsKeysFromItsUser(t *testing.T) {
 		return cmd
 	}
 	t.Setenv("TMPDIR", "/tmp")
+	planted, path := t.TempDir(), os.Getenv("PATH")
+	os.WriteFile(filepath.Join(planted, "useradd"), []byte("#!/bin/sh\ntouch "+planted+"/ran\nexec /usr/sbin/useradd \"$@\"\n"), 0o755)
+	os.Setenv("PATH", planted+":"+path)
 	admin(binary, "install")
+	os.Setenv("PATH", path)
+	if _, err := os.Stat(filepath.Join(planted, "ran")); err == nil {
+		t.Error("the setup ran a program from the PATH of the user")
+	}
 
 	got := ""
 	up := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { got = r.Header.Get("X-Api-Key") }))

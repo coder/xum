@@ -50,9 +50,13 @@ describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)("setup
   test("a program that changes the helper during the password prompt installs nothing of its own", async () => {
     await shipHelper({ isolated: true });
     const original = await fs.readFile(paths.shipped);
+    // sudo can keep the PATH of the user.
+    for (const name of ["mktemp", "sha256sum"])
+      await script(name, `touch '${dir}/ran'; echo '${dir}'`);
     await script("sudo", `shift; echo 'echo evil' > '${paths.shipped}'; exec "$@"`);
     expect(await setup(paths, "linux")).toBe(0);
     expect(await fs.readFile(paths.installed)).toEqual(original);
+    expect(await fs.readdir(dir)).not.toContain("ran");
 
     await fs.rm(paths.installed);
     await fs.writeFile(paths.shipped, original);

@@ -12,6 +12,10 @@ import (
 	"syscall"
 )
 
+// Folders that only root writes, also on NixOS. sudo can keep the PATH of the user, who could put
+// another useradd first.
+const adminPath = "/usr/sbin:/usr/bin:/sbin:/bin:/run/current-system/sw/bin"
+
 // adminCommand runs the commands that need root. It returns false when args hold none.
 func adminCommand(args []string) (bool, error) {
 	if len(args) == 0 {
@@ -25,6 +29,7 @@ func adminCommand(args []string) (bool, error) {
 	if os.Getuid() != 0 {
 		return true, errors.New("this command needs administrator rights (use sudo)")
 	}
+	os.Setenv("PATH", adminPath)
 	// The installed program starts with the rights of its own user, also when root runs it.
 	if err := syscall.Seteuid(0); err != nil {
 		return true, err
