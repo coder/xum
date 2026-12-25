@@ -143,6 +143,44 @@ export async function uploadAttachmentInChunks(
   return uploadId;
 }
 
+function base64ToBytes(dataBase64: string): Uint8Array<ArrayBuffer> {
+  const binary = atob(dataBase64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+type StagedDownloadEvent =
+  Awaited<ReturnType<APIClient["workspace"]["downloadStagedAttachment"]>> extends AsyncIterable<
+    infer Event
+  >
+    ? Event
+    : never;
+
+/** Null when the server refuses the download or it ends early. */
+export async function collectStagedDownload(
+  events: AsyncIterable<StagedDownloadEvent>
+): Promise<{ blob: Blob; filename: string } | null> {
+  let file: { filename: string; mediaType: string; sizeBytes: number } | null = null;
+  const chunks: Array<Uint8Array<ArrayBuffer>> = [];
+  for await (const event of events) {
+    if (event.type === "error") {
+      console.error("Failed to download staged attachment:", event.error);
+      return null;
+    }
+    if (event.type === "start") file = event;
+    else chunks.push(base64ToBytes(event.dataBase64));
+  }
+  const blob = new Blob(chunks, { type: file?.mediaType });
+  if (file?.sizeBytes !== blob.size) {
+    console.error("Failed to download staged attachment: the download is incomplete");
+    return null;
+  }
+  return { blob, filename: file.filename };
+}
+
 async function fileToStagedChatAttachment(
   file: File,
   stageAttachment: NonNullable<ProcessAttachmentOptions["stageAttachment"]>,

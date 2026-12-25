@@ -14,6 +14,7 @@ import {
   processAttachmentFiles,
   chatAttachmentsToFileParts,
   uploadAttachmentInChunks,
+  collectStagedDownload,
 } from "./attachmentsHandling";
 
 // Mock FileReader for Node.js environment
@@ -226,6 +227,37 @@ describe("attachmentsHandling", () => {
           },
         ])
       ).toEqual([]);
+    });
+  });
+
+  describe("collectStagedDownload", () => {
+    type Event =
+      Parameters<typeof collectStagedDownload>[0] extends AsyncIterable<infer E> ? E : never;
+    const start: Event = {
+      type: "start",
+      filename: "a.txt",
+      mediaType: "text/plain",
+      sizeBytes: 5,
+    };
+    const chunk = (text: string): Event => ({ type: "chunk", dataBase64: btoa(text) });
+    const collect = (...events: Event[]) =>
+      collectStagedDownload(
+        (async function* () {
+          await Promise.resolve();
+          yield* events;
+        })()
+      );
+
+    test("joins the chunks into the file", async () => {
+      const file = await collect(start, chunk("hel"), chunk("lo"));
+      expect(file?.filename).toBe("a.txt");
+      expect(await file?.blob.text()).toBe("hello");
+    });
+
+    test("saves nothing when the download ends early or is refused", async () => {
+      expect(await collect(start, chunk("hel"))).toBeNull();
+      expect(await collect()).toBeNull();
+      expect(await collect({ type: "error", error: "Workspace is archived." })).toBeNull();
     });
   });
 
