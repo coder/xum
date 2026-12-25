@@ -352,6 +352,20 @@ describe("metadata-driven refreshes", () => {
     };
   }
 
+  it("finds the pull request when the project's shell setup prints a warning first", async () => {
+    const pr = { number: 7, url: "https://github.com/coder/xum/pull/7", state: "OPEN" };
+    const workspace = await openWorkspace({
+      ageCaches: false,
+      respond: () => probeOutput(`warning: bun is not the pinned version\n${JSON.stringify(pr)}`),
+    });
+    try {
+      expect(workspace.store.getWorkspacePR("pr-open")?.prLink?.number).toBe(7);
+    } finally {
+      workspace.unsubscribe();
+      workspace.store.dispose();
+    }
+  });
+
   it("does not probe GitHub for unrelated metadata events", async () => {
     using workspace = await openWorkspace({ ageCaches: true });
 

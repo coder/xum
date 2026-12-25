@@ -1,3 +1,4 @@
+import { parseCommandJson } from "@/common/utils/parseCommandJson";
 import { launchesTurnOf } from "@/common/utils/launchesTurn";
 import { humanId } from "human-id";
 import { assertParentAdmitsChild } from "@/node/services/creatorAdmission";
@@ -14756,21 +14757,11 @@ export class WorkspaceService
             return;
           }
 
-          let parsed: unknown;
-          try {
-            parsed = JSON.parse(output);
-          } catch (error) {
-            const message = getErrorMessage(error);
-            errors.push({ workspaceId, error: `Failed to parse gh output: ${message}` });
-            return;
-          }
-
-          if (typeof parsed !== "object" || parsed === null) {
+          const record = parseCommandJson(output);
+          if (record === null) {
             errors.push({ workspaceId, error: "Unexpected gh output: not a JSON object" });
             return;
           }
-
-          const record = parsed as Record<string, unknown>;
 
           if ("no_pr" in record) {
             skippedWorkspaceIds.push(workspaceId);

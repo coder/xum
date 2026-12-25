@@ -23,6 +23,7 @@ import type {
   WorkspaceStackInfo,
 } from "@/common/types/links";
 import type { FrontendWorkspaceMetadata } from "@/common/types/workspace";
+import { parseCommandJson } from "@/common/utils/parseCommandJson";
 import { createLRUCache } from "@/browser/utils/lruCache";
 import {
   PR_STATUS_CACHE_ENTRY_PREFIX,
@@ -174,12 +175,11 @@ function isStackPRState(value: unknown): value is NonNullable<WorkspaceStackBran
 
 export function parseStackViewOutput(output: string): WorkspaceStackInfo | null {
   try {
-    const parsed = JSON.parse(output) as unknown;
-    if (typeof parsed !== "object" || parsed === null) {
+    const record = parseCommandJson(output);
+    if (record === null) {
       return null;
     }
 
-    const record = parsed as Record<string, unknown>;
     if (record.no_stack === true || typeof record.trunk !== "string") {
       return null;
     }
@@ -665,7 +665,7 @@ export class PRStatusStore {
         return stack;
       }
 
-      return mergeStackPullRequestMetadata(stack, JSON.parse(result.data.output));
+      return mergeStackPullRequestMetadata(stack, parseCommandJson(result.data.output));
     } catch {
       return stack;
     }
@@ -715,7 +715,8 @@ export class PRStatusStore {
       let answered = false;
       const output = result.data.output;
       if (output) {
-        const parsed = JSON.parse(output) as Record<string, unknown>;
+        const parsed = parseCommandJson(output);
+        if (parsed === null) throw new Error("Invalid JSON from gh CLI");
 
         if ("no_pr" in parsed) {
           // No PR for this branch
@@ -919,8 +920,7 @@ export class PRStatusStore {
         return null;
       }
 
-      const parsed = JSON.parse(result.data.output) as Record<string, unknown>;
-      const data = parsed.data;
+      const data = parseCommandJson(result.data.output)?.data;
       if (typeof data !== "object" || data === null) {
         return null;
       }
