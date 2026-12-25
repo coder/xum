@@ -792,7 +792,11 @@ describe("McpOauthService OAuth flows", () => {
         ...binding,
       },
     });
-    const writeStore = (...entries: Array<ReturnType<typeof entry>>) =>
+    const writeStore = (
+      ...entries: Array<
+        Omit<ReturnType<typeof entry>, "clientInformation"> & { clientInformation: object }
+      >
+    ) =>
       fs.writeFile(
         path.join(xumHome, "mcp-oauth.json"),
         JSON.stringify({
@@ -856,7 +860,7 @@ describe("McpOauthService OAuth flows", () => {
       await withRotatingAuthServer(async (server) => {
         const tokens = { ...server.issue(), token_type: "Bearer" };
         const stored = entry(server.serverUrl, { ...tokens, token_endpoint: undefined });
-        await writeStore({ ...stored, clientInformation: { client_id: "client" } as never });
+        await writeStore({ ...stored, clientInformation: { client_id: "client" } });
         const send = await connect(service, server.serverUrl);
         server.expireAccessTokens();
         const held = server.hold("/token");

@@ -93,7 +93,7 @@ function coderUse(section: Record<string, unknown>, field: string): CredentialUs
 /** The use of each field of a login. The grants name fields of the same login. */
 const LOGINS: Record<string, typeof codexUse> = { codexOauth: codexUse, coderOauth: coderUse };
 
-function useOf(provider: string, section: BaseProviderConfig, path: readonly string[]) {
+function placesOf(provider: string, section: BaseProviderConfig, path: readonly string[]) {
   const [root, field] = path;
   if (Object.hasOwn(LOGINS, root)) return LOGINS[root](section, field);
   const origins = credentialOrigins(provider, section);
@@ -109,7 +109,7 @@ function planGroups(config: ProvidersConfig): PlannedGroup[] {
     for (const slot of listSecretSlots(section)) {
       const name = Object.hasOwn(LOGINS, slot.path[0]) ? slot.path[0] : slot.path.join(".");
       const group = groups.get(name) ?? { provider, field: name, secrets: [] };
-      group.secrets.push({ slot, use: useOf(provider, section, slot.path) });
+      group.secrets.push({ slot, use: placesOf(provider, section, slot.path) });
       groups.set(name, group);
     }
     return [...groups.values()].filter((group) => group.secrets.some(({ slot }) => isPlain(slot)));

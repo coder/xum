@@ -28,13 +28,16 @@ beforeEach(async () => {
     leases: stores.fileLeaseManager,
     mcpOauthService: {
       sealCredentials: async () => {
-        mcp = await Promise.all(
-          mcp.map((value) =>
-            value.startsWith("SYNTH")
-              ? broker.store({ value, label: "m", exchange: ["https://a.test/t"] })
+        const next: string[] = [];
+        for (const value of mcp) {
+          const plain = value.startsWith("SYNTH");
+          next.push(
+            plain
+              ? await broker.store({ value, label: "m", exchange: ["https://a.test/t"] })
               : value
-          )
-        );
+          );
+        }
+        mcp = next;
         return { sealed: 1, kept: [] };
       },
       mapSecrets: (map) => {
@@ -96,9 +99,9 @@ test("a refused confirmation changes nothing", async () => {
 
 test("the startup cleanup keeps every credential that is in use", async () => {
   await protection.start();
-  expect(fake.pruned).toEqual([
-    { owner: root, keep: expect.arrayContaining([...fake.values.keys()]) },
-  ]);
+  const [request] = fake.pruned as Array<{ owner: string; keep: string[] }>;
+  expect(request.owner).toBe(root);
+  expect(request.keep.toSorted()).toEqual([...fake.values.keys()].toSorted());
 });
 
 test("names old copies that hold secrets, and only those", async () => {

@@ -54,7 +54,7 @@ export class FakeBroker {
     if (req.url === "/v1/forward") {
       return { status: 200, body: { method: req.method, headers: req.headers, text } };
     }
-    const route = `${req.method} ${req.url}`;
+    const route = `${req.method ?? ""} ${req.url ?? ""}`;
     const failure = await this.onAdmin(route);
     if (failure) return { status: 503, body: { error: { message: failure.message } } };
     if (req.method === "DELETE") {

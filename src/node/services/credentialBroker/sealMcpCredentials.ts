@@ -1,6 +1,6 @@
 import type { MCPOAuthStoredCredentials } from "@/common/types/mcpOauth";
 import { isCredentialPlaceholder } from "@/node/config/credentialRefs";
-import type { CredentialBroker } from "./credentialBroker";
+import type { CredentialBroker, CredentialUse } from "./credentialBroker";
 
 export interface SealedMcpCredentials {
   /** A copy with placeholders. An older Xum sends one, is refused, and asks for a new sign-in. */
@@ -27,7 +27,7 @@ export async function sealMcpCredentials(
   const { serverUrl, tokens, clientInformation: client } = credentials;
   const endpoint = tokens?.token_endpoint ?? client?.token_endpoint;
   const ids: string[] = [];
-  const store = async (value: string, name: string, use: object): Promise<string> => {
+  const store = async (value: string, name: string, use: CredentialUse): Promise<string> => {
     const id = await broker.store({ value, label: `MCP ${name} for ${serverUrl}`, ...use });
     ids.push(id);
     return id;

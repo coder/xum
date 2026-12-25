@@ -109,7 +109,7 @@ export async function launchBroker(binary: string, args: string[]): Promise<Brok
       };
       child.once("error", (error) => settle(() => reject(error)));
       child.once("exit", (code) =>
-        settle(() => reject(new Error(`the credential broker exited with code ${code}`)))
+        settle(() => reject(new Error(`the credential broker exited with code ${String(code)}`)))
       );
       readline
         .createInterface({ input: child.stdout })
