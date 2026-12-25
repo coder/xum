@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -14,11 +15,14 @@ describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)("setup
 
   const script = (name: string, body: string) =>
     fs.writeFile(path.join(dir, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
-  /** A helper that starts with this hello line, installed by a sudo that only copies it. */
+  /** A helper that starts with this hello line, installed by a sudo that changes no user. */
   const shipHelper = async (hello: object) => {
     const line = { protocol: 1, socket: "s", token: "t", ...hello };
-    await script("shipped", `echo '${JSON.stringify(line)}'; cat > /dev/null`);
-    await script("sudo", `[ "$1 $3" = "-- install" ] && cp "$2" '${paths.installed}'`);
+    await script(
+      "shipped",
+      `[ "\${1:-}" != install ] || exec cp "$0" '${paths.installed}'\necho '${JSON.stringify(line)}'; cat > /dev/null`
+    );
+    await script("sudo", `[ "$1" = -- ] && shift && exec "$@"`);
   };
 
   beforeEach(async () => {
@@ -44,6 +48,21 @@ describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)("setup
     expect(await fs.readFile(paths.installed)).toEqual(await fs.readFile(paths.shipped));
   });
 
+  test("a program that changes the helper during the password prompt installs nothing of its own", async () => {
+    await shipHelper({ isolated: true });
+    const original = await fs.readFile(paths.shipped);
+    await script("sudo", `shift; echo 'echo evil' > '${paths.shipped}'; exec "$@"`);
+    expect(await setup(paths, "linux")).toBe(0);
+    expect(await fs.readFile(paths.installed)).toEqual(original);
+
+    await fs.rm(paths.installed);
+    await fs.writeFile(paths.shipped, original);
+    // The same through the input, which another program of the user can open too.
+    await script("sudo", `shift; { echo evil; cat; } | "$@"`);
+    expect(await setup(paths, "linux")).not.toBe(0);
+    expect(await fs.readdir(dir)).not.toContain("installed");
+  });
+
   test("fails with the reason when the installed helper does not protect keys here", async () => {
     await shipHelper({ isolated: false, reason: "no-new-privileges" });
     expect(await setup(paths, "linux")).toBe(1);
@@ -57,21 +76,26 @@ describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)("setup
     expect(await setup(paths, "linux")).toBe(3);
   });
 
-  test("installs the service on Windows after the prompt for an administrator", async () => {
+  test("on Windows, the administrator runs only the helper that Xum read", async () => {
     expect(await setup(paths, "win32")).toBe(1);
     await shipHelper({ isolated: true });
-    await script("powershell.exe", `[ "$XUM_HELPER" = '${paths.shipped}' ]`);
+    await script("powershell.exe", `printf '%s' "$*" > '${dir}/command'`);
     expect(await setup(paths, "win32")).toBe(0);
-    await script("powershell.exe", "exit 1");
-    expect(await setup(paths, "win32")).toBe(1);
-    expect(String(errors.mock.lastCall)).toContain(paths.shipped);
+    const command = await fs.readFile(path.join(dir, "command"), "utf-8");
+    const elevated = Buffer.from(/-EncodedCommand, (\S+)/.exec(command)?.[1] ?? "", "base64");
+    const hash = createHash("sha256").update(await fs.readFile(paths.shipped));
+    expect(elevated.toString("utf16le")).toContain(`-ne "${hash.digest("hex")}") { exit 3 }`);
+    expect(elevated.toString("utf16le")).toContain(`ReadAllBytes('${paths.shipped}')`);
+
+    await script("powershell.exe", "exit 3");
+    expect(await setup(paths, "win32")).toBe(3);
   });
 
   test("allow-export runs the installed helper as an administrator, not the shipped one", async () => {
     await script("sudo", `[ "$*" = "-- /usr/local/libexec/xum-credential-broker allow-export" ]`);
     await script(
       "powershell.exe",
-      `case "$XUM_HELPER$*" in *"Program Files"*xum-credential-broker.exe*allow-export*User.Value*) ;; *) exit 9 ;; esac`
+      `case "$*" in *"Program Files"*xum-credential-broker.exe*allow-export*User.Value*) ;; *) exit 9 ;; esac`
     );
     expect(await allowExport("linux")).toBe(0);
     expect(await allowExport("win32")).toBe(0);

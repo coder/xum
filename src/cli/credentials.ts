@@ -3,9 +3,8 @@
  * administrator once. macOS needs no setup, because the keychain knows the helper by its signature.
  */
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import { Command } from "commander";
 import {
@@ -15,23 +14,66 @@ import {
 import { launchBroker } from "@/node/services/credentialBroker/credentialBroker";
 import { getParseOptions } from "./argv";
 
-function run(command: string, args: string[], env = process.env): Promise<number> {
+interface RunOptions {
+  input?: Buffer;
+  env?: NodeJS.ProcessEnv;
+}
+
+function run(command: string, args: string[], { input, env }: RunOptions = {}): Promise<number> {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { stdio: "inherit", env });
+    const child = spawn(command, args, {
+      stdio: [input ? "pipe" : "inherit", "inherit", "inherit"],
+      env,
+    });
     child.once("error", reject);
     child.once("exit", (code) => resolve(code ?? 1));
+    // The command can end before it reads everything, as after a wrong password.
+    child.stdin?.on("error", () => undefined);
+    child.stdin?.end(input);
   });
 }
 
-/** Runs `helper` on Windows after the prompt for an administrator. `args` is PowerShell. */
-function runElevated(helper: string, args: string): Promise<number> {
+/**
+ * Root runs this with the helper as its input. Any program of the user can change a file that the
+ * user owns, also while sudo asks for the password. So root makes its own copy, and runs that only
+ * if it is what Xum read before.
+ */
+const INSTALL_AS_ROOT = `set -eu
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+cat > "$dir/helper"
+echo "$1  $dir/helper" | sha256sum -c - > /dev/null
+chmod 755 "$dir/helper"
+"$dir/helper" install < /dev/null`;
+
+/**
+ * The same for the administrator on Windows. It uses no command from a module, because the user can
+ * put modules in front of those of the system.
+ */
+function installAsAdministrator(helper: string, hash: string): string {
+  return `$ErrorActionPreference = "Stop"
+    $bytes = [IO.File]::ReadAllBytes('${helper.replaceAll("'", "''")}')
+    $hash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($bytes)).Replace("-", "")
+    if ($hash -ne "${hash}") { exit 3 }
+    $dir = [IO.Path]::Combine([Environment]::GetFolderPath("ProgramFiles"), "Xum Credential Broker")
+    [void][IO.Directory]::CreateDirectory($dir)
+    $copy = [IO.Path]::Combine($dir, "setup-" + [Guid]::NewGuid() + ".exe")
+    try {
+      [IO.File]::WriteAllBytes($copy, $bytes)
+      & $copy install
+      $code = $LASTEXITCODE
+    } finally {
+      [IO.File]::Delete($copy)
+    }
+    exit $code`;
+}
+
+/** Runs a program on Windows after the prompt for an administrator. Both are PowerShell. */
+function runElevated(program: string, args: string): Promise<number> {
   const script = `$ErrorActionPreference = "Stop"
-    $process = Start-Process -FilePath $env:XUM_HELPER -ArgumentList ${args} -Verb RunAs -WindowStyle Hidden -Wait -PassThru
+    $process = Start-Process -FilePath ${program} -ArgumentList ${args} -Verb RunAs -WindowStyle Hidden -Wait -PassThru
     exit $process.ExitCode`;
-  return run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
-    ...process.env,
-    XUM_HELPER: helper,
-  });
+  return run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script]);
 }
 
 /** `paths` and `platform` are for tests. */
@@ -43,52 +85,50 @@ export async function setup(
     console.log("macOS needs no setup. Settings, Providers, Key storage shows the state.");
     return 0;
   }
-  if (platform === "win32") return installWithPrompt(paths.shipped);
-  if (platform !== "linux") {
+  if (platform !== "linux" && platform !== "win32") {
     console.error("This command works only on Linux and Windows.");
     return 1;
   }
-  const temp = await fs.mkdtemp(path.join(os.tmpdir(), "xum-credentials-"));
+  let helper: Buffer;
   try {
-    // Root cannot read inside the mount of an AppImage.
-    const helper = path.join(temp, "xum-credential-broker");
-    try {
-      await fs.copyFile(paths.shipped, helper);
-    } catch {
-      return reportNoHelper();
-    }
-    await fs.chmod(helper, 0o755);
-    return process.getuid?.() === 0
-      ? await installAsRoot(helper)
-      : await installWithSudo(helper, paths.installed);
-  } finally {
-    await fs.rm(temp, { recursive: true, force: true });
+    helper = await fs.readFile(paths.shipped);
+  } catch {
+    console.error("This build of Xum has no credential helper.");
+    return 1;
   }
+  const hash = createHash("sha256").update(helper).digest("hex");
+  if (platform === "win32") return installWithPrompt(paths.shipped, hash);
+  const install = ["/bin/sh", "-c", INSTALL_AS_ROOT, "sh", hash];
+  return process.getuid?.() === 0
+    ? await installAsRoot(install, helper)
+    : await installWithSudo(install, helper, paths.installed);
 }
 
-function reportNoHelper(): number {
-  console.error("This build of Xum has no credential helper.");
-  return 1;
-}
-
-async function installAsRoot(helper: string): Promise<number> {
-  const code = await run(helper, ["install"]);
+async function installAsRoot([shell, ...args]: string[], input: Buffer): Promise<number> {
+  const code = await run(shell, args, { input });
   if (code === 0) console.log("Xum itself must run as another user than root to use it.");
   return code;
 }
 
-async function installWithSudo(helper: string, installed: string): Promise<number> {
+async function installWithSudo(
+  install: string[],
+  input: Buffer,
+  installed: string
+): Promise<number> {
   console.log("Installing the credential helper needs administrator rights.");
-  const code = await run("sudo", ["--", helper, "install"]);
+  const code = await run("sudo", ["--", ...install], { input });
   return code === 0 ? checkProtection(installed) : code;
 }
 
-async function installWithPrompt(helper: string): Promise<number> {
-  if (!existsSync(helper)) return reportNoHelper();
+async function installWithPrompt(helper: string, hash: string): Promise<number> {
   console.log("Installing the credential service needs administrator rights.");
-  const code = await runElevated(helper, "install");
+  const script = Buffer.from(installAsAdministrator(helper, hash), "utf16le").toString("base64");
+  const code = await runElevated(
+    '"$PSHOME\\powershell.exe"',
+    `-NoProfile, -NonInteractive, -EncodedCommand, ${script}`
+  );
   if (code === 0) return checkProtection(helper);
-  console.error(`The setup failed. To see why, run as administrator: "${helper}" install`);
+  console.error(`The setup failed with exit code ${code}.`);
   return code;
 }
 
@@ -107,7 +147,7 @@ export async function allowExport(platform = process.platform): Promise<number> 
     const installed = path.join(programs, "Xum Credential Broker", "xum-credential-broker.exe");
     // The administrator who confirms can be another user, so the command names this one.
     const user = "([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)";
-    return runElevated(installed, `allow-export, ${user}`);
+    return runElevated(`"${installed}"`, `allow-export, ${user}`);
   }
   if (platform === "linux") return run("sudo", ["--", INSTALLED_BROKER, "allow-export"]);
   console.log("This system needs no command. Turn off the protection in Settings, Providers.");
