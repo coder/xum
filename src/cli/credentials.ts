@@ -125,7 +125,7 @@ async function installWithPrompt(helper: string, hash: string): Promise<number> 
   const script = Buffer.from(installAsAdministrator(helper, hash), "utf16le").toString("base64");
   const code = await runElevated(
     '"$PSHOME\\powershell.exe"',
-    `-NoProfile, -NonInteractive, -EncodedCommand, ${script}`
+    `"-NoProfile", "-NonInteractive", "-EncodedCommand", "${script}"`
   );
   if (code === 0) return checkProtection(helper);
   console.error(`The setup failed with exit code ${code}.`);

@@ -82,7 +82,7 @@ describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)("setup
     await script("powershell.exe", `printf '%s' "$*" > '${dir}/command'`);
     expect(await setup(paths, "win32")).toBe(0);
     const command = await fs.readFile(path.join(dir, "command"), "utf-8");
-    const elevated = Buffer.from(/-EncodedCommand, (\S+)/.exec(command)?.[1] ?? "", "base64");
+    const elevated = Buffer.from(/"-EncodedCommand", "([^"]+)"/.exec(command)?.[1] ?? "", "base64");
     const hash = createHash("sha256").update(await fs.readFile(paths.shipped));
     expect(elevated.toString("utf16le")).toContain(`-ne "${hash.digest("hex")}") { exit 3 }`);
     expect(elevated.toString("utf16le")).toContain(`ReadAllBytes('${paths.shipped}')`);
