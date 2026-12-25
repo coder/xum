@@ -190,7 +190,8 @@ struct WorkspacesView: View {
         .refreshable { await list.refresh() }
         .background {
             if sidebar {
-                WorkspaceNavShortcuts { visibleWorkspaceOrder(list, sections: sections) }
+                WorkspaceShortcuts(order: { visibleWorkspaceOrder(list, sections: sections) },
+                                   editChatOrder: { editOpenChatOrder(list, sections: sections) })
             }
         }
     }
@@ -243,12 +244,23 @@ struct WorkspacesView: View {
         // Only the visible pins in this section move. Hidden pins keep their server slots.
         let pins = rows.filter(\.isPinned)
         return ForEach(rows) { w in
-            rootRow(w, list: list, editChatOrder: w.isPinned && pins.count > 1 ? {
-                // Keep the implicitly selected first iPad chat open even if its pin moves.
-                if sidebar { model.selectedWorkspaceId = model.shownWorkspaceId }
-                editingPins = pins
-            } : nil)
+            rootRow(w, list: list, editChatOrder: w.isPinned && pins.count > 1 ? { editOrder(of: pins) } : nil)
         }
+    }
+
+    private func editOrder(of pins: [Workspace]) {
+        // Keep the implicitly selected first iPad chat open even if its pin moves.
+        if sidebar { model.selectedWorkspaceId = model.shownWorkspaceId }
+        editingPins = pins
+    }
+
+    /// The shortcut's version of the row menu's "Edit chat order", for the open chat's row.
+    private func editOpenChatOrder(_ list: WorkspaceListStore, sections: [WorkspaceSection]) {
+        let groups = filter == .active
+            ? ActiveSection.allCases.map { list.activeRows($0) }
+            : sections.filter { list.isSectionExpanded($0.id) }.map { list.visibleItems($0) }
+        let pins = groups.map { $0.filter(\.isPinned) }.first { $0.contains { $0.id == model.shownWorkspaceId } }
+        if let pins, pins.count > 1 { editOrder(of: pins) }
     }
 
     @ViewBuilder private func rootRow(_ w: Workspace, list: WorkspaceListStore, editChatOrder: (() -> Void)? = nil) -> some View {
@@ -495,15 +507,6 @@ private struct WorkspaceListRow: View {
                 WorkspaceActionItems(workspace: w, groups: WorkspaceAction.groups(w, unread: selected ? nil : unread,
                     runtimeStatus: model.list?.runtimeStatuses[w.id]), editChatOrder: editChatOrder)
             }
-            .background {
-                if selected, let editChatOrder {
-                    Button("Edit chat order", action: editChatOrder)
-                        .keyboardShortcut("e", modifiers: [.command, .option, .shift])
-                        .frame(width: 0, height: 0)
-                        .opacity(0)
-                        .accessibilityHidden(true)
-                }
-            }
             .opacity(dimmed ? 0.5 : 1)
     }
 }
@@ -725,9 +728,12 @@ struct WorkspaceRow: View {
     }
 }
 
-private struct WorkspaceNavShortcuts: View {
+/// Hidden shortcut buttons for the list. They stay out of its rows: SwiftUI fires every
+/// default-style Button in a List row when the row is clicked.
+private struct WorkspaceShortcuts: View {
     @Environment(AppModel.self) private var model
     let order: () -> [String]
+    let editChatOrder: () -> Void
 
     var body: some View {
         HStack(spacing: 0) {
@@ -735,6 +741,8 @@ private struct WorkspaceNavShortcuts: View {
                 .keyboardShortcut(.upArrow, modifiers: [.option, .command])
             Button("Next workspace") { openNeighbor(step: 1) }
                 .keyboardShortcut(.downArrow, modifiers: [.option, .command])
+            Button("Edit chat order", action: editChatOrder)
+                .keyboardShortcut("e", modifiers: [.command, .option, .shift])
         }
         .frame(width: 0, height: 0)
         .opacity(0)
