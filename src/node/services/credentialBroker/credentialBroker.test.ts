@@ -109,13 +109,6 @@ describe("sealProviderCredentials", () => {
         return broker;
       },
     ],
-    [
-      "the stored copy does not verify",
-      () => {
-        fake.corrupt = true;
-        return broker;
-      },
-    ],
   ];
   test.each(failures)("leaves the file untouched when %s", async (_name, arrange) => {
     save({ anthropic: { apiKey: KEY } });
@@ -128,7 +121,7 @@ describe("sealProviderCredentials", () => {
   test("keeps a key that the user changed while it was stored", async () => {
     save({ anthropic: { apiKey: KEY } });
     fake.onAdmin = (route) => {
-      if (route.endsWith("/verify")) save({ anthropic: { apiKey: "typed-meanwhile" } });
+      if (route === "POST /v1/credentials") save({ anthropic: { apiKey: "typed-meanwhile" } });
     };
     expect((await seal()).sealed).toBe(0);
     expect(store.loadProvidersConfig()?.anthropic?.apiKey).toBe("typed-meanwhile");

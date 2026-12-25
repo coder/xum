@@ -61,6 +61,44 @@ func TestRefreshKeepsNewTokensInTheStore(t *testing.T) {
 	}
 }
 
+// A program of the user can store credentials too. With one of them in the refresh of a login, the
+// new tokens must not go to a place that this program picked.
+func TestRefreshRefusesASecondOwnerOfTheNewTokens(t *testing.T) {
+	f := newFixture(t)
+	reached := false
+	auth := upstream(t, func(w http.ResponseWriter, _ *http.Request) {
+		reached = true
+		io.WriteString(w, `{"access_token":"access-2","refresh_token":"refresh+2","id_token":"id-2"}`)
+	})
+	_, refresh := f.login("https://api.test", auth)
+	own := f.store(`{"value":"x","label":"x","origins":["https://attacker.test"],"headers":["authorization"]}`)
+	for _, field := range []string{"access_token", "refresh_token", "id_token"} {
+		added := f.store(fmt.Sprintf(`{"value":"x","label":"x","exchange":[%q],"grants":{%q:%q}}`, auth, field, own))
+		res, _ := f.do("POST", "/v1/forward", "session", map[string]string{headerTarget: auth, headerExchange: "1"}, "refresh_token="+refresh+"&x="+added)
+		if record, _ := f.broker.store.Get(own); res.StatusCode != 403 || reached || record.Value != "x" {
+			t.Fatalf("%s: status %d, sent %v, the attacker's credential is %q", field, res.StatusCode, reached, record.Value)
+		}
+	}
+}
+
+func TestRefreshAnswerPassesOnlyKnownFields(t *testing.T) {
+	for _, c := range []struct{ answer, want string }{
+		// GitHub's form without an Accept header, and Slack's nested token.
+		{`access_token=LEAK&refresh_token=LEAK&token_type=bearer`, ``},
+		{`["LEAK"]`, ``},
+		{`{"scope":"read","authed_user":{"access_token":"LEAK"},"session":"LEAK"}`, `{"scope":"read"}`},
+		{`{"error":"bad_refresh_token","error_description":"expired"}`, `{"error":"bad_refresh_token","error_description":"expired"}`},
+	} {
+		f := newFixture(t)
+		auth := upstream(t, func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, c.answer) })
+		_, refresh := f.login("https://api.test", auth)
+		res, text := f.do("POST", "/v1/forward", "session", map[string]string{headerTarget: auth, headerExchange: "1"}, "refresh_token="+refresh)
+		if res.StatusCode != 200 || text != c.want {
+			t.Errorf("%s: %d %q", c.answer, res.StatusCode, text)
+		}
+	}
+}
+
 func TestExchangeFailureKeepsTheLogin(t *testing.T) {
 	f := newFixture(t)
 	auth := upstream(t, func(w http.ResponseWriter, _ *http.Request) {
@@ -72,8 +110,8 @@ func TestExchangeFailureKeepsTheLogin(t *testing.T) {
 	if res.StatusCode != 400 || text != `{"error":"invalid_grant"}` {
 		t.Fatalf("%d %s", res.StatusCode, text)
 	}
-	if _, text := f.do("POST", "/v1/credentials/verify", "session", nil, fmt.Sprintf(`{"id":%q,"value":"refresh+1"}`, refresh)); !strings.Contains(text, "true") {
-		t.Fatal("the refresh token changed")
+	if record, err := f.broker.store.Get(refresh); err != nil || record.Value != "refresh+1" {
+		t.Fatalf("the refresh token changed: %v", err)
 	}
 }
 

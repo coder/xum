@@ -19,8 +19,9 @@ const (
 	maxExchangeAnswer = 1 << 20
 )
 
-// The fields of OAuth answers that are secrets (RFC 6749, 7591 and 7592, OpenID Connect).
-var secretFields = []string{"access_token", "refresh_token", "id_token", "client_secret", "registration_access_token"}
+// The fields of an OAuth token answer that are no secrets (RFC 6749). Some servers send an error
+// with status 200.
+var publicFields = []string{"token_type", "expires_in", "scope", "error", "error_description", "error_uri"}
 
 // substitution swaps placeholders for their values, only in the places that each credential is
 // bound to. A placeholder anywhere else refuses the request.
@@ -144,18 +145,20 @@ func jsonEscape(value string) string {
 }
 
 // grants is nil when no credential of the request obtains tokens, as in a sign-in with a stored
-// client secret: Xum gets those tokens and stores them itself.
-func (s *substitution) grants() map[string]string {
+// client secret: Xum gets those tokens and stores them itself. Two credentials that obtain tokens
+// are refused: with one of its own, a program could send the new tokens of a login elsewhere.
+func (s *substitution) grants() (map[string]string, error) {
 	var grants map[string]string
 	for _, record := range s.records {
-		for field, id := range record.Grants {
-			if grants == nil {
-				grants = map[string]string{}
-			}
-			grants[field] = id
+		if len(record.Grants) == 0 {
+			continue
 		}
+		if grants != nil {
+			return nil, &refusal{http.StatusForbidden, "two_logins", "a request can renew only one login"}
+		}
+		grants = record.Grants
 	}
-	return grants
+	return grants, nil
 }
 
 // checkWritable runs before the provider replaces a refresh token: a new token that cannot be
@@ -188,32 +191,39 @@ func (b *Broker) keepGrants(res *http.Response, grants map[string]string) error 
 	if err != nil || len(raw) > maxExchangeAnswer {
 		return &refusal{http.StatusBadGateway, "bad_answer", "the OAuth answer is unreadable or too large"}
 	}
+	// Anything else can hold a token too: some servers nest it, or answer with a form. A revocation
+	// answers with an empty or unspecified body.
 	var answer map[string]json.RawMessage
-	// A revocation answers with an empty or unspecified body: there is nothing to keep.
-	if len(bytes.TrimSpace(raw)) > 0 && json.Unmarshal(raw, &answer) == nil {
-		for _, field := range secretFields {
-			var value string
-			if json.Unmarshal(answer[field], &value) != nil || value == "" {
-				continue
-			}
-			id, ok := grants[field]
-			if !ok {
-				delete(answer, field)
-				continue
-			}
-			if err := b.update(id, func(record *Record) { record.Value = value }); err != nil {
-				return unavailable(err)
-			}
-			answer[field], _ = json.Marshal(id)
-		}
-		if raw, err = json.Marshal(answer); err != nil {
-			return err
-		}
+	if json.Unmarshal(raw, &answer) != nil || answer == nil {
+		raw = nil
+	} else if raw, err = b.withoutSecrets(answer, grants); err != nil {
+		return err
 	}
 	res.Body = io.NopCloser(bytes.NewReader(raw))
 	res.ContentLength = int64(len(raw))
 	res.Header.Set("Content-Length", strconv.Itoa(len(raw)))
 	return nil
+}
+
+// withoutSecrets stores the new tokens of an answer, and returns the fields that a caller needs.
+func (b *Broker) withoutSecrets(answer map[string]json.RawMessage, grants map[string]string) ([]byte, error) {
+	kept := map[string]json.RawMessage{}
+	for _, field := range publicFields {
+		if value, ok := answer[field]; ok {
+			kept[field] = value
+		}
+	}
+	for field, id := range grants {
+		var value string
+		if json.Unmarshal(answer[field], &value) != nil || value == "" {
+			continue
+		}
+		if err := b.update(id, func(record *Record) { record.Value = value }); err != nil {
+			return nil, unavailable(err)
+		}
+		kept[field], _ = json.Marshal(id)
+	}
+	return json.Marshal(kept)
 }
 
 func unavailable(err error) error {

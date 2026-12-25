@@ -151,18 +151,11 @@ export class CredentialBroker {
     }
   }
 
-  /** Stores a value and returns its placeholder, after the broker confirmed the stored copy. */
+  /** Stores a value and returns its placeholder. The broker checks the stored copy before it answers. */
   async store(input: { value: string; label: string } & CredentialUse): Promise<string> {
     const { id } = z
       .object({ id: z.string().regex(CREDENTIAL_PLACEHOLDER) })
       .parse(await this.admin("POST", "/v1/credentials", { ...input, owner: this.owner() }));
-    const { match } = z
-      .object({ match: z.boolean() })
-      .parse(await this.admin("POST", "/v1/credentials/verify", { id, value: input.value }));
-    if (!match) {
-      await this.remove(id);
-      throw new Error("the stored credential does not match");
-    }
     return id;
   }
 

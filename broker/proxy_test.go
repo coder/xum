@@ -166,29 +166,50 @@ func TestForwardDoesNotFollowRedirects(t *testing.T) {
 	}
 }
 
+func TestRefusesTrace(t *testing.T) {
+	f := newFixture(t)
+	reached := false
+	up := upstream(t, func(http.ResponseWriter, *http.Request) { reached = true })
+	res, _ := f.do("TRACE", "/v1/forward", "session", map[string]string{headerTarget: up, "X-Api-Key": f.create(up)}, "")
+	if res.StatusCode != 405 || reached {
+		t.Fatalf("status %d, sent %v", res.StatusCode, reached)
+	}
+}
+
 func TestEveryRouteNeedsTheSessionToken(t *testing.T) {
 	f := newFixture(t)
-	for _, route := range [][2]string{{"POST", "/v1/forward"}, {"POST", "/v1/credentials"}, {"POST", "/v1/credentials/verify"}, {"DELETE", "/v1/credentials/x"}} {
+	for _, route := range [][2]string{{"POST", "/v1/forward"}, {"POST", "/v1/credentials"}, {"DELETE", "/v1/credentials/x"}} {
 		if res, _ := f.do(route[0], route[1], "wrong", nil, "{}"); res.StatusCode != 401 {
 			t.Errorf("%v: %d", route, res.StatusCode)
 		}
 	}
 }
 
-func TestVerifyAndDelete(t *testing.T) {
+type corruptStore struct{ *memoryStore }
+
+func (c corruptStore) Get(id string) (Record, error) {
+	record, err := c.memoryStore.Get(id)
+	record.Value += "x"
+	return record, err
+}
+
+func TestCreateChecksTheStoredCopy(t *testing.T) {
+	f := newFixture(t)
+	store := &memoryStore{records: map[string]Record{}}
+	f.broker.store = corruptStore{store}
+	res, _ := f.do("POST", "/v1/credentials", "session", nil, `{"value":"`+secret+`","origins":["https://api.openai.com"],"headers":["x-api-key"]}`)
+	if res.StatusCode != 503 || len(store.records) != 0 {
+		t.Fatalf("status %d, %d records left", res.StatusCode, len(store.records))
+	}
+}
+
+func TestDelete(t *testing.T) {
 	f := newFixture(t)
 	id := f.create("https://api.openai.com")
-	check := func(value, want string) {
-		t.Helper()
-		_, text := f.do("POST", "/v1/credentials/verify", "session", nil, fmt.Sprintf(`{"id":%q,"value":%q}`, id, value))
-		if strings.TrimSpace(text) != want {
-			t.Fatalf("verify %q: %s", value, text)
-		}
-	}
-	check(secret, `{"match":true}`)
-	check("other", `{"match":false}`)
 	f.do("DELETE", "/v1/credentials/"+id, "session", nil, "")
-	check(secret, `{"match":false}`)
+	if _, err := f.broker.store.Get(id); err != errNotFound {
+		t.Fatalf("after the delete: %v", err)
+	}
 }
 
 func TestStreamsAnswersAsTheyArrive(t *testing.T) {
