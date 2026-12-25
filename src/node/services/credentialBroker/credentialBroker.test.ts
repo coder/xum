@@ -9,7 +9,7 @@ import { ProvidersConfigStore, type ProvidersConfig } from "@/node/config/provid
 import { resolveBrokerBinary } from "./appCredentialBroker";
 import { CredentialBroker, KEY_HEADERS, launchBroker } from "./credentialBroker";
 import { FakeBroker } from "./fakeBroker.testHarness";
-import { credentialOrigins, sealProviderCredentials } from "./sealProviderCredentials";
+import { providerPlaces, sealProviderCredentials } from "./sealProviderCredentials";
 
 const KEY = "synthetic-anthropic-key";
 const noHelper = () => {
@@ -52,7 +52,8 @@ describe("sealProviderCredentials", () => {
     const result = await seal();
     expect(result).toMatchObject({ sealed: 3, kept: [] });
     expect(await rawFile()).not.toMatch(/synthetic-/);
-    expect([...fake.values.values()]).toEqual([
+    const stored = [...fake.values.values()].map(({ routes: _routes, ...rest }) => rest);
+    expect(stored).toEqual([
       {
         value: KEY,
         label: "anthropic apiKey",
@@ -165,7 +166,7 @@ describe("sealProviderCredentials", () => {
     });
     expect(stored["SYNTH-a"]).toMatchObject({
       origins: ["https://chatgpt.com"],
-      paths: ["/backend-api/codex/responses"],
+      routes: ["POST /backend-api/codex/responses"],
     });
     expect(stored["SYNTH-r"]).toMatchObject({
       exchange: ["https://auth.openai.com/oauth/token"],
@@ -173,9 +174,9 @@ describe("sealProviderCredentials", () => {
     });
     expect(stored["SYNTH-ca"]).toMatchObject({
       origins: ["https://coder.test"],
-      paths: ["/api/v2/aibridge", "/api/v2/ai/providers"],
+      routes: ["GET /api/v2/ai/providers", "GET /api/v2/aibridge/*", "POST /api/v2/aibridge/*"],
     });
-    expect(stored["SYNTH-crat"]).toMatchObject({ paths: ["/oauth2/clients/7"] });
+    expect(stored["SYNTH-crat"]).toMatchObject({ routes: ["PUT /oauth2/clients/7"] });
     expect(stored["SYNTH-cr"]).toMatchObject({
       exchange: ["https://coder.test/oauth2/tokens", "https://coder.test/oauth2/revoke"],
       grants: grantsOf("c"),
@@ -208,11 +209,11 @@ describe("sealProviderCredentials", () => {
 
   test("binds a key to the base URL that is in use", () => {
     const env = { ANTHROPIC_BASE_URL: "https://proxy.test/anthropic" };
-    expect(credentialOrigins("anthropic", {}, env)).toEqual([
+    expect(providerPlaces("anthropic", {}, env).origins).toEqual([
       "https://api.anthropic.com",
       "https://proxy.test",
     ]);
-    expect(credentialOrigins("anthropic", { baseUrl: "https://mine.test/v1" }, env)).toEqual([
+    expect(providerPlaces("anthropic", { baseUrl: "https://mine.test/v1" }, env).origins).toEqual([
       "https://mine.test",
     ]);
   });

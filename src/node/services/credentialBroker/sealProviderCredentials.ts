@@ -49,12 +49,43 @@ interface MovedGroup {
   secrets: Array<{ slot: SecretSlot; id: string }>;
 }
 
-/** The servers that get a provider's credential now, so an upgrade keeps each request working. */
-export function credentialOrigins(
+/**
+ * What Xum requests below the base URL of a provider, in any of the APIs it speaks. A key can do
+ * more, such as delete files, and every program of the user can send requests through the broker.
+ * providerRoutes.test.ts sends a request to each provider.
+ */
+const PROVIDER_RESOURCES = [
+  "GET /models",
+  "POST /chat/completions",
+  "POST /completions",
+  "POST /responses",
+  "POST /audio/transcriptions",
+  // Anthropic
+  "POST /messages",
+  "POST /messages/count_tokens",
+  // Google, with the model and the action in the path
+  "POST /models/*",
+  "POST /tunedModels/*",
+  // Ollama
+  "GET /tags",
+  "POST /chat",
+  "POST /generate",
+  // TypeSafe, which only evaluates
+  "POST /systemone",
+];
+
+function httpUrl(raw: string | undefined): URL[] {
+  if (!raw || !URL.canParse(raw)) return [];
+  const url = new URL(raw);
+  return url.protocol === "https:" || url.protocol === "http:" ? [url] : [];
+}
+
+/** The servers and requests that get a provider's credential now, so an upgrade keeps each working. */
+export function providerPlaces(
   provider: string,
   section: Record<string, unknown>,
   env: NodeJS.ProcessEnv = process.env
-): string[] {
+): Required<Pick<CredentialUse, "origins" | "routes">> {
   const configured = resolveConfigBaseUrl(section);
   const names = PROVIDER_ENV_VARS[provider as keyof typeof PROVIDER_ENV_VARS]?.baseUrl ?? [];
   const candidates = configured
@@ -64,12 +95,16 @@ export function credentialOrigins(
         // The desktop app and `xum server` can start with different environments.
         ...names.map((name) => env[name]),
       ];
-  const origins = candidates.flatMap((url) => {
-    if (!url || !URL.canParse(url)) return [];
-    const { protocol, origin } = new URL(url);
-    return protocol === "https:" || protocol === "http:" ? [origin] : [];
+  const bases = candidates.flatMap(httpUrl);
+  const paths = bases.flatMap(({ pathname }) => {
+    const path = pathname.replace(/\/+$/, "");
+    // Xum adds the version for the APIs that need it.
+    return path.endsWith("/v1") ? [path] : [path, `${path}/v1`];
   });
-  return [...new Set(origins)];
+  const routes = [...new Set(paths)].flatMap((path) =>
+    PROVIDER_RESOURCES.map((resource) => resource.replace(" ", ` ${path}`))
+  );
+  return { origins: [...new Set(bases.map(({ origin }) => origin))], routes };
 }
 
 const RENEWS = { access_token: "access", refresh_token: "refresh" };
@@ -79,27 +114,29 @@ function codexUse(_section: Record<string, unknown>, field: string): CredentialU
     ? { exchange: [CODEX_OAUTH_TOKEN_URL], grants: RENEWS }
     : {
         origins: [new URL(CODEX_ENDPOINT).origin],
-        paths: [new URL(CODEX_ENDPOINT).pathname],
+        routes: [`POST ${new URL(CODEX_ENDPOINT).pathname}`],
         headers: KEY_HEADERS,
       };
+}
+
+/** The requests of the Coder tokens that go into a header. */
+function coderRoutes(field: string, clientUri = ""): string[] | undefined {
+  if (field === "access") {
+    // Coder tokens have no scope: this one could also make a new token, or open a workspace.
+    const gateway = `${CODER_AIBRIDGE_PATH}/*`;
+    return [`GET ${CODER_AI_PROVIDERS_PATH}`, `GET ${gateway}`, `POST ${gateway}`];
+  }
+  if (field !== "registrationAccessToken") return undefined;
+  return [`PUT ${URL.canParse(clientUri) ? new URL(clientUri).pathname : "/oauth2/clients/*"}`];
 }
 
 function coderUse(section: Record<string, unknown>, field: string): CredentialUse {
   // The deployment that issued the tokens, not the configured one: they are valid only there.
   const login = parseCoderOauthAuth(section.coderOauth);
-  const issuer = login?.deploymentUrl;
-  if (issuer === undefined || !URL.canParse(issuer)) return {};
-  const origins = [new URL(issuer).origin];
-  if (field === "access") {
-    // Coder tokens have no scope: this one could also make a new token, or open a workspace.
-    const paths = [CODER_AIBRIDGE_PATH, CODER_AI_PROVIDERS_PATH];
-    return { origins, paths, headers: KEY_HEADERS };
-  }
-  if (field === "registrationAccessToken") {
-    const client = login?.registrationClientUri ?? "";
-    const paths = [URL.canParse(client) ? new URL(client).pathname : "/oauth2/clients"];
-    return { origins, paths, headers: KEY_HEADERS };
-  }
+  if (!login || !URL.canParse(login.deploymentUrl)) return {};
+  const issuer = login.deploymentUrl;
+  const routes = coderRoutes(field, login.registrationClientUri);
+  if (routes) return { origins: [new URL(issuer).origin], routes, headers: KEY_HEADERS };
   const exchange = [`${issuer}/oauth2/tokens`, `${issuer}/oauth2/revoke`];
   return field === "refresh" ? { exchange, grants: RENEWS } : { exchange };
 }
@@ -110,11 +147,11 @@ const LOGINS: Record<string, typeof codexUse> = { codexOauth: codexUse, coderOau
 function placesOf(provider: string, section: BaseProviderConfig, path: readonly string[]) {
   const [root, field] = path;
   if (Object.hasOwn(LOGINS, root)) return LOGINS[root](section, field);
-  const origins = credentialOrigins(provider, section);
+  const places = providerPlaces(provider, section);
   // A custom header is stored whole and goes only into the header of that name.
-  return origins.length === 0
+  return places.origins.length === 0
     ? {}
-    : { origins, headers: root === "headers" ? [field] : KEY_HEADERS };
+    : { ...places, headers: root === "headers" ? [field] : KEY_HEADERS };
 }
 
 function planGroups(config: ProvidersConfig): PlannedGroup[] {
