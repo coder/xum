@@ -17,8 +17,9 @@ import { EXPERIMENT_IDS } from "@/common/constants/experiments";
 import { MAX_RENDERED_MODELS } from "@/common/constants/ui";
 import { PROJECT_ICON_NAMES } from "@/common/constants/projectIcons";
 import {
-  MAX_STAGED_ATTACHMENT_BASE64_CHARS,
+  MAX_INLINE_STAGED_ATTACHMENT_BASE64_CHARS,
   MAX_STAGED_ATTACHMENT_SIZE_BYTES,
+  STAGED_ATTACHMENT_CHUNK_BASE64_CHARS,
 } from "@/common/constants/stagedAttachments";
 import { CUSTOM_PROVIDER_TYPES } from "@/common/utils/providers/customProviders";
 import { ChatStatsSchema, ChatUsageDisplaySchema, SessionUsageFileSchema } from "./chatStats";
@@ -2161,7 +2162,9 @@ export const workspace = {
       filename: z.string(),
       mediaType: z.string().nullish(),
       sizeBytes: z.number().int().nonnegative().max(MAX_STAGED_ATTACHMENT_SIZE_BYTES),
-      dataBase64: z.string().max(MAX_STAGED_ATTACHMENT_BASE64_CHARS),
+      // The file is either inline or an upload made with uploadAttachmentChunk.
+      dataBase64: z.string().max(MAX_INLINE_STAGED_ATTACHMENT_BASE64_CHARS).nullish(),
+      uploadId: z.string().uuid().nullish(),
     }),
     output: ResultSchema(
       z.object({
@@ -2173,19 +2176,34 @@ export const workspace = {
       z.string()
     ),
   },
+  /**
+   * Upload a file too large for one stageAttachment call. The first chunk has no uploadId; the
+   * reply's id goes with the later ones. No workspace: New chat uploads before it creates one.
+   */
+  uploadAttachmentChunk: {
+    input: z.object({
+      uploadId: z.string().uuid().nullish(),
+      offset: z.number().int().nonnegative().max(MAX_STAGED_ATTACHMENT_SIZE_BYTES),
+      dataBase64: z.string().max(STAGED_ATTACHMENT_CHUNK_BASE64_CHARS),
+    }),
+    output: ResultSchema(z.object({ uploadId: z.string() }), z.string()),
+  },
   downloadStagedAttachment: {
     input: z.object({
       workspaceId: z.string(),
       stagedPath: z.string(),
     }),
-    output: ResultSchema(
-      z.object({
-        filename: z.string(),
-        mediaType: z.string(),
-        sizeBytes: z.number().int().nonnegative().max(MAX_STAGED_ATTACHMENT_SIZE_BYTES),
-        dataBase64: z.string().max(MAX_STAGED_ATTACHMENT_BASE64_CHARS),
-      }),
-      z.string()
+    output: eventIterator(
+      z.discriminatedUnion("type", [
+        z.object({
+          type: z.literal("start"),
+          filename: z.string(),
+          mediaType: z.string(),
+          sizeBytes: z.number().int().nonnegative(),
+        }),
+        z.object({ type: z.literal("chunk"), dataBase64: z.string() }),
+        z.object({ type: z.literal("error"), error: z.string() }),
+      ])
     ),
   },
   sendMessage: {

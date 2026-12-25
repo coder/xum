@@ -20,7 +20,7 @@ type RestartRule =
   | "router-setClient"
   /** A long-lived holder with its own capped backoff. */
   | "holder-backoff"
-  /** One operation's progress stream (a clone): it is not restarted, the operation fails. */
+  /** One operation's stream (a clone, a download): it is not restarted, the operation fails. */
   | "operation-stream"
   /** Reads the procedure only to check that the server supports it. */
   | "capability-check"
@@ -43,6 +43,7 @@ const RESTART_RULES: Record<string, RestartRule> = {
   "src/browser/features/About/AboutDialog.tsx": "effect-deps",
   "src/browser/features/ChatInput/index.tsx": "effect-deps",
   "src/browser/features/Memory/MemoryBrowser.tsx": "effect-deps",
+  "src/browser/features/Messages/UserMessage.tsx": "operation-stream",
   "src/browser/features/RightSidebar/AppViewTab/mcpAppEntrypoints.ts": "effect-deps",
   "src/browser/features/RightSidebar/ArtifactsTab/mcpAppViewDomainsStore.ts": "effect-deps",
   "src/browser/features/RightSidebar/DevToolsTab/useDevToolsSubscription.ts": "effect-deps",

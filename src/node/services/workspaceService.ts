@@ -296,6 +296,11 @@ import {
   type DownloadedStagedWorkspaceAttachment,
   type StagedWorkspaceAttachment,
 } from "@/node/utils/attachments/stageWorkspaceAttachment";
+import {
+  expireAttachmentUpload,
+  readAttachmentUpload,
+  writeAttachmentUploadChunk,
+} from "@/node/utils/attachments/attachmentUploads";
 import { ContainerManager } from "@/node/multiProject/containerManager";
 import { PROJECT_METADATA_DIR_NAMES } from "@/common/compat/legacyMux";
 
@@ -17012,7 +17017,8 @@ export class WorkspaceService
     filename: string;
     mediaType?: string | null;
     sizeBytes: number;
-    dataBase64: string;
+    dataBase64?: string | null;
+    uploadId?: string | null;
   }): Promise<Result<StagedWorkspaceAttachment, string>> {
     // Archive admission pairing (same synchronous block, mirroring executeBash): staging
     // writes into the checkout, so an archive must not capture/remove it mid-upload.
@@ -17044,15 +17050,35 @@ export class WorkspaceService
     await this.initStateManager.waitForInit(input.workspaceId);
 
     const { runtime, workspacePath } = createRuntimeContextForWorkspace(metadata);
-    return stageWorkspaceAttachment({
+    const target = {
       runtime,
       workspacePath,
       sessionDir: path.join(this.config.sessionsDir, input.workspaceId),
       filename: input.filename,
       mediaType: input.mediaType,
       sizeBytes: input.sizeBytes,
-      dataBase64: input.dataBase64,
-    });
+    };
+    if (input.uploadId == null) {
+      if (input.dataBase64 == null) return Err("The attachment has no data.");
+      return stageWorkspaceAttachment({ ...target, dataBase64: input.dataBase64 });
+    }
+    const upload = await readAttachmentUpload(this.attachmentUploadsDir, input.uploadId);
+    if (!upload.success) return upload;
+    const staged = await stageWorkspaceAttachment({ ...target, bytes: upload.data });
+    if (staged.success) await expireAttachmentUpload(this.attachmentUploadsDir, input.uploadId);
+    return staged;
+  }
+
+  private get attachmentUploadsDir(): string {
+    return path.join(this.config.rootDir, "attachment-uploads");
+  }
+
+  uploadAttachmentChunk(input: {
+    uploadId?: string | null;
+    offset: number;
+    dataBase64: string;
+  }): Promise<Result<{ uploadId: string }, string>> {
+    return writeAttachmentUploadChunk({ uploadsDir: this.attachmentUploadsDir, ...input });
   }
 
   async downloadStagedAttachment(input: {

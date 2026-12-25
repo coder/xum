@@ -1,4 +1,5 @@
 import { EXPERIMENT_IDS } from "@/common/constants/experiments";
+import { toStagedDownloadEvents } from "@/node/utils/attachments/stageWorkspaceAttachment";
 /**
  * oRPC router: procedure definitions only — behavior lives in services.
  *
@@ -2224,12 +2225,18 @@ export const router = (authToken?: string) => {
         .input(schemas.workspace.stageAttachment.input)
         .output(schemas.workspace.stageAttachment.output)
         .handler(async ({ context, input }) => context.workspaceService.stageAttachment(input)),
+      uploadAttachmentChunk: t
+        .input(schemas.workspace.uploadAttachmentChunk.input)
+        .output(schemas.workspace.uploadAttachmentChunk.output)
+        .handler(({ context, input }) => context.workspaceService.uploadAttachmentChunk(input)),
       downloadStagedAttachment: t
         .input(schemas.workspace.downloadStagedAttachment.input)
         .output(schemas.workspace.downloadStagedAttachment.output)
-        .handler(async ({ context, input }) =>
-          context.workspaceService.downloadStagedAttachment(input)
-        ),
+        .handler(async function* ({ context, input }) {
+          yield* toStagedDownloadEvents(
+            await context.workspaceService.downloadStagedAttachment(input)
+          );
+        }),
       sendMessage: t
         .input(schemas.workspace.sendMessage.input)
         .output(schemas.workspace.sendMessage.output)

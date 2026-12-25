@@ -1,6 +1,7 @@
 import React from "react";
 import { APIContext, liveClientOf } from "@/browser/contexts/API";
 import { useOptionalWorkspaceContext } from "@/browser/contexts/WorkspaceContext";
+import { collectStagedDownload } from "@/browser/utils/attachmentsHandling";
 import { cn } from "@/common/lib/utils";
 import type { DisplayedMessage } from "@/common/types/message";
 import {
@@ -40,15 +41,6 @@ import {
   Pencil,
   Target,
 } from "lucide-react";
-
-function base64ToBlob(dataBase64: string, mediaType: string): Blob {
-  const binary = atob(dataBase64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return new Blob([bytes], { type: mediaType });
-}
 
 /** Navigation info for navigating between user messages */
 export interface UserMessageNavigation {
@@ -144,19 +136,12 @@ export const UserMessage: React.FC<UserMessageProps> = ({
           return null;
         }
 
-        const result = await api.workspace.downloadStagedAttachment({
+        const events = await api.workspace.downloadStagedAttachment({
           workspaceId,
           stagedPath: attachment.stagedPath,
         });
-        if (!result.success) {
-          console.error("Failed to download staged attachment:", result.error);
-          return null;
-        }
-
-        return {
-          blob: base64ToBlob(result.data.dataBase64, result.data.mediaType),
-          filename: result.data.filename || attachment.filename,
-        };
+        const file = await collectStagedDownload(events);
+        return file && { blob: file.blob, filename: file.filename || attachment.filename };
       },
       () => activeWorkspaceIdRef.current === workspaceId
     );
