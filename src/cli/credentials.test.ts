@@ -14,11 +14,14 @@ describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)("setup
 
   const script = (name: string, body: string) =>
     fs.writeFile(path.join(dir, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
-  /** A helper that starts with this hello line, installed by a sudo that only copies it. */
+  /** A helper that starts with this hello line, installed by a sudo that changes no user. */
   const shipHelper = async (hello: object) => {
     const line = { protocol: 1, socket: "s", token: "t", ...hello };
-    await script("shipped", `echo '${JSON.stringify(line)}'; cat > /dev/null`);
-    await script("sudo", `[ "$1 $3" = "-- install" ] && cp "$2" '${paths.installed}'`);
+    await script(
+      "shipped",
+      `[ "\${1:-}" != install ] || exec cp "$0" '${paths.installed}'\necho '${JSON.stringify(line)}'; cat > /dev/null`
+    );
+    await script("sudo", `[ "$1" = -- ] && shift && exec "$@"`);
   };
 
   beforeEach(async () => {
@@ -42,6 +45,21 @@ describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)("setup
     await shipHelper({ isolated: true });
     expect(await setup(paths, "linux")).toBe(0);
     expect(await fs.readFile(paths.installed)).toEqual(await fs.readFile(paths.shipped));
+  });
+
+  test("a program that changes the helper during the password prompt installs nothing of its own", async () => {
+    await shipHelper({ isolated: true });
+    const original = await fs.readFile(paths.shipped);
+    await script("sudo", `shift; echo 'echo evil' > '${paths.shipped}'; exec "$@"`);
+    expect(await setup(paths, "linux")).toBe(0);
+    expect(await fs.readFile(paths.installed)).toEqual(original);
+
+    await fs.rm(paths.installed);
+    await fs.writeFile(paths.shipped, original);
+    // The same through the input, which another program of the user can open too.
+    await script("sudo", `shift; { echo evil; cat; } | "$@"`);
+    expect(await setup(paths, "linux")).not.toBe(0);
+    expect(await fs.readdir(dir)).not.toContain("installed");
   });
 
   test("fails with the reason when the installed helper does not protect keys here", async () => {
