@@ -313,6 +313,31 @@ final class ServerSettingsStore: RPCClient {
         try await call(c.procedure, c.body)
     }
 
+    /// Waits for a sign-in the user finishes in a browser. iOS drops the waiting request while
+    /// another app is in front (a password manager), and a proxy ends one that idles too long, so a
+    /// lost request asks again. The server forgets a flow that ended meanwhile: then `isSignedIn`
+    /// says how it went.
+    func waitForSignIn(_ wait: SettingsCall, retryDelay: Duration = .seconds(1), isSignedIn: () async -> Bool) async throws {
+        var losses = 0
+        while true {
+            do {
+                _ = try await perform(wait)
+                return
+            } catch let error as APIError {
+                switch error {
+                case .transport where losses < 10, .http(502...504, _) where losses < 10, .http(524, _) where losses < 10:
+                    losses += 1
+                    try await Task.sleep(for: retryDelay)
+                case .rejected(let reason) where losses > 0 && reason.hasSuffix("flow not found"):
+                    if await isSignedIn() { return }
+                    throw APIError.rejected("The sign-in did not finish. Try again.")
+                default:
+                    throw error
+                }
+            }
+        }
+    }
+
     func performResult(_ c: SettingsCall) async throws -> JSONValue {
         try await callRaw(c.procedure, c.body)
     }

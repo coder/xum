@@ -68,6 +68,35 @@ final class MCPSettingsModel {
         }
     }
 
+    /// The server OAuth flow: the provider redirects back to this server's own origin, which the
+    /// phone already reaches (mcpOauthService.ts:1293). `open` shows the page and reports when the
+    /// user closes it, which cancels the sign-in.
+    func signIn(_ server: MCPServer, _ s: ServerSettingsStore,
+                open: (URL, @escaping @MainActor () -> Void) -> Void, close: () -> Void) async {
+        let flowId = UUID().uuidString
+        var closedByUser = false
+        actionError = nil
+        do {
+            let start = try await s.perform(MCPCalls.startServerFlow(name: server.name, flowId: flowId, pending: nil))
+            guard let url = start["data"]?["authorizeUrl"]?.string.flatMap(URL.init(string:)) else { throw APIError.decoding }
+            open(url) {
+                closedByUser = true
+                Task { _ = try? await s.perform(MCPCalls.cancelServerFlow(flowId)) }
+            }
+            try await s.waitForSignIn(MCPCalls.waitForServerFlow(flowId)) {
+                let status = try? await s.perform(MCPCalls.authStatus(url: server.target, name: server.name))
+                return status?["isLoggedIn"]?.bool == true
+            }
+            close()
+            await reload(s)
+            await test(server.name, s)
+        } catch {
+            close()
+            if !closedByUser, !APIClient.isCancellation(error) { actionError = error.localizedDescription }
+            _ = try? await s.perform(MCPCalls.cancelServerFlow(flowId))
+        }
+    }
+
     /// Runs a Result write, then re-lists; the web refreshes after each.
     func run(_ call: SettingsCall, _ s: ServerSettingsStore) async -> Bool {
         do {

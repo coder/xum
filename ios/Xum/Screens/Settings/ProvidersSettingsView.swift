@@ -120,7 +120,6 @@ enum OAuthAttempt: Equatable {
 /// One provider's card (ProvidersSection.tsx:1866-3050).
 struct ProviderDetailView: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.openURL) private var openURL
     @Environment(\.dismiss) private var dismiss
     let provider: String
     let providers: ProvidersModel
@@ -260,15 +259,24 @@ struct ProviderDetailView: View {
             guard let id = start?["flowId"]?.string else { throw APIError.decoding }
             flowIds[ns] = id
             self[keyPath: state] = .waiting(code: start?[codeKey]?.string, url: start?[urlKey]?.string)
-            _ = try await s.perform(ProviderCalls.flow(ns, "waitForDeviceFlow", flowId: id))
+            try await s.waitForSignIn(ProviderCalls.flow(ns, "waitForDeviceFlow", flowId: id)) {
+                await isSignedIn(ns == "copilotOauth" ? "apiKeySet" : "codexOauthSet")
+            }
             guard flowIds[ns] == id else { return }
+            InAppBrowser.closeSignIn()
             flowIds[ns] = nil
             self[keyPath: state] = ns == "copilotOauth" ? .success : .idle
             await providers.load(s)
         } catch {
             guard self[keyPath: state].inProgress else { return }
+            InAppBrowser.closeSignIn()
             self[keyPath: state] = APIClient.isCancellation(error) ? .idle : .failed(error.localizedDescription)
         }
+    }
+
+    private func isSignedIn(_ key: String) async -> Bool {
+        await providers.load(s)
+        return info?[key]?.bool == true
     }
 
     private func cancelDeviceFlow(_ ns: String, _ state: ReferenceWritableKeyPath<Self, OAuthAttempt>) async {
@@ -288,7 +296,7 @@ struct ProviderDetailView: View {
             }
             Button(opener) {
                 if let code { UIPasteboard.general.string = code } else if let url { UIPasteboard.general.string = url }
-                if let u = url.flatMap(URL.init(string:)) { openURL(u) }
+                if let u = url.flatMap(URL.init(string:)) { InAppBrowser.openSignIn(u) }
             }
             .disabled(url == nil)
             .surfaceListRow()
@@ -438,7 +446,7 @@ struct ProviderDetailView: View {
             .disabled(coder.inProgress)
             .surfaceListRow()
             if case .waiting(_, let url?) = coder, let u = URL(string: url) {
-                Button("Copy & Open Coder") { openURL(u); UIPasteboard.general.string = url }.surfaceListRow()
+                Button("Copy & Open Coder") { InAppBrowser.openSignIn(u); UIPasteboard.general.string = url }.surfaceListRow()
             }
             if coder.inProgress { Button("Cancel") { Task { await cancelCoderLogin() } }.surfaceListRow() }
             if connected {
@@ -516,14 +524,18 @@ struct ProviderDetailView: View {
             let start = try await client.startCoderServerFlow(deploymentUrl: deploymentUrl, flowId: flowId)
             guard flowIds["coderOauth"] == flowId else { return }
             coder = .waiting(code: nil, url: start.authorizeUrl)
-            if let u = URL(string: start.authorizeUrl) { openURL(u) }
-            _ = try await s.perform(ProviderCalls.flow("coderOauth", "waitForDesktopFlow", flowId: flowId))
+            if let u = URL(string: start.authorizeUrl) { InAppBrowser.openSignIn(u) }
+            try await s.waitForSignIn(ProviderCalls.flow("coderOauth", "waitForDesktopFlow", flowId: flowId)) {
+                await isSignedIn("coderOauthSet")
+            }
             guard flowIds["coderOauth"] == flowId else { return }
+            InAppBrowser.closeSignIn()
             flowIds["coderOauth"] = nil
             coder = .idle
             await providers.load(s)
         } catch {
             guard flowIds["coderOauth"] == flowId else { return }
+            InAppBrowser.closeSignIn()
             coder = APIClient.isCancellation(error) ? .idle : .failed(error.localizedDescription)
         }
     }
