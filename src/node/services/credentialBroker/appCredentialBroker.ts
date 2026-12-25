@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getXumHome } from "@/common/constants/paths";
@@ -67,18 +68,44 @@ export async function resolveBrokerBinary(
   return undefined;
 }
 
+/** Coder's helper, as the keychain knows it (see scripts/macos-signing/check-npm-helper.sh). */
+const HELPER_REQUIREMENT =
+  'identifier "com.coder.xum.credential-broker" and anchor apple generic and certificate leaf[subject.OU] = "4399GN35BJ"';
+
+/**
+ * Whether a program is the real helper. Any program of the user can put another one in the Xum home,
+ * which says that it protects keys and gets the next one.
+ */
+export async function isGenuineBroker(
+  binary: string,
+  platform: NodeJS.Platform = process.platform
+): Promise<boolean> {
+  // Only root writes there.
+  if (platform !== "darwin") return binary === INSTALLED_BROKER;
+  const args = ["--verify", "--strict", `-R=${HELPER_REQUIREMENT}`, binary];
+  return new Promise((resolve) => {
+    execFile("/usr/bin/codesign", args, { timeout: 10_000 }, (error) => resolve(error === null));
+  });
+}
+
 /** Starts the helper of this install. The parameters are for tests. */
 export async function launchAppBroker(
   xumHome: string,
   shipped: string = shippedBrokerPath(),
-  platform: NodeJS.Platform = process.platform
+  platform: NodeJS.Platform = process.platform,
+  isGenuine: typeof isGenuineBroker = isGenuineBroker
 ): Promise<BrokerProcess> {
   const binary = await resolveBrokerBinary(xumHome, shipped, platform);
   if (binary === undefined) throw new Error("this build of Xum has no credential broker");
+  const genuine = await isGenuine(binary, platform);
   const started = await launchBroker(binary, [
     "-audit",
     path.join(xumHome, "credential-audit.jsonl"),
   ]);
+  if (started.hello.isolated && !genuine) {
+    const reason = "the credential helper is not the one that Coder signed";
+    return { ...started, hello: { ...started.hello, isolated: false, reason } };
+  }
   // A local build without a signature must not replace a helper that can open the store.
   if (platform !== "linux" && binary === shipped && started.hello.isolated) {
     await shareBroker(sharedBrokerPath(xumHome), shipped);

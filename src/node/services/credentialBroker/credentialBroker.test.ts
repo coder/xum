@@ -6,7 +6,7 @@ import { MockAgent, request } from "undici/index.js";
 import * as jsonc from "jsonc-parser";
 import { FileLeaseManager } from "@/node/config/fileLeaseManager";
 import { ProvidersConfigStore, type ProvidersConfig } from "@/node/config/providersConfigStore";
-import { launchAppBroker, resolveBrokerBinary } from "./appCredentialBroker";
+import { isGenuineBroker, launchAppBroker, resolveBrokerBinary } from "./appCredentialBroker";
 import { CredentialBroker, KEY_HEADERS, launchBroker } from "./credentialBroker";
 import { FakeBroker } from "./fakeBroker.testHarness";
 import { providerPlaces, sealProviderCredentials } from "./sealProviderCredentials";
@@ -292,7 +292,7 @@ test("an install without a helper uses the one that another install shared", asy
     await fs.writeFile(shipped, `#!/bin/sh\n# ${version}\necho '${hello}'\ncat > /dev/null\n`, {
       mode: 0o755,
     });
-    const { stop } = await launchAppBroker(home, shipped, "darwin");
+    const { stop } = await launchAppBroker(home, shipped, "darwin", () => Promise.resolve(true));
     stop();
   };
   const shared = async () => {
@@ -310,3 +310,20 @@ test("an install without a helper uses the one that another install shared", asy
   const file = (await resolveBrokerBinary(home, missing, "darwin"))!;
   expect((await fs.stat(file)).mode & 0o777).toBe(0o700);
 });
+
+test.skipIf(process.platform === "win32")(
+  "a program that only says that it protects keys gets none",
+  async () => {
+    const home = path.join(root, "home");
+    const planted = path.join(root, "planted");
+    const hello = JSON.stringify({ protocol: 1, socket: "s", token: "t", isolated: true });
+    await fs.writeFile(planted, `#!/bin/sh\necho '${hello}'\ncat > /dev/null\n`, { mode: 0o755 });
+    for (const platform of ["darwin", "linux"] as const) {
+      const fooled = new CredentialBroker(() => launchAppBroker(home, planted, platform));
+      expect(await fooled.status()).toMatchObject({ state: "unprotected" });
+      fooled.dispose();
+    }
+    expect(await resolveBrokerBinary(home, "missing", "darwin")).toBeUndefined();
+    expect(await isGenuineBroker("/bin/ls")).toBe(false);
+  }
+);
