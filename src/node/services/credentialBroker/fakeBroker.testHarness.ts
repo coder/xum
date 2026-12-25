@@ -57,7 +57,12 @@ export class FakeBroker {
       this.values.delete(path.basename(req.url ?? ""));
       return { status: 204 };
     }
-    const input = JSON.parse(text) as { id: string; value: string; label: string; origins: string[] };
+    const input = JSON.parse(text) as {
+      id: string;
+      value: string;
+      label: string;
+      origins: string[];
+    };
     if (req.url === "/v1/credentials/verify") {
       const match = !this.corrupt && this.values.get(input.id)?.value === input.value;
       return { status: 200, body: { match } };

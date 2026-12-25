@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import * as fs from "node:fs";
+import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { MockAgent, request } from "undici/index.js";
@@ -21,8 +21,8 @@ let fake: FakeBroker;
 let broker: CredentialBroker;
 let store: ProvidersConfigStore;
 
-beforeEach(() => {
-  root = fs.mkdtempSync(path.join(os.tmpdir(), "xum-broker-test-"));
+beforeEach(async () => {
+  root = await fs.mkdtemp(path.join(os.tmpdir(), "xum-broker-test-"));
   fake = new FakeBroker();
   broker = new CredentialBroker(fake.launch);
   store = new ProvidersConfigStore(root);
@@ -30,12 +30,12 @@ beforeEach(() => {
 afterEach(async () => {
   broker.dispose();
   await fake.crash();
-  fs.rmSync(root, { recursive: true, force: true });
+  await fs.rm(root, { recursive: true, force: true });
 });
 
 const seal = (using = broker) =>
   sealProviderCredentials({ broker: using, store, leases: new FileLeaseManager(root) });
-const rawFile = () => fs.readFileSync(store.providersFile, "utf-8");
+const rawFile = () => fs.readFile(store.providersFile, "utf-8");
 const save = (config: ProvidersConfig) => store.saveProvidersConfig(config);
 
 describe("sealProviderCredentials", () => {
@@ -51,7 +51,7 @@ describe("sealProviderCredentials", () => {
     });
     const result = await seal();
     expect(result).toMatchObject({ sealed: 3, kept: [] });
-    expect(rawFile()).not.toMatch(/synthetic-/);
+    expect(await rawFile()).not.toMatch(/synthetic-/);
     expect([...fake.values.values()]).toEqual([
       { value: KEY, label: "anthropic apiKey", origins: ["https://api.anthropic.com"] },
       {
@@ -70,9 +70,9 @@ describe("sealProviderCredentials", () => {
     expect(loaded.gateway.headers).toMatchObject({ "X-Team": "blue" });
     expect(fake.values.get(loaded.anthropic.apiKey as string)?.value).toBe(KEY);
 
-    const before = rawFile();
+    const before = await rawFile();
     expect(await seal()).toMatchObject({ sealed: 0, kept: [] });
-    expect(rawFile()).toBe(before);
+    expect(await rawFile()).toBe(before);
   });
 
   const failures: Array<[string, () => CredentialBroker]> = [
@@ -112,9 +112,9 @@ describe("sealProviderCredentials", () => {
   ];
   test.each(failures)("leaves the file untouched when %s", async (_name, arrange) => {
     save({ anthropic: { apiKey: KEY } });
-    const before = rawFile();
+    const before = await rawFile();
     expect((await seal(arrange())).sealed).toBe(0);
-    expect(rawFile()).toBe(before);
+    expect(await rawFile()).toBe(before);
     expect(fake.values.size).toBe(0);
   });
 
@@ -133,7 +133,7 @@ describe("sealProviderCredentials", () => {
     expect((await seal()).kept).toEqual([
       { provider: "unknown", field: "apiKey", reason: "Xum does not know which server gets it" },
     ]);
-    expect((jsonc.parse(rawFile()) as { unknown: unknown }).unknown).toEqual({
+    expect((jsonc.parse(await rawFile()) as { unknown: unknown }).unknown).toEqual({
       apiKey: "synthetic-unknown",
     });
   });
@@ -202,17 +202,17 @@ describe("CredentialBroker routing", () => {
   });
 });
 
-test("an install without a helper uses the one that another install shared", () => {
+test("an install without a helper uses the one that another install shared", async () => {
   const name = `xum-credential-broker-${process.platform}-${process.arch}`;
-  const [desktop, npm] = [path.join(root, "desktop"), path.join(root, "npm")];
-  const home = path.join(root, "home");
-  fs.mkdirSync(path.join(desktop, "native"), { recursive: true });
-  expect(resolveBrokerBinary(home, npm)).toBeUndefined();
+  const [desktop, npm, home] = ["desktop", "npm", "home"].map((dir) => path.join(root, dir));
+  const shipped = path.join(desktop, "native", name);
+  await fs.mkdir(path.dirname(shipped), { recursive: true });
+  expect(await resolveBrokerBinary(home, npm)).toBeUndefined();
   for (const version of ["v1", "v2"]) {
-    fs.writeFileSync(path.join(desktop, "native", name), version);
-    expect(resolveBrokerBinary(home, desktop)).toBe(path.join(desktop, "native", name));
-    const shared = resolveBrokerBinary(home, npm)!;
-    expect(fs.readFileSync(shared, "utf-8")).toBe(version);
-    expect(fs.statSync(shared).mode & 0o777).toBe(0o700);
+    await fs.writeFile(shipped, version);
+    expect(await resolveBrokerBinary(home, desktop)).toBe(shipped);
+    const shared = (await resolveBrokerBinary(home, npm))!;
+    expect(await fs.readFile(shared, "utf-8")).toBe(version);
+    expect((await fs.stat(shared)).mode & 0o777).toBe(0o700);
   }
 });

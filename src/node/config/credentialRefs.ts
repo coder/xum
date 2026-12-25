@@ -60,7 +60,10 @@ export function withSecretSlot(
   }
   const headers = isRecord(section[slot.field]) ? (section[slot.field] as Section) : {};
   const { [slot.header]: _previous, ...rest } = headers;
-  return { ...section, [slot.field]: value === undefined ? rest : { ...rest, [slot.header]: value } };
+  return {
+    ...section,
+    [slot.field]: value === undefined ? rest : { ...rest, [slot.header]: value },
+  };
 }
 
 function readRefs(section: Section): SecretSlot[] {
@@ -89,7 +92,9 @@ export function hydrateCredentialRefs<T extends Record<string, BaseProviderConfi
 }
 
 /** Memory to disk: moves each placeholder out of its field. Plaintext stays where it is. */
-export function dehydrateCredentialRefs<T extends Record<string, BaseProviderConfig>>(config: T): T {
+export function dehydrateCredentialRefs<T extends Record<string, BaseProviderConfig>>(
+  config: T
+): T {
   return mapSections(config, (section) => {
     const { [CREDENTIAL_REFS_KEY]: _refs, ...plain } = section;
     const sealed = listSecretSlots(plain).filter((slot) => isCredentialPlaceholder(slot.value));

@@ -1,0 +1,180 @@
+package main
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+const (
+	maxExchangeBody   = 64 << 10
+	maxExchangeAnswer = 1 << 20
+)
+
+// The fields of OAuth answers that are secrets (RFC 6749, 7591 and 7592, OpenID Connect).
+var secretFields = []string{"access_token", "refresh_token", "id_token", "client_secret", "registration_access_token"}
+
+// substitution swaps placeholders for their values. Every placeholder must be bound to origin, so
+// changing a provider's base URL cannot send its key to another server.
+type substitution struct {
+	store   Store
+	origin  string
+	records map[string]Record
+	used    []string
+}
+
+func (s *substitution) text(text string, escape func(string) string) (string, error) {
+	for _, id := range placeholderPattern.FindAllString(text, -1) {
+		if _, ok := s.records[id]; ok {
+			continue
+		}
+		record, err := s.store.Get(id)
+		if errors.Is(err, errNotFound) {
+			return "", &refusal{http.StatusConflict, "credential_missing", "the credential is not in the broker's store"}
+		}
+		if err != nil {
+			return "", unavailable(err)
+		}
+		s.used = append(s.used, id)
+		if !slices.Contains(record.Origins, s.origin) {
+			return "", &refusal{http.StatusForbidden, "origin_not_approved",
+				fmt.Sprintf("%s is not approved for %s; enter the key again to use it there", record.Label, s.origin)}
+		}
+		s.records[id] = record
+	}
+	return placeholderPattern.ReplaceAllStringFunc(text, func(id string) string { return escape(s.records[id].Value) }), nil
+}
+
+func plain(value string) string { return value }
+
+func (s *substitution) header(header http.Header) error {
+	for _, lines := range header {
+		for i, line := range lines {
+			var err error
+			if login, ok := basicLogin(line); ok {
+				// HTTP Basic hides the placeholder of an OAuth client secret in base64.
+				login, err = s.text(login, url.QueryEscape)
+				lines[i] = "Basic " + base64.StdEncoding.EncodeToString([]byte(login))
+			} else {
+				lines[i], err = s.text(line, plain)
+			}
+			if err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func basicLogin(line string) (string, bool) {
+	scheme, encoded, _ := strings.Cut(line, " ")
+	if !strings.EqualFold(scheme, "Basic") {
+		return "", false
+	}
+	login, err := base64.StdEncoding.DecodeString(encoded)
+	return string(login), err == nil && placeholderPattern.Match(login)
+}
+
+func (s *substitution) body(r *http.Request) error {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxExchangeBody+1))
+	if err != nil || len(raw) > maxExchangeBody {
+		return &refusal{http.StatusBadRequest, "bad_body", "the OAuth request body is unreadable or too large"}
+	}
+	escape := url.QueryEscape
+	if strings.Contains(r.Header.Get("Content-Type"), "json") {
+		escape = jsonEscape
+	}
+	text, err := s.text(string(raw), escape)
+	if err != nil {
+		return err
+	}
+	r.Body = io.NopCloser(strings.NewReader(text))
+	r.ContentLength = int64(len(text))
+	r.Header.Set("Content-Length", strconv.Itoa(len(text)))
+	// The broker must read the answer.
+	r.Header.Set("Accept-Encoding", "identity")
+	return nil
+}
+
+func jsonEscape(value string) string {
+	quoted, _ := json.Marshal(value)
+	return string(quoted[1 : len(quoted)-1])
+}
+
+func (s *substitution) grants() map[string]string {
+	grants := map[string]string{}
+	for _, record := range s.records {
+		for field, id := range record.Grants {
+			grants[field] = id
+		}
+	}
+	return grants
+}
+
+// checkWritable runs before the provider replaces a refresh token: a new token that cannot be
+// stored is a lost login.
+func (b *Broker) checkWritable(grants map[string]string) error {
+	for _, id := range grants {
+		record, err := b.store.Get(id)
+		if err == nil {
+			err = b.store.Put(id, record)
+		}
+		if err != nil {
+			return unavailable(err)
+		}
+	}
+	return nil
+}
+
+// keepGrants stores the new tokens of an answer in the credentials that hold the old ones, and
+// leaves placeholders in the answer.
+func (b *Broker) keepGrants(res *http.Response, grants map[string]string) error {
+	raw, err := io.ReadAll(io.LimitReader(res.Body, maxExchangeAnswer+1))
+	res.Body.Close()
+	if err != nil || len(raw) > maxExchangeAnswer {
+		return &refusal{http.StatusBadGateway, "bad_answer", "the OAuth answer is unreadable or too large"}
+	}
+	var answer map[string]json.RawMessage
+	// A revocation answers with an empty or unspecified body: there is nothing to keep.
+	if len(bytes.TrimSpace(raw)) > 0 && json.Unmarshal(raw, &answer) == nil {
+		for _, field := range secretFields {
+			var value string
+			if json.Unmarshal(answer[field], &value) != nil || value == "" {
+				continue
+			}
+			id, ok := grants[field]
+			if !ok {
+				delete(answer, field)
+				continue
+			}
+			record, err := b.store.Get(id)
+			if err == nil {
+				record.Value = value
+				err = b.store.Put(id, record)
+			}
+			if err != nil {
+				return unavailable(err)
+			}
+			answer[field], _ = json.Marshal(id)
+		}
+		if raw, err = json.Marshal(answer); err != nil {
+			return err
+		}
+	}
+	res.Body = io.NopCloser(bytes.NewReader(raw))
+	res.ContentLength = int64(len(raw))
+	res.Header.Set("Content-Length", strconv.Itoa(len(raw)))
+	return nil
+}
+
+func unavailable(err error) error {
+	return &refusal{http.StatusServiceUnavailable, "store_unavailable", err.Error()}
+}

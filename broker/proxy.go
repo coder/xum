@@ -1,18 +1,17 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"regexp"
-	"slices"
 	"strings"
 	"time"
 )
@@ -20,7 +19,10 @@ import (
 const (
 	headerToken  = "X-Xum-Broker-Token"
 	headerTarget = "X-Xum-Broker-Target"
-	maxAdminBody = 1 << 20
+	// Marks an OAuth request: placeholders in the body count too, and new tokens in the answer go
+	// to the store instead of the caller.
+	headerExchange = "X-Xum-Broker-Exchange"
+	maxAdminBody   = 1 << 20
 )
 
 var placeholderPattern = regexp.MustCompile(`xumcred_[0-9a-f]{32}`)
@@ -32,6 +34,10 @@ type Record struct {
 	Value   string   `json:"value"`
 	Label   string   `json:"label"`
 	Origins []string `json:"origins"`
+	// Grants names, for each secret field of an OAuth answer that this credential obtains, the
+	// credential that takes the new value. It is fixed when the credential is stored, so a caller
+	// cannot have a new token bound to a server of its choice.
+	Grants map[string]string `json:"grants,omitempty"`
 }
 
 type Store interface {
@@ -79,18 +85,35 @@ func NewBroker(store Store, token string, audit *Audit, transport http.RoundTrip
 		Transport:     transport,
 		FlushInterval: -1,
 		Rewrite: func(p *httputil.ProxyRequest) {
-			target := p.In.Context().Value(targetKey{}).(*url.URL)
+			target := p.In.Context().Value(callKey{}).(forwardCall).target
 			p.Out.URL = target
 			p.Out.Host = target.Host
 		},
+		ModifyResponse: func(res *http.Response) error {
+			grants := res.Request.Context().Value(callKey{}).(forwardCall).grants
+			if grants == nil || res.StatusCode < 200 || res.StatusCode > 299 {
+				return nil
+			}
+			return b.keepGrants(res, grants)
+		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
-			fail(w, &refusal{http.StatusBadGateway, "upstream_failed", err.Error()})
+			var known *refusal
+			if !errors.As(err, &known) {
+				known = &refusal{http.StatusBadGateway, "upstream_failed", err.Error()}
+			}
+			fail(w, known)
 		},
 	}
 	return b
 }
 
-type targetKey struct{}
+type callKey struct{}
+
+type forwardCall struct {
+	target *url.URL
+	// grants is nil unless the request is an OAuth exchange.
+	grants map[string]string
+}
 
 func (b *Broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if subtle.ConstantTimeCompare([]byte(r.Header.Get(headerToken)), []byte(b.token)) != 1 {
@@ -118,53 +141,35 @@ func (b *Broker) forward(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	origin := originOf(target)
-	out := r.WithContext(contextWithTarget(r, target))
-	out.Header = r.Header.Clone()
-	out.Header.Del(headerToken)
-	out.Header.Del(headerTarget)
-	used, err := b.substitute(out.Header, origin)
-	entry := AuditEntry{Credentials: used, Origin: origin, Method: r.Method, Path: target.Path}
+	exchange := r.Header.Get(headerExchange) != ""
+	out := r.Clone(r.Context())
+	for _, name := range []string{headerToken, headerTarget, headerExchange} {
+		out.Header.Del(name)
+	}
+	sub := &substitution{store: b.store, origin: origin, records: map[string]Record{}}
+	err = sub.header(out.Header)
+	if err == nil && exchange {
+		err = sub.body(out)
+	}
+	entry := AuditEntry{Credentials: sub.used, Origin: origin, Method: r.Method, Path: target.Path}
 	if err != nil {
 		entry.Refused = err.Error()
 		b.audit.Write(entry)
 		fail(w, err)
 		return
 	}
-	recorder := &statusRecorder{ResponseWriter: w}
-	b.proxy.ServeHTTP(recorder, out)
-	entry.Status = recorder.status
-	b.audit.Write(entry)
-}
-
-// substitute swaps each placeholder for its value. Every placeholder must be bound to origin,
-// so changing a provider's base URL cannot send its key to another server.
-func (b *Broker) substitute(header http.Header, origin string) ([]string, error) {
-	values := map[string]string{}
-	var used []string
-	for _, lines := range header {
-		for i, line := range lines {
-			for _, id := range placeholderPattern.FindAllString(line, -1) {
-				if _, ok := values[id]; ok {
-					continue
-				}
-				record, err := b.store.Get(id)
-				if errors.Is(err, errNotFound) {
-					return used, &refusal{http.StatusConflict, "credential_missing", "the credential is not in the broker's store"}
-				}
-				if err != nil {
-					return used, &refusal{http.StatusServiceUnavailable, "store_unavailable", err.Error()}
-				}
-				used = append(used, id)
-				if !slices.Contains(record.Origins, origin) {
-					return used, &refusal{http.StatusForbidden, "origin_not_approved",
-						fmt.Sprintf("%s is not approved for %s; enter the key again to use it there", record.Label, origin)}
-				}
-				values[id] = record.Value
-			}
-			lines[i] = placeholderPattern.ReplaceAllStringFunc(line, func(id string) string { return values[id] })
+	call := forwardCall{target: target}
+	if exchange {
+		call.grants = sub.grants()
+		if err := b.checkWritable(call.grants); err != nil {
+			fail(w, err)
+			return
 		}
 	}
-	return used, nil
+	recorder := &statusRecorder{ResponseWriter: w}
+	b.proxy.ServeHTTP(recorder, out.WithContext(context.WithValue(r.Context(), callKey{}, call)))
+	entry.Status = recorder.status
+	b.audit.Write(entry)
 }
 
 func (b *Broker) create(w http.ResponseWriter, r *http.Request) {
@@ -190,6 +195,14 @@ func (b *Broker) create(w http.ResponseWriter, r *http.Request) {
 		record.Origins[i] = originOf(target)
 	}
 	id := "xumcred_" + randomHex(16)
+	for field, grantee := range record.Grants {
+		if grantee == "self" {
+			record.Grants[field] = id
+		} else if _, err := b.store.Get(grantee); err != nil {
+			fail(w, &refusal{http.StatusBadRequest, "bad_grant", "a grant names an unknown credential"})
+			return
+		}
+	}
 	if err := b.store.Put(id, record); err != nil {
 		fail(w, &refusal{http.StatusServiceUnavailable, "store_unavailable", err.Error()})
 		return

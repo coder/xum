@@ -46,6 +46,18 @@ static OSStatus xum_put(const char *account, const void *bytes, long length) {
 	return status;
 }
 
+static OSStatus xum_update(const char *account, const void *bytes, long length) {
+	CFMutableDictionaryRef q = xum_search(account);
+	CFDataRef data = CFDataCreate(NULL, bytes, length);
+	const void *key = kSecValueData, *value = data;
+	CFDictionaryRef change = CFDictionaryCreate(NULL, &key, &value, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	OSStatus status = SecItemUpdate(q, change);
+	CFRelease(change);
+	CFRelease(data);
+	CFRelease(q);
+	return status;
+}
+
 static OSStatus xum_get(const char *account, CFDataRef *out) {
 	CFMutableDictionaryRef q = xum_search(account);
 	CFDictionarySetValue(q, kSecReturnData, kCFBooleanTrue);
@@ -127,7 +139,12 @@ func (keychainStore) Put(id string, record Record) error {
 	}
 	account := C.CString(id)
 	defer C.free(unsafe.Pointer(account))
-	return keychainError(C.xum_put(account, unsafe.Pointer(&raw[0]), C.long(len(raw))))
+	// An update keeps the item, so a crash leaves the old value or the new one, never none.
+	status := C.xum_update(account, unsafe.Pointer(&raw[0]), C.long(len(raw)))
+	if status == C.errSecItemNotFound {
+		status = C.xum_put(account, unsafe.Pointer(&raw[0]), C.long(len(raw)))
+	}
+	return keychainError(status)
 }
 
 func (keychainStore) Delete(id string) error {

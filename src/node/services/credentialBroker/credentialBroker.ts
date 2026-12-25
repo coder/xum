@@ -34,12 +34,23 @@ export type BrokerStatus =
   /** Credentials stay in the config files, as before the broker. */
   | { state: "unprotected"; reason: string };
 
-// src/common/types/undici.d.ts narrows Agent's declared type to a stub (see pinnedHttpsFetch.ts).
-const SocketAgent = Agent as unknown as new (options: {
+interface SocketAgentOptions {
   connect: buildConnector.connector;
   bodyTimeout: number;
   headersTimeout: number;
-}) => Dispatcher;
+}
+type SocketAgentConstructor = new (options: SocketAgentOptions) => Dispatcher;
+// src/common/types/undici.d.ts narrows Agent's declared type to a stub (see pinnedHttpsFetch.ts).
+const SocketAgent = Agent as SocketAgentConstructor;
+
+const NEVER_STARTED: Dispatcher.DispatchController = {
+  aborted: true,
+  paused: false,
+  reason: null,
+  abort: () => undefined,
+  pause: () => undefined,
+  resume: () => undefined,
+};
 
 function connectTo(socketPath: string): buildConnector.connector {
   return (_options, callback) => {
@@ -164,8 +175,7 @@ export class CredentialBroker {
         },
         (error: unknown) =>
           handler.onResponseError?.(
-            // undici has no controller for a request that never started.
-            null as unknown as Dispatcher.DispatchController,
+            NEVER_STARTED,
             new Error(`Credential broker: ${getErrorMessage(error)}`)
           )
       );
@@ -207,11 +217,7 @@ export class CredentialBroker {
     return session;
   }
 
-  private async admin(
-    method: "POST" | "DELETE",
-    path: string,
-    body?: unknown
-  ): Promise<unknown> {
+  private async admin(method: "POST" | "DELETE", path: string, body?: unknown): Promise<unknown> {
     const { hello, agent } = await this.connect();
     const response = await request(`http://broker${path}`, {
       method,

@@ -1,11 +1,9 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"io"
 	"net/http"
-	"net/url"
 	"sync"
 	"time"
 )
@@ -52,7 +50,3 @@ func (s *statusRecorder) WriteHeader(status int) {
 
 // Unwrap keeps flushing and the WebSocket upgrade working through http.ResponseController.
 func (s *statusRecorder) Unwrap() http.ResponseWriter { return s.ResponseWriter }
-
-func contextWithTarget(r *http.Request, target *url.URL) context.Context {
-	return context.WithValue(r.Context(), targetKey{}, target)
-}

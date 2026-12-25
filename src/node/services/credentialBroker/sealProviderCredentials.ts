@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import type { BaseProviderConfig } from "@/common/config/schemas/providersConfig";
 import { MODEL_DISCOVERY_BASE_URLS } from "@/constants/modelDiscovery";
 import { resolveConfigBaseUrl } from "@/common/utils/providers/baseUrl";
 import { getErrorMessage } from "@/common/utils/errors";
@@ -64,7 +65,7 @@ function plaintextSlots(config: ProvidersConfig): Array<Omit<Moved, "id">> {
 async function applyMoved(moved: Moved[], deps: SealDeps): Promise<Moved[]> {
   let applied: Moved[] = [];
   await deps.leases.withProvidersFileLock(() => {
-    const next = { ...deps.store.loadProvidersConfig() } as Record<string, Record<string, unknown>>;
+    const next: Record<string, BaseProviderConfig> = { ...deps.store.loadProvidersConfig() };
     const matching = moved.filter(({ provider, slot }) =>
       listSecretSlots(next[provider]).some((now) => isDeepStrictEqual(now, slot))
     );
@@ -72,7 +73,7 @@ async function applyMoved(moved: Moved[], deps: SealDeps): Promise<Moved[]> {
     for (const { provider, slot, id } of matching) {
       next[provider] = withSecretSlot(next[provider], slot, id);
     }
-    deps.store.saveProvidersConfig(next as ProvidersConfig);
+    deps.store.saveProvidersConfig(next);
     applied = matching;
   });
   return applied;
