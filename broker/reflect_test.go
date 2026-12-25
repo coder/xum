@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"testing/iotest"
 )
 
 const oddSecret = `rt/+"<&` + secret
@@ -143,6 +144,32 @@ func TestFollowAddsOnlyTheRoutesThatTheServerNames(t *testing.T) {
 			if status := send(request); status != want {
 				t.Errorf("follow %v, %s: %d", follow, request, status)
 			}
+		}
+	}
+}
+
+// The event-stream format of the HTML standard, one byte at a time as a slow server sends it.
+func TestEndpointEventInEverySpelling(t *testing.T) {
+	for stream, want := range map[string]string{
+		"event: endpoint\ndata: /m\n\n":                                             "/m",
+		"event:endpoint\r\ndata:/m\r\n\r\n":                                         "/m",
+		"event: endpoint\rdata: /m\r\r":                                             "/m",
+		"\ufeffevent: endpoint\ndata: /m\n\n":                                       "/m",
+		"event: endpoint\nid: 1\nretry: 5\ndata: /m\n\n":                            "/m",
+		"data: /m\nevent: endpoint\n\n":                                             "/m",
+		": hi\n\nevent: message\ndata: /no\n\n\nevent: endpoint\n: x\ndata: /m\n\n": "/m",
+		"event: other\nevent: endpoint\ndata: /m\n\n":                               "/m",
+		// Not complete, or another event, which a client does not take for the endpoint either.
+		"event: endpoint\ndata: /m\n":                               "",
+		"event: endpoint\n\ndata: /m\n\n":                           "",
+		"event: endpoints\ndata: /m\n\n":                            "",
+		"data: event: endpoint\ndata: data: /m\n\n":                 "",
+		"data: {\"text\":\"\\nevent: endpoint\\ndata: /m\\n\"}\n\n": "",
+	} {
+		got := ""
+		reader := &endpointReader{ReadCloser: io.NopCloser(iotest.OneByteReader(strings.NewReader(stream))), found: func(data string) { got = data }}
+		if text, err := io.ReadAll(reader); err != nil || string(text) != stream || got != want {
+			t.Errorf("%q: found %q, passed on %q, %v", stream, got, text, err)
 		}
 	}
 }
