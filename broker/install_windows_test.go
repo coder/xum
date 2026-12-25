@@ -39,6 +39,12 @@ func TestInstalledHelperKeepsKeysFromItsUser(t *testing.T) {
 	binary := filepath.Join(t.TempDir(), "helper.exe")
 	admin(t, "go", "build", "-o", binary, ".")
 	admin(t, binary, "install")
+	dir, err := installDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Xum starts this one: a user cannot replace it.
+	installed := filepath.Join(dir, "xum-credential-broker.exe")
 	token := everydayToken(t)
 	user, err := userOf(token)
 	if err != nil {
@@ -58,7 +64,7 @@ func TestInstalledHelperKeepsKeysFromItsUser(t *testing.T) {
 		got = r.Header.Get("X-Api-Key")
 	}))
 	defer up.Close()
-	first := startCommand(t, asUser(binary))
+	first := startCommand(t, asUser(installed))
 	if !first.hello.Isolated {
 		t.Fatalf("not isolated: %s", first.hello.Reason)
 	}
@@ -72,7 +78,7 @@ func TestInstalledHelperKeepsKeysFromItsUser(t *testing.T) {
 	admin(t, binary, "install")
 	first.cmd.Wait()
 	audit := filepath.Join(t.TempDir(), "audit.jsonl")
-	helper := startCommand(t, asUser(binary, "-audit", audit))
+	helper := startCommand(t, asUser(installed, "-audit", audit))
 	forward := map[string]string{headerTarget: up.URL, "X-Api-Key": created.ID}
 	if status, text := helper.call("POST", "/v1/forward", forward, ""); status != 200 || got != secret {
 		t.Fatalf("forward %d %s, the server got %q", status, text, got)
@@ -100,7 +106,7 @@ func TestInstalledHelperKeepsKeysFromItsUser(t *testing.T) {
 	t.Run("attacks by the user", func(t *testing.T) {
 		attack(t, token, user, created.ID)
 		for _, args := range [][]string{{"allow-export", user}, {"install"}, {"-audit", storePath(t, user, created.ID)}} {
-			if out, err := asUser(append([]string{binary}, args...)...).CombinedOutput(); err == nil {
+			if out, err := asUser(append([]string{installed}, args...)...).CombinedOutput(); err == nil {
 				t.Errorf("allowed: %q: %s", args, out)
 			}
 		}
@@ -114,7 +120,7 @@ func TestInstalledHelperKeepsKeysFromItsUser(t *testing.T) {
 	if allow, reveal := export("allow-reveal"), export("reveal"); allow != 403 || reveal != 403 {
 		t.Fatalf("export without an administrator: %d, %d", allow, reveal)
 	}
-	admin(t, binary, "allow-export", user)
+	admin(t, installed, "allow-export", user)
 	if allow, reveal := export("allow-reveal"), export("reveal"); allow != 204 || reveal != 200 {
 		t.Fatalf("export with an administrator: %d, %d", allow, reveal)
 	}

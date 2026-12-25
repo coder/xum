@@ -9,8 +9,18 @@ import { CredentialBroker, launchBroker, type BrokerProcess } from "./credential
 
 const EXTENSION = process.platform === "win32" ? ".exe" : "";
 const FILE_NAME = `xum-credential-broker-${process.platform}-${process.arch}${EXTENSION}`;
-/** Where `xum credentials setup` installs the helper on Linux (see broker/store_linux.go). */
-export const INSTALLED_BROKER = "/usr/local/libexec/xum-credential-broker";
+/**
+ * Where `xum credentials setup` installs the helper (see broker/store_linux.go and
+ * broker/store_windows.go). Only an administrator writes there.
+ */
+export const INSTALLED_BROKERS: Partial<Record<NodeJS.Platform, string>> = {
+  linux: "/usr/local/libexec/xum-credential-broker",
+  win32: path.win32.join(
+    process.env.ProgramFiles ?? "C:\\Program Files",
+    "Xum Credential Broker",
+    "xum-credential-broker.exe"
+  ),
+};
 
 /** The helper that this build ships, whether it exists or not. */
 export function shippedBrokerPath(distDir: string = path.resolve(__dirname, "../../..")): string {
@@ -26,9 +36,8 @@ async function readIfPresent(file: string): Promise<Buffer | undefined> {
   return fs.readFile(file).catch(() => undefined);
 }
 
-/** The installed helper is the protected one; the shipped one only says that it is not set up. */
-async function resolveLinuxBroker(shipped: string): Promise<string | undefined> {
-  for (const file of [INSTALLED_BROKER, shipped]) {
+async function firstFile(files: string[]): Promise<string | undefined> {
+  for (const file of files) {
     if ((await fs.stat(file).catch(() => undefined))?.isFile()) return file;
   }
   return undefined;
@@ -52,20 +61,18 @@ async function shareBroker(shared: string, shipped: string): Promise<void> {
 }
 
 /**
- * On macOS and Windows, the desktop app and an npm `xum` share the Xum home, and so the references
- * in it. An install without a helper runs the copy that another one left there: the keychain knows
- * the program by its signature, not by its path, and the service on Windows serves every program.
+ * On macOS, the desktop app and an npm `xum` share the Xum home, and so the references in it. An
+ * install without a helper runs the copy that another one left there: the keychain knows the
+ * program by its signature, not by its path. On the other systems the installed helper is the
+ * protected one, and the shipped one only says that it is not set up.
  */
 export async function resolveBrokerBinary(
   xumHome: string,
   shipped: string = shippedBrokerPath(),
   platform: NodeJS.Platform = process.platform
 ): Promise<string | undefined> {
-  if (platform === "linux") return resolveLinuxBroker(shipped);
-  for (const file of [shipped, sharedBrokerPath(xumHome)]) {
-    if ((await readIfPresent(file)) !== undefined) return file;
-  }
-  return undefined;
+  const installed = INSTALLED_BROKERS[platform];
+  return firstFile(installed ? [installed, shipped] : [shipped, sharedBrokerPath(xumHome)]);
 }
 
 /** Coder's helper, as the keychain knows it (see scripts/macos-signing/check-npm-helper.sh). */
@@ -80,8 +87,7 @@ export async function isGenuineBroker(
   binary: string,
   platform: NodeJS.Platform = process.platform
 ): Promise<boolean> {
-  // Only root writes there.
-  if (platform !== "darwin") return binary === INSTALLED_BROKER;
+  if (platform !== "darwin") return binary === INSTALLED_BROKERS[platform];
   const args = ["--verify", "--strict", `-R=${HELPER_REQUIREMENT}`, binary];
   return new Promise((resolve) => {
     execFile("/usr/bin/codesign", args, { timeout: 10_000 }, (error) => resolve(error === null));
@@ -107,7 +113,7 @@ export async function launchAppBroker(
     return { ...started, hello: { ...started.hello, isolated: false, reason } };
   }
   // A local build without a signature must not replace a helper that can open the store.
-  if (platform !== "linux" && binary === shipped && started.hello.isolated) {
+  if (platform === "darwin" && binary === shipped && started.hello.isolated) {
     await shareBroker(sharedBrokerPath(xumHome), shipped);
   }
   return started;

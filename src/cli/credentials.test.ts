@@ -79,7 +79,10 @@ describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)("setup
   test("on Windows, the administrator runs only the helper that Xum read", async () => {
     expect(await setup(paths, "win32")).toBe(1);
     await shipHelper({ isolated: true });
-    await script("powershell.exe", `printf '%s' "$*" > '${dir}/command'`);
+    await script(
+      "powershell.exe",
+      `printf '%s' "$*" > '${dir}/command'; cp '${paths.shipped}' '${paths.installed}'`
+    );
     expect(await setup(paths, "win32")).toBe(0);
     const command = await fs.readFile(path.join(dir, "command"), "utf-8");
     const elevated = Buffer.from(/"-EncodedCommand", "([^"]+)"/.exec(command)?.[1] ?? "", "base64");

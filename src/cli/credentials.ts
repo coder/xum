@@ -5,10 +5,9 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
-import * as path from "node:path";
 import { Command } from "commander";
 import {
-  INSTALLED_BROKER,
+  INSTALLED_BROKERS,
   shippedBrokerPath,
 } from "@/node/services/credentialBroker/appCredentialBroker";
 import { launchBroker } from "@/node/services/credentialBroker/credentialBroker";
@@ -78,9 +77,10 @@ function runElevated(program: string, args: string): Promise<number> {
 
 /** `paths` and `platform` are for tests. */
 export async function setup(
-  paths = { shipped: shippedBrokerPath(), installed: INSTALLED_BROKER },
+  paths: { shipped: string; installed?: string } = { shipped: shippedBrokerPath() },
   platform: NodeJS.Platform = process.platform
 ): Promise<number> {
+  const installed = paths.installed ?? INSTALLED_BROKERS[platform] ?? "";
   if (platform === "darwin") {
     console.log("macOS needs no setup. Settings, Providers, Key storage shows the state.");
     return 0;
@@ -97,11 +97,11 @@ export async function setup(
     return 1;
   }
   const hash = createHash("sha256").update(helper).digest("hex");
-  if (platform === "win32") return installWithPrompt(paths.shipped, hash);
+  if (platform === "win32") return installWithPrompt(paths.shipped, hash, installed);
   const install = ["/bin/sh", "-c", INSTALL_AS_ROOT, "sh", hash];
   return process.getuid?.() === 0
     ? await installAsRoot(install, helper)
-    : await installWithSudo(install, helper, paths.installed);
+    : await installWithSudo(install, helper, installed);
 }
 
 async function installAsRoot([shell, ...args]: string[], input: Buffer): Promise<number> {
@@ -120,14 +120,14 @@ async function installWithSudo(
   return code === 0 ? checkProtection(installed) : code;
 }
 
-async function installWithPrompt(helper: string, hash: string): Promise<number> {
+async function installWithPrompt(helper: string, hash: string, installed: string): Promise<number> {
   console.log("Installing the credential service needs administrator rights.");
   const script = Buffer.from(installAsAdministrator(helper, hash), "utf16le").toString("base64");
   const code = await runElevated(
     '"$PSHOME\\powershell.exe"',
     `"-NoProfile", "-NonInteractive", "-EncodedCommand", "${script}"`
   );
-  if (code === 0) return checkProtection(helper);
+  if (code === 0) return checkProtection(installed);
   console.error(`The setup failed with exit code ${code}.`);
   return code;
 }
@@ -142,14 +142,13 @@ async function checkProtection(helper: string): Promise<number> {
 
 /** Lets the user turn the protection off in Settings, which writes the keys back to files. */
 export async function allowExport(platform = process.platform): Promise<number> {
+  const installed = INSTALLED_BROKERS[platform];
   if (platform === "win32") {
-    const programs = process.env.ProgramFiles ?? "C:\\Program Files";
-    const installed = path.join(programs, "Xum Credential Broker", "xum-credential-broker.exe");
     // The administrator who confirms can be another user, so the command names this one.
     const user = "([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)";
-    return runElevated(`"${installed}"`, `allow-export, ${user}`);
+    return runElevated(`"${installed ?? ""}"`, `allow-export, ${user}`);
   }
-  if (platform === "linux") return run("sudo", ["--", INSTALLED_BROKER, "allow-export"]);
+  if (installed) return run("sudo", ["--", installed, "allow-export"]);
   console.log("This system needs no command. Turn off the protection in Settings, Providers.");
   return 0;
 }

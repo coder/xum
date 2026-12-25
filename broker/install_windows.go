@@ -162,9 +162,12 @@ func copySelf(target string) error {
 	if err != nil {
 		return err
 	}
-	// Windows does not replace a program that still runs, but renames it. The next update removes it.
-	old := target + ".old"
-	os.Remove(old)
+	// Windows does not replace a program that still runs, but renames it. A later update removes it.
+	leftovers, _ := filepath.Glob(target + ".old-*")
+	for _, leftover := range leftovers {
+		os.Remove(leftover)
+	}
+	old := target + ".old-" + randomHex(4)
 	if err := os.Rename(target, old); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
