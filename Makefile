@@ -511,7 +511,7 @@ build-credential-broker: ## Build the credential broker helper for this OS (need
 		file="$(CURDIR)/dist/native/xum-credential-broker-$$os-$$arch"; \
 		if mkdir -p dist/native && CGO_ENABLED=$$([ "$$os" = darwin ] && echo 1 || echo 0) GOTOOLCHAIN=local \
 			GOOS=$$os GOARCH=$$goarch go build -C broker -trimpath -ldflags "-s -w" -o "$$file" . && chmod 755 "$$file"; then continue; fi; \
-		[ "$$REQUIRE_CREDENTIAL_BROKER" != 1 ] || exit 1; \
+		[ "$${REQUIRE_CREDENTIAL_BROKER:-}" != 1 ] || exit 1; \
 		echo "Skipping the credential broker: it needs the Go version of broker/go.mod"; exit 0; \
 	done
 
