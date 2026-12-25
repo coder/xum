@@ -128,7 +128,7 @@ On Linux, `xum credentials setup` asks for administrator rights with `sudo`. It 
 What this does not cover:
 
 - A program that runs as your user cannot read a stored key, but it can start the helper and send requests with the key while it runs.
-- A new key that you type in Settings is in `providers.jsonc` for a moment before it moves.
+- A new key that you type in Settings is in `providers.jsonc` for a moment before it moves. A program that watches the file at that time can read it. So can a program that changed the files of Xum itself, which your user owns after an install with npm.
 - These stay where they are: AWS credentials and the Bedrock bearer token, the key files that `apiKeyFile` and `keyFilename` name, keys in environment variables, and the values of [project secrets](/config/project-secrets), which agent commands get in their environment.
 - With a protected key, OpenAI requests use HTTP also when WebSocket mode is on.
 
