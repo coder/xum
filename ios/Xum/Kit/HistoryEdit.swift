@@ -13,6 +13,7 @@ import Foundation
 nonisolated enum HistoryEdit {
     static let historyChanged = "History changed. Review the transcript, then send again."
     static let notHeld = "This message is not in the loaded transcript, so it cannot be edited yet."
+    static let fenceNotLoaded = "The message could not be opened for editing. Try again."
     static let targetGone = "The edited message no longer exists. Your text was kept as a new draft."
 
     /// The precondition for editing `editMessageId`, or nil when that row is not held.
@@ -101,6 +102,22 @@ nonisolated struct HistoryEvidence {
     private var rows: [String: JSONValue] = [:]
 
     mutating func removeAll() { rows = [:] }
+
+    /// Drops what is not verified history below `sequence`.
+    mutating func keep(below sequence: Int) {
+        rows = rows.filter { HistoryEdit.sequence($0.value).map { $0 < sequence } ?? false }
+    }
+
+    mutating func add(_ older: HistoryEvidence) { rows.merge(older.rows) { newer, _ in newer } }
+
+    /// Whether a row an edit from `sequence` on would replace came without its large payloads, so
+    /// a hash of it would not match the server's.
+    func isTrimmed(from sequence: Int?) -> Bool {
+        rows.values.contains { row in
+            (HistoryEdit.sequence(row) ?? -1) >= (sequence ?? 0)
+                && (row["parts"]?.array ?? []).contains { $0["trimmed"]?.bool == true }
+        }
+    }
 
     /// A persisted row. An empty assistant row is the placeholder written before streaming: it
     /// does not replace what the stream already brought.

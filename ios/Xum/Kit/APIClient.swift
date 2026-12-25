@@ -304,7 +304,7 @@ struct APIClient: RPCClient, Sendable {
         return { @Sendable r in try await session.data(for: r, delegate: delegate) }
     }
 
-    /// The stream session's body in line-sized chunks, for a transport that wraps the stream.
+    /// The stream session's body in chunks of up to a line, for a transport that wraps the stream.
     nonisolated static func liveStream(followRedirects: Bool) -> HTTPTransport.Stream {
         { request in
             let (bytes, response) = try await streamSession.bytes(for: request, delegate: followRedirects ? nil : NoRedirect.shared)
@@ -314,7 +314,9 @@ struct APIClient: RPCClient, Sendable {
                         var line = Data()
                         for try await byte in bytes {
                             line.append(byte)
-                            if byte == 0x0A { continuation.yield(line); line.removeAll(keepingCapacity: true) }
+                            // Not only at line ends: an event is one line, and a large one must
+                            // still show progress.
+                            if byte == 0x0A || line.count == 16 * 1024 { continuation.yield(line); line.removeAll(keepingCapacity: true) }
                         }
                         if !line.isEmpty { continuation.yield(line) }
                         continuation.finish()
@@ -340,9 +342,12 @@ struct APIClient: RPCClient, Sendable {
     /// Subscription: yields each SSE `data:` payload as JSON. Ends when the server closes the
     /// stream or the consuming task is cancelled. `opened` runs once the server accepted it,
     /// before any event is read.
+    /// `progress` runs as bytes arrive, also in the middle of an event: on a slow link one large
+    /// row takes longer than the silence that counts as a dead connection.
     /// `buffering` bounds the events waiting for a slow consumer; the default keeps them all.
     func subscribe(_ procedure: String, _ body: JSONValue? = nil,
                    buffering: AsyncThrowingStream<JSONValue, Error>.Continuation.BufferingPolicy = .unbounded,
+                   progress: (@Sendable () -> Void)? = nil,
                    opened: (@MainActor @Sendable () async -> Void)? = nil) -> AsyncThrowingStream<JSONValue, Error> {
         let req = request(procedure, body: body, stream: true)
         let session = Self.streamSession
@@ -372,11 +377,11 @@ struct APIClient: RPCClient, Sendable {
                     if let open {
                         let (chunks, response) = try await open(req)
                         try await accept(response)
-                        try await Self.readEvents(chunks: chunks) { continuation.yield($0) }
+                        try await Self.readEvents(chunks: chunks, progress: progress) { continuation.yield($0) }
                     } else {
                         let (bytes, response) = try await session.bytes(for: req)
                         try await accept(response)
-                        try await Self.readEvents(bytes) { continuation.yield($0) }
+                        try await Self.readEvents(bytes, progress: progress) { continuation.yield($0) }
                     }
                     // A stream the server closed can mean it went away.
                     if !Task.isCancelled { await onTransportFailure?() }
@@ -391,17 +396,21 @@ struct APIClient: RPCClient, Sendable {
     }
 
     /// Yields each SSE event's JSON payload from a response body.
-    nonisolated static func readEvents<Bytes: AsyncSequence>(_ bytes: Bytes, _ yield: (JSONValue) -> Void) async throws where Bytes.Element == UInt8 {
+    nonisolated static func readEvents<Bytes: AsyncSequence>(_ bytes: Bytes, progress: (@Sendable () -> Void)? = nil, _ yield: (JSONValue) -> Void) async throws where Bytes.Element == UInt8 {
         var decoder = SSEDecoder()
+        var read = 0
         for try await byte in bytes {
+            read &+= 1
+            if read & 0x3FF == 0 { progress?() }
             if let v = decoder.feed(byte) { yield(v) }
         }
     }
 
     /// The same for a body that arrives in chunks.
-    nonisolated static func readEvents<Chunks: AsyncSequence>(chunks: Chunks, _ yield: (JSONValue) -> Void) async throws where Chunks.Element == Data {
+    nonisolated static func readEvents<Chunks: AsyncSequence>(chunks: Chunks, progress: (@Sendable () -> Void)? = nil, _ yield: (JSONValue) -> Void) async throws where Chunks.Element == Data {
         var decoder = SSEDecoder()
         for try await chunk in chunks {
+            progress?()
             for byte in chunk { if let v = decoder.feed(byte) { yield(v) } }
         }
     }

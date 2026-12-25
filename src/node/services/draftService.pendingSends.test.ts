@@ -17,6 +17,8 @@ import type {
 import { DRAFT_CHANGE_EVENT, DraftService } from "./draftService";
 import { resolveDraftSends } from "./draftSendResolution";
 import type { WorkspaceService } from "./workspaceService";
+import { sendWorkspaceMessage } from "./workspaceOperations";
+import type { ORPCContext } from "@/node/orpc/context";
 
 const WORKSPACE_ID = "pending-ws";
 const SCOPE = { kind: "workspace" as const, workspaceId: WORKSPACE_ID } satisfies DraftScope;
@@ -551,5 +553,48 @@ describe("DraftService pending sends", () => {
     await service.copyWorkspaceDraftForFork(WORKSPACE_ID, "fork-ws");
     const forkFile = path.join(config.sessionsDir, "fork-ws", "draft.json");
     expect(await readFile(forkFile)).toEqual({ version: 1, text: "visible", attachments: [] });
+  });
+
+  it("sends the files the draft holds for a send, and nothing when it holds no such send", async () => {
+    using tempDir = new TestTempDir("pending-files");
+    const { service } = await createHarness(tempDir);
+    // Uploaded when it was attached: beginSend names it without its payload.
+    await service.update({ scope: SCOPE, attachments: [image] });
+    await service.beginSend({
+      scope: SCOPE,
+      pendingSend: pendingSend("send-1", "look", { attachmentIds: ["img-1"] }),
+      attachments: [],
+      text: "look",
+    });
+
+    const sent: unknown[] = [];
+    const context = {
+      draftService: service,
+      workspaceService: {
+        sendMessage: (_id: string, _message: string, options: unknown) => {
+          sent.push(options);
+          return Promise.resolve({ success: true as const, data: undefined });
+        },
+      } as unknown as WorkspaceService,
+    } as unknown as ORPCContext;
+    const send = (sendId: string) =>
+      sendWorkspaceMessage(context, {
+        workspaceId: WORKSPACE_ID,
+        message: "look",
+        options: { model: "openai:gpt-5.2", agentId: "exec", sendId, draftFileParts: true },
+      });
+
+    expect((await send("send-1")).success).toBe(true);
+    // The parts an inline send carries, so both forms of a retry have one digest.
+    expect(sent).toEqual([
+      expect.objectContaining({
+        sendId: "send-1",
+        fileParts: [{ url: "data:image/png;base64,iVBORw0KGgo=", mediaType: "image/png" }],
+      }),
+    ]);
+    expect(sent[0]).not.toHaveProperty("draftFileParts");
+
+    expect((await send("send-unknown")).success).toBe(false);
+    expect(sent).toHaveLength(1);
   });
 });

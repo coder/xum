@@ -422,7 +422,7 @@ final class WorkspaceListStore {
     private func followMetadata() async {
         while !Task.isCancelled {
             do {
-                for try await ev in metadataStream.attach(client.subscribe("workspace/onMetadata", [:])) { applyMetadata(ev) }
+                for try await ev in metadataStream.attach(client.subscribe("workspace/onMetadata", [:], progress: metadataStream.progress)) { applyMetadata(ev) }
             } catch {}
             // A stopped loop leaves the stream to the loop of a restart.
             if Task.isCancelled { return }
@@ -491,7 +491,7 @@ final class WorkspaceListStore {
                 catchUp = Task { if !(await self.reconcileActivity()), !Task.isCancelled { self.retryActivityList() } }
             }
             do {
-                for try await ev in activityStream.attach(client.subscribe("workspace/activity/subscribe", opened: opened)) {
+                for try await ev in activityStream.attach(client.subscribe("workspace/activity/subscribe", progress: activityStream.progress, opened: opened)) {
                     await catchUp?.value
                     await applyActivity(ev)
                 }
@@ -580,7 +580,7 @@ final class WorkspaceListStore {
         for id in watchers.keys where act[id]?.streaming != true { stopWatch(id) }
         for (id, a) in act where a.streaming { startWatch(id, live: false) }
         // What changed while disconnected is a snapshot: it is not alerted.
-        for id in finished { await scan(id) }
+        await scanAll(finished.compactMap(workspace))
         return true
     }
 
@@ -633,10 +633,7 @@ final class WorkspaceListStore {
             .filter { scannedRecency[$0.id] != recencyKey($0.id) }
             .sorted { (activity[$0.id]?.recency ?? .distantPast) > (activity[$1.id]?.recency ?? .distantPast) }
         scanPending = ordered.count
-        await forEachRPC(ordered) { workspace in
-            await self.scan(workspace.id)
-            self.scanPending = max(0, self.scanPending - 1)
-        }
+        await scanAll(ordered) { self.scanPending = max(0, self.scanPending - 1) }
         scanPending = 0
         scanComplete = true
     }
@@ -659,25 +656,70 @@ final class WorkspaceListStore {
         let missed = missedScans
         guard !missed.isEmpty else { return }
         rescan = Task {
-            await forEachRPC(missed) { await self.scan($0.id) }
+            await scanAll(missed)
             rescanDelay = missedScans.isEmpty ? 0 : min(max(rescanDelay * 2, 5), 300)
             nextRescan = clock.now().addingTimeInterval(rescanDelay)
             rescan = nil
         }
     }
 
+    /// False once the server answered 404 for `workspace/readWaits`: it is older than that route.
+    @ObservationIgnored private var readsWaits = true
+
+    /// Reads what each chat waits for, over one connection. A full replay per chat downloaded
+    /// tens of megabytes at every launch, and everything else waited behind them on a slow link.
+    /// A chat the reply misses stays among `missedScans`.
+    private func scanAll(_ chats: [Workspace], each: @escaping @MainActor @Sendable () -> Void = {}) async {
+        guard !chats.isEmpty else { return }
+        if readsWaits, openChat == nil {
+            do {
+                // The route takes up to 1000 chats at once.
+                for start in stride(from: 0, to: chats.count, by: 500) {
+                    try await readWaits(Array(chats[start..<min(start + 500, chats.count)]), each: each)
+                }
+                return
+            } catch APIError.http(404, _) { readsWaits = false } catch { return }
+        }
+        await forEachRPC(chats) { await self.scan($0.id); each() }
+    }
+
+    private func readWaits(_ chats: [Workspace], each: () -> Void) async throws {
+        var started: [String: ScanStart] = [:]
+        for chat in chats { started[chat.id] = startScan(chat.id) }
+        defer { started.keys.forEach { scanning.remove($0) } }
+        // In the caller's order, newest first: the server answers roughly in it.
+        let ids = JSONValue.array(chats.map(\.id).filter { started[$0] != nil }.map { .string($0) })
+        let reply = openReplay { client.subscribe("workspace/readWaits", ["workspaceIds": ids], progress: $0) }
+        defer { closeReplay(reply.stream) }
+        for try await ev in reply.events {
+            guard let id = ev["workspaceId"]?.string, let start = started.removeValue(forKey: id) else { continue }
+            let replay = ChatReplay()
+            for event in ev["events"]?.array ?? [] { replay.applyEvent(event) }
+            await finishScan(id, start, replay)
+            scanning.remove(id)
+            each()
+        }
+    }
+
+    /// What must still hold when a chat's replay arrives.
+    private struct ScanStart { var recency: Double; var writes: Int? }
+
+    /// Nil for a chat this server does not list.
+    private func startScan(_ id: String) -> ScanStart? {
+        // Only workspaces this server lists: a chat of the previous server can still ask on its way out.
+        guard let w = workspace(id), !w.isSideChat else { attention[id] = nil; return nil }
+        scanning.insert(id)
+        // Until this replay finishes the chat counts as missed (`missedScans`).
+        scannedRecency[id] = nil
+        return ScanStart(recency: recencyKey(id), writes: attentionWrites[id])
+    }
+
     /// Replays a chat once to read what it waits for. A `live` scan follows a turn end this
     /// client saw and may alert; any other scan only records the state.
     func scan(_ id: String, live: Bool = false, compaction: Bool = false) async {
-        // Only workspaces this server lists: a chat of the previous server can still ask on its way out.
-        guard let w = workspace(id), !w.isSideChat else { attention[id] = nil; return }
-        let key = recencyKey(id)
-        let writes = attentionWrites[id]
-        let replay = ChatReplay()
-        scanning.insert(id)
+        guard let start = startScan(id) else { return }
         defer { scanning.remove(id) }
-        // Until this replay finishes the chat counts as missed (`missedScans`).
-        scannedRecency[id] = nil
+        let replay = ChatReplay()
         let events = openReplay(id)
         defer { closeReplay(events.stream) }
         do {
@@ -686,14 +728,18 @@ final class WorkspaceListStore {
                 if replay.caughtUp || replay.replayFailed { break }
             }
         } catch { return }
+        await finishScan(id, start, replay, live: live, compaction: compaction)
+    }
+
+    private func finishScan(_ id: String, _ start: ScanStart, _ replay: ChatReplay, live: Bool = false, compaction: Bool = false) async {
         // Keep the last answer when the replay did not finish, and never revive a removed workspace.
         guard replay.caughtUp, workspaceIds.contains(id) else { return }
         // A watcher (or another scan) wrote while this replayed: its answer is newer.
-        guard attentionWrites[id] == writes else { return }
+        guard attentionWrites[id] == start.writes else { return }
         var now = Self.observation(replay)
         now.wasCompaction = now.wasCompaction || compaction
         setAttention(id, now.attention)
-        scannedRecency[id] = key
+        scannedRecency[id] = start.recency
         if live { alert(id, now, turnEnded: true) } else { tracker.snapshot(id, now.attention) }
         if case .planReady? = now.attention { await loadPlanSummary(id) } else { planSummaries[id] = nil }
     }
@@ -732,17 +778,23 @@ final class WorkspaceListStore {
 
     /// The full chat replay scans and watchers read; tests replace it.
     @ObservationIgnored var openChat: ((String) -> AsyncThrowingStream<JSONValue, Error>)?
-    private func chatEvents(_ id: String) -> AsyncThrowingStream<JSONValue, Error> {
-        openChat?(id) ?? client.subscribe("workspace/onChat", ["workspaceId": .string(id), "mode": ["type": "full"]])
+    /// `waits` detail: without it every watched turn also streams each word and command output here.
+    private func chatEvents(_ id: String, _ progress: @escaping @Sendable () -> Void) -> AsyncThrowingStream<JSONValue, Error> {
+        openChat?(id) ?? client.subscribe("workspace/onChat", ["workspaceId": .string(id), "mode": ["type": "full"], "detail": "waits"], progress: progress)
     }
 
     /// The open replays, so `checkStreams` can end one whose connection died without failing.
     @ObservationIgnored private var replays: [ObjectIdentifier: WatchedStream] = [:]
 
     private func openReplay(_ id: String) -> (stream: WatchedStream, events: AsyncThrowingStream<JSONValue, Error>) {
+        openReplay { chatEvents(id, $0) }
+    }
+
+    private func openReplay(_ open: (@escaping @Sendable () -> Void) -> AsyncThrowingStream<JSONValue, Error>)
+        -> (stream: WatchedStream, events: AsyncThrowingStream<JSONValue, Error>) {
         let stream = WatchedStream(clock: clock)
         replays[ObjectIdentifier(stream)] = stream
-        return (stream, stream.attach(chatEvents(id)))
+        return (stream, stream.attach(open(stream.progress)))
     }
 
     private func closeReplay(_ stream: WatchedStream) {

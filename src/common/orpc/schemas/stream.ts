@@ -73,6 +73,9 @@ export const OnChatModeSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("live") }),
 ]);
 
+/** See ChatEventDetail in src/node/orpc/chatEventDetail.ts. Absent: whole events. */
+export const ChatEventDetailSchema = z.enum(["trimmed", "waits"]);
+
 /**
  * Why a requested since-mode replay was downgraded to full replay.
  * Ordered by check precedence: the first failing predicate wins.

@@ -174,6 +174,9 @@ struct Composer: View {
             .opacity(text.isEmpty ? 1 : 0)
             .lineLimit(text.isEmpty || minimized ? 1 : maxLines)
             .frame(maxWidth: .infinity, alignment: .leading)
+            // The editor rounds its lines up: without this point its text is taller than the field,
+            // and scrolls by a fraction while typing.
+            .padding(.bottom, 1)
             .accessibilityHidden(true)
             .overlay {
                 TextEditor(text: $text, selection: $selection)
@@ -391,7 +394,28 @@ struct Composer: View {
 }
 
 @MainActor private final class ComposerEditor {
-    weak var field: UITextView?
+    weak var field: UITextView? { didSet { followCaret() } }
+    private var typing: Task<Void, Never>?
+
+    /// Past the line limit the text view scrolls to a new line with an animation. Fast typing
+    /// restarts it on each key, so the line being typed stays cut off: go there at once.
+    private func followCaret() {
+        typing?.cancel()
+        guard let field else { return }
+        typing = Task { [weak field] in
+            for await _ in NotificationCenter.default.notifications(named: UITextView.textDidChangeNotification, object: field).map({ _ in () }) {
+                guard let field, let caret = field.selectedTextRange?.end else { return }
+                field.layoutIfNeeded()
+                let line = field.caretRect(for: caret)
+                guard line.minY.isFinite, line.maxY.isFinite else { continue }
+                let last = max(0, field.contentSize.height - field.bounds.height)
+                let top = min(max(field.contentOffset.y, line.maxY - field.bounds.height), max(0, line.minY), last)
+                field.setContentOffset(CGPoint(x: 0, y: top), animated: false)
+            }
+        }
+    }
+
+    deinit { typing?.cancel() }
 }
 
 /// SwiftUI exposes neither the editor's text insets nor Smart Punctuation. Configure the
@@ -418,6 +442,9 @@ private struct ComposerTextView: UIViewRepresentable {
                         editor.field = field
                         field.textContainerInset = .zero
                         field.textContainer.lineFragmentPadding = 0
+                        // The grey rest of a predicted word wraps before the typed text does: near
+                        // the end of a line the composer grew and shrank with every key.
+                        field.inlinePredictionType = .no
                     }
                     let dashes: UITextSmartDashesType = plain ? .no : .default
                     let quotes: UITextSmartQuotesType = plain ? .no : .default

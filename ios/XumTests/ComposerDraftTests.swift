@@ -15,6 +15,8 @@ final class FakeServer {
     var holdLookups = false
     private var lookups: [CheckedContinuation<Void, Never>] = []
     var pendingSends: [JSONValue] = []
+    /// Advertised by `drafts/beginSend`, as current servers do.
+    var takesDraftFileParts = false
     /// Replies of other procedures.
     var answers: [String: JSONValue] = [:]
 
@@ -47,7 +49,9 @@ final class FakeServer {
             if let p = body?["pendingSend"] { pendingSends.append(p) }
             let have = Set(attachments.compactMap { $0["id"]?.string })
             attachments += (body?["attachments"]?.array ?? []).filter { !have.contains($0["id"]?.string ?? "") }
-            return view
+            guard takesDraftFileParts, case .object(var reply) = view else { return view }
+            reply["takesDraftFileParts"] = true
+            return .object(reply)
         case "drafts/update":
             if let t = body?["text"]?.string { text = t }
             if let list = body?["attachments"]?.array {

@@ -161,6 +161,7 @@ import {
   subscribeTimeline,
   subscribeUpdateStatus,
   subscribeWorkspaceActivity,
+  subscribeChatWaits,
   subscribeWorkspaceChat,
   subscribeWorkspaceStats,
 } from "./routerSubscriptions";
@@ -200,6 +201,8 @@ import {
   type MCPSettingsReadSnapshot,
 } from "@/common/utils/mcpSettings";
 import { searchModelCatalog } from "@/common/utils/tokens/modelCatalogSearch";
+import { readChatParts } from "@/node/services/chatPartReader";
+import { atDetail, withPageDetail } from "@/node/orpc/chatEventDetail";
 import { readWorkspaceViewTail } from "@/node/services/workspaceViewTail";
 
 /**
@@ -817,6 +820,7 @@ export const router = (authToken?: string) => {
         .handler(({ context, input }) =>
           context.draftService
             .beginSend(input, sendAcceptanceOf(context))
+            .then((draft) => ({ ...draft, takesDraftFileParts: true }))
             .catch(rethrowDraftTooLarge)
         ),
       setSendReceiver: t
@@ -2437,7 +2441,18 @@ export const router = (authToken?: string) => {
         .input(schemas.workspace.onChat.input)
         .output(schemas.workspace.onChat.output)
         .handler(({ context, input, signal }) =>
-          subscribeWorkspaceChat(context, input, signal, { validateOutput: true })
+          atDetail(
+            subscribeWorkspaceChat(context, input, signal, { validateOutput: true }),
+            input.detail
+          )
+        ),
+      // Self-validated like onChat: the replay's rows are the wire schema's parse output, and the
+      // cut events are not re-parsed.
+      readWaits: tSelfValidatedOutput
+        .input(schemas.workspace.readWaits.input)
+        .output(schemas.workspace.readWaits.output)
+        .handler(({ context, input, signal }) =>
+          subscribeChatWaits(context, input.workspaceIds, signal)
         ),
       onMetadata: t
         .input(schemas.workspace.onMetadata.input)
@@ -2462,14 +2477,33 @@ export const router = (authToken?: string) => {
           .handler(({ context, input }) => context.workspaceService.pollUserNotifications(input)),
       },
       history: {
-        loadMore: t
+        // Validated here, before the cut: `trimmed` is no wire field, so oRPC would strip it.
+        loadMore: tSelfValidatedOutput
           .input(schemas.workspace.history.loadMore.input)
           .output(schemas.workspace.history.loadMore.output)
           .handler(async ({ context, input }) =>
-            context.workspaceService.getHistoryLoadMoreWithBridgeCalls(
+            withPageDetail(
+              schemas.workspace.history.loadMore.output.parse(
+                await context.workspaceService.getHistoryLoadMoreWithBridgeCalls(
+                  input.workspaceId,
+                  input.cursor,
+                  { windowed: input.windowed === true }
+                )
+              ),
+              input.detail
+            )
+          ),
+        getParts: t
+          .input(schemas.workspace.history.getParts.input)
+          .output(schemas.workspace.history.getParts.output)
+          .handler(({ context, input }) => readChatParts(context, input)),
+        editFence: t
+          .input(schemas.workspace.history.editFence.input)
+          .output(schemas.workspace.history.editFence.output)
+          .handler(({ context, input }) =>
+            context.historyService.readHistoryEditPrecondition(
               input.workspaceId,
-              input.cursor,
-              { windowed: input.windowed === true }
+              input.editMessageId
             )
           ),
         // The static first view's read: bounded and cheap, no replay (see workspaceViewTail.ts).

@@ -113,6 +113,9 @@ actor DemoServer {
         if let (procedure, body) = Self.procedure(of: request), procedure == "projects/clone" {
             return (clone(body), Self.response(request, status: 200, contentType: "text/event-stream"))
         }
+        if let (procedure, body) = Self.procedure(of: request), procedure == "workspace/readWaits" {
+            return (waits(body), Self.response(request, status: 200, contentType: "text/event-stream"))
+        }
         guard let (procedure, body) = Self.procedure(of: request), let channel = channel(procedure, body) else {
             return (AsyncThrowingStream { $0.finish() }, Self.response(request, status: 501, contentType: "application/json"))
         }
@@ -231,6 +234,18 @@ actor DemoServer {
         events.append(state.queuedMessageChanged(id))
         events.append(["type": "caught-up", "replay": "full", "historyReplayStatus": "complete", "hasOlderHistory": false])
         return events
+    }
+
+    /// `workspace.readWaits`: each known chat's replay, then the end.
+    private func waits(_ body: JSONValue?) -> AsyncThrowingStream<Data, Error> {
+        let known = (body?["workspaceIds"]?.array ?? []).compactMap(\.string).filter { state.workspace($0) != nil }
+        let frames = known.map { id in
+            Self.frame(["type": "replay", "workspaceId": .string(id), "events": .array(chatReplay(id).compactMap { $0 })])
+        }
+        return AsyncThrowingStream { continuation in
+            frames.forEach { continuation.yield($0) }
+            continuation.finish()
+        }
     }
 
     /// `workspace.getSendStatus`: accepted once a history row carries the id, refused for good

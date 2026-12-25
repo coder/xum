@@ -167,6 +167,7 @@ struct ToolRow: View {
     var bashSummaryMode: BashSummaryMode = .intentCommand
     var activityCompact: Bool?
     @Environment(\.dynamicTypeSize) private var type
+    @Environment(\.trimmedToolStore) private var trimmedToolStore
     var onTap: () -> Void = {}
 
     var body: some View {
@@ -179,7 +180,12 @@ struct ToolRow: View {
             // Attachments ride the result (attach_file, code_execution's carrier, screenshot
             // and MCP image tools): the web shows their previews inline, not only in the detail.
             // Cards are computed once when the output arrives (ToolCall.attachmentCards).
-            if !tool.attachmentCards.isEmpty {
+            if tool.isTrimmed, !tool.attachmentCards.isEmpty, let trimmedToolStore {
+                TrimmedPartLoader(size: 96) { await trimmedToolStore.loadWhole(tool) }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.top, 2)
+                    .padding(.bottom, 6)
+            } else if !tool.attachmentCards.isEmpty {
                 ToolAttachmentCards(cards: tool.attachmentCards)
                     .padding(.top, 2)
                     .padding(.bottom, 6)

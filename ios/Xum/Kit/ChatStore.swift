@@ -16,6 +16,10 @@ struct ToolCall: Identifiable, Hashable, Sendable {
     /// The result's attachment cards (web: AttachFileToolCall's previews), computed once when
     /// the output arrives: the parser scans megabytes of base64, which must not rerun per render.
     var attachmentCards: [ToolAttachmentCard] = []
+    /// The server cut this call's large payloads: `ChatStore.loadWhole` fetches them.
+    var isTrimmed = false
+    /// Changes when there is something new to fetch.
+    var wholeKey: [String] { [id, state.label, String(isTrimmed)] }
 
     /// Nil for a finished call whose end time is unknown (persisted parts carry no end time).
     var duration: TimeInterval? {
@@ -102,6 +106,8 @@ struct AttachedFile: Hashable, Sendable {
     var mediaType: String
     /// The part's `data:` URL (images show as thumbnails).
     var url: String?
+    /// Where the row holds this file when the server left its bytes out (`ChatStore.loadWhole`).
+    var trimmedIndex: Int?
 }
 
 extension AttachedFile {
@@ -111,6 +117,17 @@ extension AttachedFile {
         self.init(name: part["filename"]?.string ?? Self.unnamed(mediaType), mediaType: mediaType, url: part["url"]?.string)
     }
 
+    /// A row's files; `whole` has the ones fetched before, by index.
+    static func files(in parts: [JSONValue], whole: (Int) -> String?) -> [AttachedFile] {
+        parts.enumerated().compactMap { i, part in
+            guard var file = AttachedFile(part: part) else { return nil }
+            guard part["trimmed"]?.bool == true else { return file }
+            file.url = whole(i)
+            if file.url == nil { file.trimmedIndex = i }
+            return file
+        }
+    }
+
     init(_ part: FilePart) {
         self.init(name: part.filename ?? Self.unnamed(part.mediaType), mediaType: part.mediaType, url: part.url)
     }
@@ -118,7 +135,8 @@ extension AttachedFile {
     private static func unnamed(_ mediaType: String) -> String { mediaType.hasPrefix("image/") ? "Image" : "File" }
 
     var isImage: Bool { mediaType.hasPrefix("image/") && url != nil }
-    var filePart: FilePart? { url.map { FilePart(url: $0, mediaType: mediaType, filename: name) } }
+    var isTrimmedImage: Bool { mediaType.hasPrefix("image/") && trimmedIndex != nil }
+    var filePart: FilePart? { trimmedIndex != nil ? nil : url.map { FilePart(url: $0, mediaType: mediaType, filename: name) } }
 }
 
 /// The queued follow-up as the web's WorkspaceStore builds it from `queued-message-changed`:
@@ -415,6 +433,7 @@ class ChatReplay {
             }
             caughtUp = true
             heldTranscript = nil
+            dropGoneFiles()
             heldAnsweredQuestionIds = []
             // A cut-short turn that is not running any more: its open calls will not finish.
             for i in rows.indices where rows[i].isPartial && rows[i].id != streamingMessageId {
@@ -468,7 +487,8 @@ class ChatReplay {
                 // `timestamp` is when the model emitted the call; parallel calls run one at a time,
                 // so the timer starts at execution (here on replay, else tool-call-execution-start).
                 let t = ToolCall(id: tid, name: ev["toolName"]?.string ?? "tool", input: ev["args"] ?? .null, output: nil,
-                                 state: .running, startedAt: date(ev["executionStartedAt"]), endedAt: nil)
+                                 state: .running, startedAt: date(ev["executionStartedAt"]), endedAt: nil,
+                                 isTrimmed: ev["trimmed"]?.bool == true)
                 if let i = m.parts.firstIndex(where: { $0.id == tid }) { m.parts[i] = .tool(t) } else {
                     m.parts.append(.tool(t))
                     m.partStampedAt[tid] = ev["timestamp"]?.double
@@ -484,6 +504,7 @@ class ChatReplay {
                     t.startedAt = time
                 } else {
                     t.output = ev["result"]
+                    t.isTrimmed = t.isTrimmed || ev["trimmed"]?.bool == true
                     t.endedAt = time
                     t.state = Self.failed(t.output) ? .failed : .done
                     Self.prepareResult(&t, forDisplay: forDisplay)
@@ -505,7 +526,13 @@ class ChatReplay {
                     // Keep the end times measured live; the persisted parts have none.
                     var live: [String: ToolCall] = [:]
                     for case .tool(let t) in m.parts { live[t.id] = t }
-                    let parsed = Self.parseTimedParts(parts, messageId: m.id, forDisplay: forDisplay)
+                    var parsed = Self.parseTimedParts(parts, messageId: m.id, forDisplay: forDisplay)
+                    // A payload fetched while the turn ran is not fetched again.
+                    parsed.parts = parsed.parts.map { p in
+                        guard case .tool(let t) = p, t.isTrimmed, var whole = live[t.id], !whole.isTrimmed, whole.output != nil else { return p }
+                        whole.state = t.state
+                        return .tool(whole)
+                    }
                     m.textStartedAt = parsed.textStartedAt
                     m.partStampedAt = [:]
                     m.parts = parsed.parts.map { p in
@@ -562,6 +589,7 @@ class ChatReplay {
             let answers = deleted.flatMap(\.answersQuestionIds)
             answeredQuestionIds.subtract(answers)
             sentAnswers.subtract(answers)
+            dropGoneFiles()
         default:
             break
         }
@@ -608,7 +636,7 @@ class ChatReplay {
         }
         guard forDisplay else { return m }
         m.textStartedAt = parsed.textStartedAt
-        m.files = (ev["parts"]?.array ?? []).compactMap(AttachedFile.init(part:))
+        m.files = AttachedFile.files(in: ev["parts"]?.array ?? []) { wholeFiles[WholeFile(messageId: id, index: $0)] }
         m.muxMetadata = meta?["muxMetadata"]
         if role == .user { m.reviews = m.muxMetadata?["reviews"]?.array ?? [] }
         if role == .assistant, let ctx = meta?["contextUsage"]?["inputTokens"]?.int { contextTokens = ctx }
@@ -630,6 +658,39 @@ class ChatReplay {
     }
 
     fileprivate func position(of id: String) -> Int? { rowPositions[id] }
+
+    fileprivate struct WholeFile: Hashable { var messageId: String; var index: Int }
+    /// File bytes the rows came without. A later replay sends the rows without them again.
+    @ObservationIgnored fileprivate var wholeFiles: [WholeFile: String] = [:]
+
+    /// Lets go of the bytes whose messages left the transcript.
+    private func dropGoneFiles() {
+        guard !wholeFiles.isEmpty else { return }
+        wholeFiles = wholeFiles.filter { position(of: $0.key.messageId) != nil }
+    }
+
+    /// Puts a fetched part (`history.getParts`) in its row.
+    fileprivate func setWhole(_ part: JSONValue, messageId: String, toolCallId: String) {
+        guard let i = position(of: messageId), let p = rows[i].parts.firstIndex(where: { $0.id == toolCallId }),
+              case .tool(var tool) = rows[i].parts[p] else { return }
+        // Read before the call ended: its result, which arrived meanwhile, is still cut.
+        if tool.state != .running, tool.output != nil, part["output"] == nil { return }
+        tool.input = part["input"] ?? tool.input
+        tool.output = part["output"] ?? tool.output
+        tool.isTrimmed = false
+        Self.prepareResult(&tool, forDisplay: true)
+        changeRows { $0[i].parts[p] = .tool(tool) }
+    }
+
+    fileprivate func setWhole(_ part: JSONValue, messageId: String, fileIndex: Int) {
+        guard let url = part["url"]?.string else { return }
+        wholeFiles[WholeFile(messageId: messageId, index: fileIndex)] = url
+        guard let i = position(of: messageId), let f = rows[i].files.firstIndex(where: { $0.trimmedIndex == fileIndex }) else { return }
+        changeRows {
+            $0[i].files[f].url = url
+            $0[i].files[f].trimmedIndex = nil
+        }
+    }
 
     private func upsert(_ m: ChatMessage, structural: Bool = true) {
         changeRows(structural: structural) { rows in
@@ -716,6 +777,7 @@ class ChatReplay {
                                  input: p["input"] ?? .null, output: output,
                                  state: state == "output-available" || state == "output-redacted" ? (failedCall ? .failed : .done) : .running,
                                  startedAt: date(p["executionStartedAt"]) ?? date(p["timestamp"]), endedAt: nil)
+                t.isTrimmed = p["trimmed"]?.bool == true
                 prepareResult(&t, forDisplay: forDisplay)
                 // A persisted part has no end time; the next call the model emitted came after this result.
                 if let prev = out.lastIndex(where: { if case .tool = $0 { true } else { false } }),
@@ -927,7 +989,7 @@ final class ChatStore: ChatReplay {
         while !Task.isCancelled {
             var fresh = true
             do {
-                for try await ev in stream.attach(client.subscribe("workspace/onChat", ["workspaceId": .string(workspaceId), "mode": ["type": "full"]])) {
+                for try await ev in stream.attach(client.subscribe("workspace/onChat", replayRequest(), progress: stream.progress)) {
                     // Reset on the first event, not before subscribing: while the server is away
                     // the last transcript, docks and turn state stay on screen.
                     if fresh {
@@ -941,7 +1003,11 @@ final class ChatStore: ChatReplay {
                     receive(ev)
                     if replayFailed { break }
                 }
-                if replayFailed { connectionError = "The server could not load this chat's history." }
+                if replayFailed {
+                    connectionError = "The server could not load this chat's history."
+                    resume = nil
+                    historyCursor = nil
+                }
             } catch is CancellationError {
                 return
             } catch {
@@ -960,6 +1026,46 @@ final class ChatStore: ChatReplay {
             if Task.isCancelled { return }
             nextAttemptAt = nil
         }
+    }
+
+    /// The server's own cursor for the transcript it last completed, sent back as it came.
+    @ObservationIgnored private var historyCursor: JSONValue?
+    /// What a reconnect keeps: the rows below the cursor, which the server checks are unchanged
+    /// before it sends only the rest. Kept over attempts that fail before they catch up.
+    private struct Resume {
+        var cursor: JSONValue
+        var rows: [ChatMessage]
+        var evidence: HistoryEvidence
+        var hasOlder: Bool
+    }
+    @ObservationIgnored private var resume: Resume?
+
+    private func replayRequest() -> JSONValue {
+        if caughtUp {
+            resume = historyCursor.flatMap { cursor in
+                guard let anchor = cursor["historySequence"]?.int else { return nil }
+                var older = evidence
+                older.keep(below: anchor)
+                return Resume(cursor: cursor, rows: rows.filter { ($0.historySequence ?? anchor) < anchor }, evidence: older, hasOlder: hasOlder)
+            }
+        }
+        // Servers without `batchReplay` and `detail` ignore them.
+        return ["workspaceId": .string(workspaceId), "batchReplay": true, "detail": "trimmed",
+                "mode": resume.map { ["type": "since", "cursor": ["history": $0.cursor]] } ?? ["type": "full"]]
+    }
+
+    /// A `since` replay sent only the rows from the cursor on: the kept ones go in front, before
+    /// the transcript shows. A server that could not verify them answers `full` instead.
+    private func joinResumed(_ caughtUp: JSONValue) {
+        guard caughtUp["historyReplayStatus"]?.string != "failed" else { return }
+        if caughtUp["replay"]?.string == "since", let resume {
+            let sent = Set(rows.map(\.id))
+            let kept = resume.rows.filter { !sent.contains($0.id) }
+            changeRows(reindex: true) { $0.insert(contentsOf: kept, at: 0) }
+            answeredQuestionIds.formUnion(kept.flatMap(\.answersQuestionIds))
+            evidence.add(resume.evidence)
+        }
+        historyCursor = caughtUp["cursor"]?["history"]
     }
 
     /// Ends a subscription that has been silent for longer than the server's heartbeats allow,
@@ -1050,6 +1156,7 @@ final class ChatStore: ChatReplay {
     }
 
     override func applyEvent(_ ev: JSONValue) {
+        if ev["type"]?.string == "caught-up" { joinResumed(ev) }
         super.applyEvent(ev)
         switch ev["type"]?.string {
         case "caught-up" where !replayFailed:
@@ -1061,7 +1168,10 @@ final class ChatStore: ChatReplay {
             draft.triggerResolution(afterStop: true)
             // Servers send hasOlderHistory only to windowed clients; otherwise the replay holds
             // the active epoch, and rows before a compaction boundary are older pages.
-            hasOlder = ev["hasOlderHistory"]?.bool ?? ((rows.first?.historySequence ?? 0) > 0)
+            // A `since` replay leaves the pages already loaded as they are.
+            let resumed = ev["replay"]?.string == "since" ? resume?.hasOlder : nil
+            hasOlder = ev["hasOlderHistory"]?.bool ?? resumed ?? ((rows.first?.historySequence ?? 0) > 0)
+            resume = nil
             recaptureEdit()
         case "stream-lifecycle":
             let phase = ev["phase"]?.string
@@ -1153,6 +1263,7 @@ final class ChatStore: ChatReplay {
             let rowIds = ids.compactMap(\.string)
             if let id = startingSendId, rowIds.contains(id) { startingSendArrived() }
             if caughtUp { draft.onSendEvent(rowSendIds: rowIds) }
+            keepSentFiles(ev, sendIds: rowIds)
             // In the step that adds the row, so the transcript swaps one for the other.
             if !holdsRowUpdates {
                 dropSending(rowIds)
@@ -1172,7 +1283,7 @@ final class ChatStore: ChatReplay {
         do {
             let res = try await call("workspace/history/loadMore", [
                 "workspaceId": .string(workspaceId),
-                "cursor": ["beforeHistorySequence": .number(Double(seq)), "beforeMessageId": .string(first.id)],
+                "cursor": ["beforeHistorySequence": .number(Double(seq)), "beforeMessageId": .string(first.id)], "detail": "trimmed",
             ])
             // A replay that began meanwhile rebuilt the rows: this page no longer joins the oldest one.
             guard rows.first?.id == first.id else { return }
@@ -1320,6 +1431,72 @@ final class ChatStore: ChatReplay {
 
     func dismissNotSent() { notSent = nil }
 
+    /// The row of a message sent from here comes without its files' bytes, which the row shown
+    /// while it was sent still has: no need to download what was just uploaded.
+    private func keepSentFiles(_ row: JSONValue, sendIds: [String]) {
+        guard let id = row["id"]?.string, let sent = sendingMessages.first(where: { $0.sendingId.map(sendIds.contains) ?? false }) else { return }
+        let indexes = (row["parts"]?.array ?? []).enumerated().filter { $0.element["type"]?.string == "file" }.map(\.offset)
+        guard indexes.count == sent.files.count else { return }
+        for (index, file) in zip(indexes, sent.files) { wholeFiles[WholeFile(messageId: id, index: index)] = file.url }
+    }
+
+    // MARK: - Trimmed parts
+
+    /// Parts of one message that views asked for at the same moment, as when it comes on screen
+    /// with several images: they share one request.
+    private struct PartBatch { var parts: [JSONValue]; var reply: Task<[JSONValue]?, Never> }
+    @ObservationIgnored private var partBatches: [String: PartBatch] = [:]
+
+    /// The whole parts of one message, in the order asked; nil when they could not be read.
+    private func wholeParts(_ messageId: String, _ parts: [JSONValue]) async -> [JSONValue]? {
+        // The request starts in a later main actor job than the views' tasks that are queued now.
+        var batch = partBatches[messageId] ?? PartBatch(parts: [], reply: Task { [weak self] in await self?.sendPartBatch(messageId) })
+        let first = batch.parts.count
+        batch.parts += parts
+        partBatches[messageId] = batch
+        guard let whole = await batch.reply.value?.dropFirst(first).prefix(parts.count),
+              whole.count == parts.count, whole.allSatisfy({ $0.object != nil }) else { return nil }
+        return Array(whole)
+    }
+
+    private func sendPartBatch(_ messageId: String) async -> [JSONValue]? {
+        guard let parts = partBatches.removeValue(forKey: messageId)?.parts else { return nil }
+        return try? await call("workspace/history/getParts", ["workspaceId": .string(workspaceId), "messageId": .string(messageId), "parts": .array(parts)]).array
+    }
+
+    /// Fetches a call's payloads; false when they could not be read.
+    @discardableResult
+    func loadWhole(_ tool: ToolCall) async -> Bool {
+        guard tool.isTrimmed else { return true }
+        guard let message = structuralMessages.last(where: { $0.parts.contains { $0.id == tool.id } }),
+              let part = await wholeParts(message.id, [["toolCallId": .string(tool.id)]])?.first else { return false }
+        setWhole(part, messageId: message.id, toolCallId: tool.id)
+        return true
+    }
+
+    /// Fetches the bytes of a message's files in one request; false when they could not be read.
+    @discardableResult
+    func loadWhole(_ files: [AttachedFile], of messageId: String) async -> Bool {
+        let indexes = files.compactMap(\.trimmedIndex)
+        guard !indexes.isEmpty else { return true }
+        guard let parts = await wholeParts(messageId, indexes.map { ["index": .number(Double($0))] }) else { return false }
+        for (index, part) in zip(indexes, parts) { setWhole(part, messageId: messageId, fileIndex: index) }
+        return true
+    }
+
+    /// A message with the bytes of all its files, or nil when some could not be read.
+    private func withWholeFiles(_ m: ChatMessage) async -> ChatMessage? {
+        guard await loadWhole(m.files, of: m.id) else { return nil }
+        var m = m
+        for (i, file) in m.files.enumerated() {
+            guard let index = file.trimmedIndex else { continue }
+            guard let url = wholeFiles[WholeFile(messageId: m.id, index: index)] else { return nil }
+            m.files[i].url = url
+            m.files[i].trimmedIndex = nil
+        }
+        return m
+    }
+
     private func dropSending(_ sendIds: [String]) {
         guard sendingMessages.contains(where: { $0.sendingId.map(sendIds.contains) ?? false }) else { return }
         sendingMessages.removeAll { $0.sendingId.map(sendIds.contains) ?? false }
@@ -1387,12 +1564,32 @@ final class ChatStore: ChatReplay {
         autoCompacting || streamingMessageId.flatMap(position(of:)).map { rows[$0].compaction != nil } == true
     }
 
+    /// Edit from the transcript: first fetches what the rows came without, the message's files and
+    /// the fence that rows without their payloads cannot give.
+    func openEdit(_ m: ChatMessage) async {
+        guard caughtUp, draft.hydrated else { return report(Self.transcriptLoading) }
+        guard let whole = await withWholeFiles(m) else { return report(Self.filesNotLoaded) }
+        guard evidence.isTrimmed(from: m.historySequence) else { return beginEdit(whole) }
+        guard let fence = await fetchFence(m.id) else { return report(HistoryEdit.fenceNotLoaded) }
+        beginEdit(whole, fence: fence)
+    }
+
+    private static let filesNotLoaded = "The message's files could not be loaded. Try again."
+
+    /// The server's fence, if it covers exactly the rows held here.
+    private func fetchFence(_ messageId: String) async -> JSONValue? {
+        let reply = try? await call("workspace/history/editFence", ["workspaceId": .string(workspaceId), "editMessageId": .string(messageId)])
+        guard let fence = reply?["data"], let held = evidence.precondition(editing: messageId, streamingId: streamingMessageId),
+              ["rangeStartMessageId", "newestMessageId", "rangeRowCount"].allSatisfy({ fence[$0] == held[$0] }) else { return nil }
+        return fence
+    }
+
     /// Edit: the row's text and files replace the composer's draft, which is kept to come back.
     /// The rows it would replace are fenced now, as the client holds them.
-    func beginEdit(_ m: ChatMessage) {
+    func beginEdit(_ m: ChatMessage, fence: JSONValue? = nil) {
         guard let text = m.editText, let seq = m.historySequence, !editSending else { return }
         guard caughtUp, draft.hydrated else { return report(Self.transcriptLoading) }
-        guard let precondition = evidence.precondition(editing: m.id, streamingId: streamingMessageId) else {
+        guard let precondition = fence ?? evidence.precondition(editing: m.id, streamingId: streamingMessageId) else {
             return report(HistoryEdit.notHeld)
         }
         let crossesBoundary = boundary(after: seq)
@@ -1493,6 +1690,14 @@ final class ChatStore: ChatReplay {
     /// against it, or ends if its message is gone (its text stays in the composer).
     private func recaptureEdit() {
         guard caughtUp, let e = editing, e.precondition == nil, !pagingToEdit else { return }
+        if evidence.isTrimmed(from: e.historySequence), evidence.precondition(editing: e.messageId, streamingId: streamingMessageId) != nil {
+            Task { [weak self] in
+                guard let self, let fence = await fetchFence(e.messageId), editing?.messageId == e.messageId, editing?.precondition == nil else { return }
+                editing?.precondition = fence
+                editing?.crossesBoundary = boundary(after: e.historySequence)
+            }
+            return
+        }
         if let p = evidence.precondition(editing: e.messageId, streamingId: streamingMessageId) {
             editing?.precondition = p
             // A compaction or reset that came meanwhile is in the new fence: Send asks again.
@@ -1973,8 +2178,13 @@ final class ChatStore: ChatReplay {
         let source = messages.last {
             $0.role == .user && $0.muxMetadata?["type"]?.string != "context-budget-warning"
         }
+        let whole: ChatMessage?
+        if let source {
+            guard let loaded = await withWholeFiles(source) else { return report(Self.filesNotLoaded) }
+            whole = loaded
+        } else { whole = nil }
         await compact(maxOutputTokens: nil, model: nil, continueMessage: source?.text, typed: "",
-                      attachments: source?.files.compactMap(\.filePart).map { DraftAttachment(filePart: $0) } ?? [],
+                      attachments: whole?.files.compactMap(\.filePart).map { DraftAttachment(filePart: $0) } ?? [],
                       options: options, fromComposer: false, followUpMetadata: source?.muxMetadata)
     }
     /// Changes when a compaction request or summary row arrives.

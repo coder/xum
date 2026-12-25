@@ -1,3 +1,4 @@
+import type { FilePart } from "@/common/orpc/types";
 import { EventEmitter } from "events";
 import * as fs from "fs/promises";
 import * as path from "path";
@@ -555,6 +556,19 @@ export class DraftService extends EventEmitter {
   /** The pending sends of a workspace draft (no lock: resolution rechecks under it). */
   async getPendingSends(scope: Extract<DraftScope, { kind: "workspace" }>): Promise<PendingSend[]> {
     return (await this.load(scope))?.pendingSends ?? [];
+  }
+
+  /** The file parts of a pending send, as its client would send them; null without that send. */
+  async getSendFileParts(workspaceId: string, sendId: string): Promise<FilePart[] | null> {
+    const draft = await this.load({ kind: "workspace", workspaceId });
+    const send = draft?.pendingSends.find((entry) => entry.sendId === sendId);
+    if (!draft || !send) return null;
+    return send.attachmentIds.flatMap((id) => {
+      const attachment = draft.attachments.find((entry) => entry.id === id);
+      if (attachment?.kind !== "provider") return [];
+      const { url, mediaType, filename } = attachment;
+      return [{ url, mediaType, ...(filename === undefined ? {} : { filename }) }];
+    });
   }
 
   /**

@@ -288,10 +288,24 @@ export async function sendWorkspaceMessage(
   context: ORPCContext,
   input: z.infer<typeof schemas.workspace.sendMessage.input>
 ) {
+  const { draftFileParts, ...options } = input.options;
+  if (draftFileParts === true) {
+    const held =
+      options.sendId === undefined
+        ? null
+        : await context.draftService.getSendFileParts(input.workspaceId, options.sendId);
+    // Never send the text without its files. A settled send has no entry any more; the client then
+    // asks getSendStatus, which knows whether it was accepted.
+    if (held === null) {
+      const raw = "The draft no longer holds this message's files";
+      return { success: false as const, error: { type: "unknown" as const, raw } };
+    }
+    options.fileParts = held;
+  }
   const result = await context.workspaceService.sendMessage(
     input.workspaceId,
     input.message,
-    input.options,
+    options,
     // The user chose this send's agent: its turn runs with that agent's tools, and the sends
     // that follow from it automatically run within them (launchToolPolicy.ts).
     { launchesTurn: true }

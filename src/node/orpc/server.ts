@@ -50,6 +50,7 @@ import {
 import { attachStreamErrorHandler, isIgnorableStreamError } from "@/node/utils/streamErrors";
 import { withPrivateUnixSocketPath } from "@/node/utils/privateUnixSocket";
 import { getErrorMessage } from "@/common/utils/errors";
+import { compressApiResponses } from "@/node/orpc/apiCompression";
 import { createHealthProbe } from "@/node/orpc/healthProbe";
 import { HEALTH_FS_PROBE_TIMEOUT_MS } from "@/constants/startup";
 import { escapeHtml } from "@/node/utils/oauthUtils";
@@ -1645,7 +1646,7 @@ export async function createOrpcServer({
     interceptors: [onError(onOrpcError)],
   });
 
-  app.use("/api", async (req, res, next) => {
+  app.use("/api", compressApiResponses, async (req, res, next) => {
     // Skip spec.json and docs routes - they're handled above
     if (req.path === "/spec.json" || req.path === "/docs") {
       return next();

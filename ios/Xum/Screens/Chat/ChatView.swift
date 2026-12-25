@@ -222,6 +222,9 @@ struct ChatView: View {
         .sheet(isPresented: toolSheetShown) {
             if let tool = selectedTool {
                 ToolDetailSheet(tool: tool, onAsk: askAbout, steps: steps(around: tool), onNavigate: inspectTool)
+                    // The step in full: the transcript came without large payloads. Again when an
+                    // open step's result arrives.
+                    .task(id: tool.wholeKey) { await store?.loadWhole(tool) }
                     // Each step opens at its top with its own tab, as in a new sheet.
                     .id(tool.id)
             }
@@ -825,8 +828,10 @@ struct ChatView: View {
                     LoadOlderButton(loading: store.loadingOlder) { loadOlder(store) }
                 } else if let value = row.value.base as? RowValue {
                     messageRow(value, store: store)
+                        .environment(\.trimmedToolStore, store)
                 } else if let group = row.activity {
                     activityRow(group, replayVersion: store.replayVersion)
+                        .environment(\.trimmedToolStore, store)
                 } else if let extra = row.value.base as? ExtraRow {
                     extraRow(extra, store: store)
                 }
@@ -961,8 +966,10 @@ struct ChatView: View {
             let shown = StagedAttachmentNotice.parse(ReviewNote.typedText(m.text, reviews: m.reviews))
             let images = m.files.filter(\.isImage).compactMap(\.filePart)
             let onEdit: (() -> Void)? = m.editText == nil || m.sendingId != nil ? nil : {
-                store.beginEdit(m)
-                if store.editing?.messageId == m.id { composerFocus.focus() }
+                Task {
+                    await store.openEdit(m)
+                    if store.editing?.messageId == m.id { composerFocus.focus() }
+                }
             }
             let editDisabled = !store.caughtUp || !store.draft.hydrated || store.editSending || store.isCompacting
             VStack(spacing: 6) {
@@ -974,12 +981,16 @@ struct ChatView: View {
                                onEdit: onEdit, editDisabled: editDisabled)
                 }
                 VStack(spacing: 6) {
+                    ForEach(m.files.filter(\.isTrimmedImage), id: \.trimmedIndex) { file in
+                        TrimmedPartLoader(size: 96) { await store.loadWhole([file], of: m.id) }
+                            .frame(maxWidth: .infinity, alignment: .trailing)
+                    }
                     if !images.isEmpty {
                         ImageThumbnailRow(parts: images)
                             .frame(maxWidth: 300, alignment: .trailing)
                             .frame(maxWidth: .infinity, alignment: .trailing)
                     }
-                    ForEach(Array(m.files.filter { !$0.isImage }.enumerated()), id: \.offset) { _, f in AttachmentChip(file: f) }
+                    ForEach(Array(m.files.filter { !$0.isImage && !$0.isTrimmedImage }.enumerated()), id: \.offset) { _, f in AttachmentChip(file: f) }
                     ForEach(shown.attachments) { a in AttachmentChip(file: AttachedFile(name: a.filename ?? "File", mediaType: a.mediaType)) }
                 }
                 // A message of files only has no bubble: its files carry the Edit action instead.
