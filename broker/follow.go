@@ -23,6 +23,15 @@ func (b *Broker) routesNamed(id string) []string {
 	return b.named[id]
 }
 
+// readable asks for a stream without compression, so that follow can read it.
+func readable(header http.Header, method string, records map[string]Record) {
+	for _, record := range records {
+		if record.Follow && method == http.MethodGet {
+			header.Set("Accept-Encoding", "identity")
+		}
+	}
+}
+
 // follow remembers the routes that an answer names, for the credentials of the request that allow it.
 func (b *Broker) follow(res *http.Response, call forwardCall) {
 	var ids []string

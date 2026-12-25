@@ -35,9 +35,12 @@ function run(command: string, args: string[], { input, env }: RunOptions = {}): 
 /**
  * Root runs this with the helper as its input. Any program of the user can change a file that the
  * user owns, also while sudo asks for the password. So root makes its own copy, and runs that only
- * if it is what Xum read before.
+ * if it is what Xum read before. sudo can keep variables of the user, so the script sets those that
+ * pick a program or a folder.
  */
 const INSTALL_AS_ROOT = `set -eu
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin:/run/current-system/sw/bin
+unset TMPDIR
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 cat > "$dir/helper"

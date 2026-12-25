@@ -209,6 +209,7 @@ func (b *Broker) forward(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	readable(out.Header, r.Method, sub.records)
 	recorder := &statusRecorder{ResponseWriter: w}
 	b.proxy.ServeHTTP(recorder, out.WithContext(context.WithValue(r.Context(), callKey{}, call)))
 	entry.Status = recorder.status
