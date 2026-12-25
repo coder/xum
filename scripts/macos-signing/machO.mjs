@@ -52,6 +52,12 @@ function machOFileType(file) {
   }
 }
 
+// The keychain protects the credentials of this program from the user's other programs only while
+// nothing can load code into it, which the entitlements of the app allow.
+export function runsWithoutEntitlements(machO) {
+  return path.basename(machO.path).startsWith("xum-credential-broker-");
+}
+
 // Every Mach-O under `root`, as `{ path, executable }` with `path` relative to `root`, in a
 // stable order. Symbolic links are skipped: a framework reaches each of its files a second time
 // through `Versions/Current`, and a signature belongs to the file, not to a link.

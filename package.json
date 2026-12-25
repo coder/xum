@@ -286,6 +286,7 @@
     "dist/**/*.br",
     "dist/**/*.gz",
     "dist/assets/**/*",
+    "dist/native/**/*",
     "dist/*-LICENSE.txt",
     "npm-shrinkwrap.json",
     "README.md",
@@ -318,6 +319,7 @@
     "asarUnpack": [
       "dist/**/*.wasm",
       "dist/**/*.map",
+      "dist/native/**/*",
       "**/node_modules/@lydell/**/*",
       "**/node_modules/@duckdb/**/*.node",
       "**/node_modules/sharp/**/*",

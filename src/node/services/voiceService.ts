@@ -1,3 +1,5 @@
+import type { Dispatcher } from "undici";
+import { providerDispatcher } from "@/node/utils/network/providerDispatcher";
 import type { Result } from "@/common/types/result";
 import { getErrorMessage } from "@/common/utils/errors";
 import { isProviderDisabledInConfig } from "@/common/utils/providers/isProviderDisabled";
@@ -67,13 +69,15 @@ export class VoiceService {
     apiKey: string,
     openaiConfig: OpenAITranscriptionConfig | undefined
   ): Promise<Result<string, string>> {
-    const response = await fetch(this.resolveOpenAITranscriptionUrl(openaiConfig), {
+    const init: RequestInit & { dispatcher: Dispatcher } = {
       method: "POST",
       headers: {
         Authorization: `Bearer ${apiKey}`,
       },
       body: this.createTranscriptionFormData(audioBase64),
-    });
+      dispatcher: providerDispatcher,
+    };
+    const response = await fetch(this.resolveOpenAITranscriptionUrl(openaiConfig), init);
 
     if (!response.ok) {
       return { success: false, error: await this.extractErrorMessage(response) };

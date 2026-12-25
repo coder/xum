@@ -158,6 +158,7 @@ import {
   type ProviderRequirementError,
 } from "@/node/utils/providerRequirements";
 import type { Dispatcher } from "undici";
+import { isCredentialPlaceholder } from "@/node/config/credentialRefs";
 import { providerDispatcher } from "@/node/utils/network/providerDispatcher";
 import packageJson from "../../../package.json";
 
@@ -2689,7 +2690,9 @@ export class ProviderModelFactory {
           const codexOauthService = self.oauthServices?.codexOauthService;
           const webSocketTransportEnabled =
             (providerConfig as { webSocketTransportEnabled?: unknown })
-              .webSocketTransportEnabled === true;
+              .webSocketTransportEnabled === true &&
+            // The WebSocket client does not go through the dispatcher that adds a brokered key.
+            !isCredentialPlaceholder(resolvedApiKey ?? "");
 
           // Wrap fetch so Codex OAuth Responses requests are normalized before
           // they are rerouted from api.openai.com to chatgpt.com's Codex backend.

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Signs a macOS app bundle with rcodesign, on Linux, the way electron-builder signed it with
 // Apple's codesign: every Mach-O gets the hardened runtime, and the executables also get the
-// entitlements. The result was compared file by file with the app of v0.32.2, the last release
+// entitlements (except the credential broker, see machO.mjs). The result was compared file by file with the app of v0.32.2, the last release
 // that codesign signed: identifiers, flags, entitlements and the signature's parts are equal.
 //
 // Usage: node scripts/macos-signing/sign-app.mjs <app> <entitlements.plist> [rcodesign options...]
@@ -16,7 +16,7 @@
 // A scope ends with an architecture, because rcodesign reads the last `@` of a scope as the
 // start of one, and the folders of scoped npm packages (`@img/...`) hold Mach-O files.
 import { spawnSync } from "node:child_process";
-import { listMachO } from "./machO.mjs";
+import { listMachO, runsWithoutEntitlements } from "./machO.mjs";
 
 const CPU_TYPES = ["arm64", "x86_64"];
 
@@ -43,7 +43,9 @@ for (const machO of machOs) {
   for (const cpuType of CPU_TYPES) {
     const scope = `${machO.path}@[cpu_type=${cpuType}]`;
     scoped.push("--code-signature-flags", `${scope}:runtime`);
-    if (machO.executable) scoped.push("--entitlements-xml-file", `${scope}:${entitlements}`);
+    if (machO.executable && !runsWithoutEntitlements(machO)) {
+      scoped.push("--entitlements-xml-file", `${scope}:${entitlements}`);
+    }
   }
 }
 

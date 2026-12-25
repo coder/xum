@@ -105,8 +105,7 @@ export async function launchBroker(binary: string, args: string[]): Promise<Brok
 export class CredentialBroker {
   private session: Promise<Session> | undefined;
 
-  /** `launch` is undefined where this build has no helper. */
-  constructor(private readonly launch: (() => Promise<BrokerProcess>) | undefined) {}
+  constructor(private readonly launch: () => Promise<BrokerProcess>) {}
 
   /** Never throws: a broker that cannot start leaves credentials where they are. */
   async status(): Promise<BrokerStatus> {
@@ -187,10 +186,8 @@ export class CredentialBroker {
 
   private connect(): Promise<Session> {
     if (this.session) return this.session;
-    const { launch } = this;
     const session = (async (): Promise<Session> => {
-      if (!launch) throw new Error("this build of Xum has no credential broker");
-      const { hello, exited, stop } = await launch();
+      const { hello, exited, stop } = await this.launch();
       const agent = new SocketAgent({
         connect: connectTo(hello.socket),
         // A model can pause for a long time; the caller cancels through its signal.

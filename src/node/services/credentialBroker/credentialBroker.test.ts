@@ -6,11 +6,15 @@ import { MockAgent, request } from "undici/index.js";
 import * as jsonc from "jsonc-parser";
 import { FileLeaseManager } from "@/node/config/fileLeaseManager";
 import { ProvidersConfigStore, type ProvidersConfig } from "@/node/config/providersConfigStore";
+import { resolveBrokerBinary } from "./appCredentialBroker";
 import { CredentialBroker } from "./credentialBroker";
 import { FakeBroker } from "./fakeBroker.testHarness";
 import { credentialOrigins, sealProviderCredentials } from "./sealProviderCredentials";
 
 const KEY = "synthetic-anthropic-key";
+const noHelper = () => {
+  throw new Error("no credential broker");
+};
 
 let root: string;
 let fake: FakeBroker;
@@ -72,7 +76,7 @@ describe("sealProviderCredentials", () => {
   });
 
   const failures: Array<[string, () => CredentialBroker]> = [
-    ["this build has no helper", () => new CredentialBroker(undefined)],
+    ["this build has no helper", () => new CredentialBroker(noHelper)],
     [
       "the helper is not isolated",
       () => {
@@ -191,9 +195,24 @@ describe("CredentialBroker routing", () => {
   });
 
   test("a request with a placeholder fails when no helper starts", async () => {
-    broker = new CredentialBroker(undefined);
+    broker = new CredentialBroker(noHelper);
     const sent = send({ authorization: `Bearer xumcred_${"c".repeat(32)}` });
     expect(sent).rejects.toThrow("no credential broker");
     await sent.catch(() => undefined);
   });
+});
+
+test("an install without a helper uses the one that another install shared", () => {
+  const name = `xum-credential-broker-${process.platform}-${process.arch}`;
+  const [desktop, npm] = [path.join(root, "desktop"), path.join(root, "npm")];
+  const home = path.join(root, "home");
+  fs.mkdirSync(path.join(desktop, "native"), { recursive: true });
+  expect(resolveBrokerBinary(home, npm)).toBeUndefined();
+  for (const version of ["v1", "v2"]) {
+    fs.writeFileSync(path.join(desktop, "native", name), version);
+    expect(resolveBrokerBinary(home, desktop)).toBe(path.join(desktop, "native", name));
+    const shared = resolveBrokerBinary(home, npm)!;
+    expect(fs.readFileSync(shared, "utf-8")).toBe(version);
+    expect(fs.statSync(shared).mode & 0o777).toBe(0o700);
+  }
 });

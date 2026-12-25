@@ -418,7 +418,7 @@ SERVICE_WORKER_STAMP_CHECK = grep -Eq '^const BUILD_ID = "[0-9a-f]{12}";$$' dist
 	{ echo "dist/service-worker.js has no build id (scripts/stamp-service-worker.ts did not run)"; exit 1; }
 
 ## Build targets (can run in parallel)
-build: node_modules/.installed src/version.ts build-renderer build-main build-preload build-icons build-static ## Build all targets
+build: node_modules/.installed src/version.ts build-renderer build-main build-preload build-icons build-static build-credential-broker ## Build all targets
 	@$(SERVICE_WORKER_STAMP_CHECK)
 
 .PHONY: update-models
@@ -497,6 +497,21 @@ build-renderer: node_modules/.installed src/version.ts ## Build renderer process
 	@bun scripts/precompress-static.ts dist
 	@# #6867: one service worker cache per build (needs the built index.html and the .br files).
 	@bun scripts/stamp-service-worker.ts dist
+
+.PHONY: build-credential-broker
+# The credential broker needs the keychain, so only macOS has it. Without Go a local build leaves
+# it out and Xum keeps credentials in its config files; a release build must have it.
+build-credential-broker: ## Build the credential broker helper (macOS, needs Go)
+ifeq ($(shell uname -s),Darwin)
+	@if ! command -v go >/dev/null; then \
+		[ -z "$$CI" ] || { echo "Go is required to build the credential broker" >&2; exit 1; }; \
+		echo "Skipping the credential broker: Go is not installed"; exit 0; \
+	fi; \
+	mkdir -p dist/native && for arch in arm64:arm64 amd64:x64; do \
+		CGO_ENABLED=1 GOARCH=$${arch%%:*} go build -C broker -trimpath -ldflags "-s -w" \
+			-o "$(CURDIR)/dist/native/xum-credential-broker-darwin-$${arch##*:}" . || exit 1; \
+	done
+endif
 
 build-static: ## Copy static assets to dist
 	@echo "Copying static assets..."

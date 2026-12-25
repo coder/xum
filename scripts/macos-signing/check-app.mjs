@@ -14,7 +14,7 @@
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { listMachO } from "./machO.mjs";
+import { listMachO, runsWithoutEntitlements } from "./machO.mjs";
 
 // `xcrun stapler` exit code when Apple's ticket service gives no answer: no ticket yet, or a
 // failed request. Only this code goes away by waiting (see #6901).
@@ -87,7 +87,7 @@ for (const machO of machOs) {
     continue;
   }
   const actual = entitlementsOf(shown.stdout, `the signature of ${machO.path}`);
-  const expected = machO.executable ? wanted : [];
+  const expected = machO.executable && !runsWithoutEntitlements(machO) ? wanted : [];
   if (actual.join("\n") !== expected.join("\n")) {
     failures.push(
       `${machO.path}: entitlements are [${actual.join(", ")}], expected [${expected.join(", ")}]`
