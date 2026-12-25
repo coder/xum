@@ -3,7 +3,12 @@ import * as path from "path";
 import { Effect } from "effect";
 import writeFileAtomic from "@/node/utils/writeFileAtomic";
 import { getXumHome } from "@/common/constants/paths";
-import { isSecretReferenceValue, type Secret, type SecretsConfig } from "@/common/types/secrets";
+import {
+  isSecretReferenceValue,
+  savedSecretKey,
+  type Secret,
+  type SecretsConfig,
+} from "@/common/types/secrets";
 import { log } from "@/node/services/log";
 import { ensurePrivateDirSync } from "@/node/utils/fs";
 import { stripTrailingSlashes } from "@/node/utils/pathUtils";
@@ -107,6 +112,22 @@ export class SecretsStore {
     }
 
     return [...next, ...preserved];
+  }
+
+  /** Puts the stored values in place of the markers that clients send for unchanged secrets. */
+  private static restoreSavedValues(rawEntries: unknown[], next: Secret[]): Secret[] {
+    const stored = new Map(
+      SecretsStore.parseSecretsArray(rawEntries).map((secret) => [secret.key, secret.value])
+    );
+    return next.map((secret) => {
+      const savedKey = savedSecretKey(secret.value);
+      if (savedKey === undefined) return secret;
+      const value = stored.get(savedKey);
+      if (value === undefined) {
+        throw new Error(`The saved value of ${savedKey} is gone. Enter the value again.`);
+      }
+      return { ...secret, value };
+    });
   }
 
   private static mergeSecretsByKey(primary: Secret[], secondary: Secret[]): Secret[] {
@@ -240,7 +261,11 @@ export class SecretsStore {
         delete raw[rawKey];
       }
 
-      raw[bucketKey] = SecretsStore.mergeSecretsPreservingUnsupported(rawBucketEntries, secrets);
+      const next = yield* Effect.try({
+        try: () => SecretsStore.restoreSavedValues(rawBucketEntries, secrets),
+        catch: (error) => error,
+      });
+      raw[bucketKey] = SecretsStore.mergeSecretsPreservingUnsupported(rawBucketEntries, next);
       yield* self.saveSecretsConfigEffect(raw);
     });
   }

@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { SettingsMark } from "../Components/SettingsLayout";
 import { Loader2, Trash2 } from "lucide-react";
 import type { ProjectConfig } from "@/common/types/project";
-import type { Secret } from "@/common/types/secrets";
+import { savedSecretKey, withoutSecretValues, type Secret } from "@/common/types/secrets";
 import { useAPI, useLiveAPI, type APIClient } from "@/browser/contexts/API";
 import { isConnectionLostError } from "@/browser/contexts/connectionLink";
 import { useProjectContext } from "@/browser/contexts/ProjectContext";
@@ -74,6 +74,15 @@ function isSecretReferenceValue(value: Secret["value"]): value is { secret: stri
     "secret" in value &&
     typeof (value as { secret?: unknown }).secret === "string"
   );
+}
+
+/** `saved` is the marker of the stored value, which an emptied field returns to. */
+type SecretRow = Secret & { saved?: string };
+
+function toRow(secret: Secret): SecretRow {
+  return savedSecretKey(secret.value) === undefined
+    ? secret
+    : { ...secret, saved: secret.value as string };
 }
 
 function secretValuesEqual(a: Secret["value"], b: Secret["value"]): boolean {
@@ -180,8 +189,8 @@ export const SecretsSection: React.FC = () => {
   const [scope, setScope] = useState<SecretsScope>(initialScope);
   const [selectedProject, setSelectedProject] = useState<string>(initialProject);
 
-  const [loadedSecrets, setLoadedSecrets] = useState<Secret[]>([]);
-  const [secrets, setSecrets] = useState<Secret[]>([]);
+  const [loadedSecrets, setLoadedSecrets] = useState<SecretRow[]>([]);
+  const [secrets, setSecrets] = useState<SecretRow[]>([]);
   const [visibleSecrets, setVisibleSecrets] = useState<Set<number>>(() => new Set());
 
   // Global secret keys (used for {secret:"KEY"} project secret values).
@@ -282,10 +291,11 @@ export const SecretsSection: React.FC = () => {
     setReading(true);
     const applyLoadedSecrets = (nextSecrets: Secret[]) => {
       shownSecretsKeyRef.current = secretsKey;
-      setLoadedSecrets(nextSecrets);
+      const rows = nextSecrets.map(toRow);
+      setLoadedSecrets(rows);
       // Read dirtiness at apply time: the user can edit while the reload is in flight.
       if (reloadsShownSecrets && isDirtyRef.current) return;
-      setSecrets(nextSecrets);
+      setSecrets(rows);
       setVisibleSecrets(new Set());
       lastLiteralValuesRef.current = new Map();
     };
@@ -402,8 +412,8 @@ export const SecretsSection: React.FC = () => {
   const updateSecretValue = useCallback((index: number, value: Secret["value"]) => {
     setSecrets((prev) => {
       const next = [...prev];
-      const existing = next[index] ?? { key: "", value: "" };
-      next[index] = { ...existing, value };
+      const existing: SecretRow = next[index] ?? { key: "", value: "" };
+      next[index] = { ...existing, value: value === "" ? (existing.saved ?? "") : value };
       return next;
     });
   }, []);
@@ -489,9 +499,9 @@ export const SecretsSection: React.FC = () => {
 
     try {
       // Filter out empty rows.
-      const validSecrets = secrets.filter(
-        (s) => s.key.trim() !== "" && secretValueIsNonEmpty(s.value)
-      );
+      const validSecrets = secrets
+        .filter((s) => s.key.trim() !== "" && secretValueIsNonEmpty(s.value))
+        .map(({ saved: _saved, ...secret }): Secret => secret);
 
       const result = await api.secrets.update(
         scope === "project"
@@ -504,8 +514,9 @@ export const SecretsSection: React.FC = () => {
         return;
       }
 
-      setLoadedSecrets(validSecrets);
-      setSecrets(validSecrets);
+      const savedRows = withoutSecretValues(validSecrets).map(toRow);
+      setLoadedSecrets(savedRows);
+      setSecrets(savedRows);
 
       if (scope === "global") {
         setGlobalSecretKeys(validSecrets.map((s) => s.key));
@@ -664,6 +675,7 @@ export const SecretsSection: React.FC = () => {
 
           {secrets.map((secret, index) => {
             const secretValue = secret.value;
+            const isSaved = savedSecretKey(secretValue) !== undefined;
             const isReference = scope === "project" && isSecretReferenceValue(secretValue);
             const kind: "literal" | "global" = isReference ? "global" : "literal";
             const referencedKey = isSecretReferenceValue(secretValue) ? secretValue.secret : "";
@@ -743,13 +755,15 @@ export const SecretsSection: React.FC = () => {
                     type={visibleSecrets.has(index) ? "text" : "password"}
                     value={
                       typeof secret.value === "string"
-                        ? secret.value
+                        ? isSaved
+                          ? ""
+                          : secret.value
                         : isSecretReferenceValue(secret.value)
                           ? secret.value.secret
                           : ""
                     }
                     onChange={(e) => updateSecretValue(index, e.target.value)}
-                    placeholder="secret value"
+                    placeholder={isSaved ? "Saved. Type to replace" : "secret value"}
                     aria-label="Secret value"
                     disabled={saving}
                     spellCheck={false}
@@ -757,7 +771,7 @@ export const SecretsSection: React.FC = () => {
                   />
                 )}
 
-                {isReference ? (
+                {isReference || isSaved ? (
                   <div />
                 ) : (
                   <button

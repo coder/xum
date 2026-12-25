@@ -1,3 +1,4 @@
+import { withoutSecretValues } from "@/common/types/secrets";
 import { EXPERIMENT_IDS } from "@/common/constants/experiments";
 /**
  * oRPC router: procedure definitions only — behavior lives in services.
@@ -1221,9 +1222,11 @@ export const router = (authToken?: string) => {
               ? input.projectPath
               : undefined;
 
-          return projectPath
-            ? context.secretsStore.getProjectSecrets(projectPath)
-            : context.secretsStore.getGlobalSecrets();
+          return withoutSecretValues(
+            projectPath
+              ? context.secretsStore.getProjectSecrets(projectPath)
+              : context.secretsStore.getGlobalSecrets()
+          );
         }),
       getInjectedGlobals: t
         .input(schemas.secrets.getInjectedGlobals.input)
@@ -1621,7 +1624,9 @@ export const router = (authToken?: string) => {
         get: t
           .input(schemas.projects.secrets.get.input)
           .output(schemas.projects.secrets.get.output)
-          .handler(({ context, input }) => context.projectService.getSecrets(input.projectPath)),
+          .handler(({ context, input }) =>
+            withoutSecretValues(context.projectService.getSecrets(input.projectPath))
+          ),
         update: t
           .input(schemas.projects.secrets.update.input)
           .output(schemas.projects.secrets.update.output)
