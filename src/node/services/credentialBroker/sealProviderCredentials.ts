@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import type { BaseProviderConfig } from "@/common/config/schemas/providersConfig";
+import { CODER_AI_PROVIDERS_PATH, CODER_AIBRIDGE_PATH } from "@/common/constants/coderOAuth";
 import { CODEX_ENDPOINT, CODEX_OAUTH_TOKEN_URL } from "@/common/constants/codexOAuth";
 import { MODEL_DISCOVERY_BASE_URLS } from "@/constants/modelDiscovery";
 import { resolveConfigBaseUrl } from "@/common/utils/providers/baseUrl";
@@ -76,15 +77,28 @@ const RENEWS = { access_token: "access", refresh_token: "refresh" };
 function codexUse(_section: Record<string, unknown>, field: string): CredentialUse {
   return field === "refresh"
     ? { exchange: [CODEX_OAUTH_TOKEN_URL], grants: RENEWS }
-    : { origins: [new URL(CODEX_ENDPOINT).origin], headers: KEY_HEADERS };
+    : {
+        origins: [new URL(CODEX_ENDPOINT).origin],
+        paths: [new URL(CODEX_ENDPOINT).pathname],
+        headers: KEY_HEADERS,
+      };
 }
 
 function coderUse(section: Record<string, unknown>, field: string): CredentialUse {
   // The deployment that issued the tokens, not the configured one: they are valid only there.
-  const issuer = parseCoderOauthAuth(section.coderOauth)?.deploymentUrl;
+  const login = parseCoderOauthAuth(section.coderOauth);
+  const issuer = login?.deploymentUrl;
   if (issuer === undefined || !URL.canParse(issuer)) return {};
-  if (field === "access" || field === "registrationAccessToken") {
-    return { origins: [new URL(issuer).origin], headers: KEY_HEADERS };
+  const origins = [new URL(issuer).origin];
+  if (field === "access") {
+    // Coder tokens have no scope: this one could also make a new token, or open a workspace.
+    const paths = [CODER_AIBRIDGE_PATH, CODER_AI_PROVIDERS_PATH];
+    return { origins, paths, headers: KEY_HEADERS };
+  }
+  if (field === "registrationAccessToken") {
+    const client = login?.registrationClientUri ?? "";
+    const paths = [URL.canParse(client) ? new URL(client).pathname : "/oauth2/clients"];
+    return { origins, paths, headers: KEY_HEADERS };
   }
   const exchange = [`${issuer}/oauth2/tokens`, `${issuer}/oauth2/revoke`];
   return field === "refresh" ? { exchange, grants: RENEWS } : { exchange };
