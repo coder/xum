@@ -6,7 +6,7 @@ import type { BrokerHello, BrokerProcess, CredentialUse } from "./credentialBrok
 
 type StoredCredential = { value: string; label: string } & CredentialUse;
 
-/** The admin routes of `broker/`, and a forward route that reports the request instead of sending it. */
+/** The admin routes of `broker/`, and a forward route that sends nothing unless a test says so. */
 export class FakeBroker {
   readonly values = new Map<string, StoredCredential>();
   private nextId = 1;
@@ -14,6 +14,12 @@ export class FakeBroker {
   hello: Partial<BrokerHello> = {};
   /** Runs before each admin request; an Error answer fails the request. */
   onAdmin: (route: string) => Error | void | Promise<void> = () => undefined;
+  /** Answers a forwarded request; by default the answer describes the request. */
+  onForward = (
+    req: http.IncomingMessage,
+    text: string
+  ): Promise<{ status: number; body?: unknown }> =>
+    Promise.resolve({ status: 200, body: { method: req.method, headers: req.headers, text } });
   corrupt = false;
   private allowed = false;
   readonly pruned: unknown[] = [];
@@ -53,7 +59,7 @@ export class FakeBroker {
     const text = Buffer.concat(chunks).toString();
     if (req.headers["x-xum-broker-token"] !== "session") return { status: 401 };
     if (req.url === "/v1/forward") {
-      return { status: 200, body: { method: req.method, headers: req.headers, text } };
+      return this.onForward(req, text);
     }
     const route = `${req.method ?? ""} ${req.url ?? ""}`;
     const failure = await this.onAdmin(route);
