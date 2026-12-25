@@ -54,8 +54,9 @@ func (m *memoryStore) List() ([]string, error) {
 type fixture struct {
 	t      *testing.T
 	url    string
-	audit  *bytes.Buffer
 	broker *Broker
+	// auditLog ends the broker first: it writes a line after the caller has the answer.
+	auditLog func() string
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -63,7 +64,10 @@ func newFixture(t *testing.T) *fixture {
 	broker := NewBroker(&memoryStore{records: map[string]Record{}}, "session", &Audit{out: audit}, newTransport())
 	server := httptest.NewServer(broker)
 	t.Cleanup(server.Close)
-	return &fixture{t, server.URL, audit, broker}
+	return &fixture{t, server.URL, broker, func() string {
+		server.Close()
+		return audit.String()
+	}}
 }
 
 func (f *fixture) do(method, path, token string, header map[string]string, body string) (*http.Response, string) {
@@ -123,7 +127,7 @@ func TestForwardSwapsPlaceholderForBoundOrigin(t *testing.T) {
 	if got.Get(headerToken) != "" || got.Get(headerTarget) != "" {
 		t.Fatal("broker headers reached the provider")
 	}
-	if log := f.audit.String(); strings.Contains(log, secret) || !strings.Contains(log, id) || strings.Contains(log, "a=1") {
+	if log := f.auditLog(); strings.Contains(log, secret) || !strings.Contains(log, id) || strings.Contains(log, "a=1") {
 		t.Fatalf("audit log: %s", log)
 	}
 }
