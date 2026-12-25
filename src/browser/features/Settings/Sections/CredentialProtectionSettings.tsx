@@ -62,7 +62,7 @@ export function CredentialProtectionSettings() {
     }
   };
 
-  if (status === null) return error && <p className="text-destructive text-xs">{error}</p>;
+  if (status === null) return error && <p className="text-error text-xs">{error}</p>;
 
   const isProtected = status.protection.state === "protected";
   // Without a helper that works here, the switch could only fail.
@@ -85,7 +85,7 @@ export function CredentialProtectionSettings() {
           aria-label={TITLE}
         />
       </div>
-      {error && <p className="text-destructive text-xs">{error}</p>}
+      {error && <p className="text-error text-xs">{error}</p>}
       {status.kept.length > 0 && (
         <div className="text-content-secondary text-xs">
           Still in a file:
