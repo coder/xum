@@ -1,6 +1,7 @@
 package main
 
 import (
+	"compress/gzip"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -101,6 +102,13 @@ func TestFollowAddsOnlyTheRoutesThatTheServerNames(t *testing.T) {
 		switch r.URL.Path {
 		case "/sse":
 			w.Header().Set("Content-Type", "text/event-stream")
+			if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+				w.Header().Set("Content-Encoding", "gzip")
+				zip := gzip.NewWriter(w)
+				defer zip.Close()
+				io.WriteString(zip, "event: endpoint\ndata: /messages/?session=1\n\n")
+				return
+			}
 			for _, part := range []string{": hi\n\nevent: end", "point\r\ndata: /messages/?session=1", "\r\n\r\n"} {
 				io.WriteString(w, part)
 				w.(http.Flusher).Flush()
