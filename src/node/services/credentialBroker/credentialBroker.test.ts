@@ -7,7 +7,7 @@ import * as jsonc from "jsonc-parser";
 import { FileLeaseManager } from "@/node/config/fileLeaseManager";
 import { ProvidersConfigStore, type ProvidersConfig } from "@/node/config/providersConfigStore";
 import { resolveBrokerBinary } from "./appCredentialBroker";
-import { CredentialBroker, KEY_HEADERS } from "./credentialBroker";
+import { CredentialBroker, KEY_HEADERS, launchBroker } from "./credentialBroker";
 import { FakeBroker } from "./fakeBroker.testHarness";
 import { credentialOrigins, sealProviderCredentials } from "./sealProviderCredentials";
 
@@ -265,6 +265,17 @@ describe("CredentialBroker routing", () => {
     const sent = send({ authorization: `Bearer xumcred_${"c".repeat(32)}` });
     expect(sent).rejects.toThrow("no credential broker");
     await sent.catch(() => undefined);
+  });
+});
+
+test.each([
+  ["exits", "process.exit(3)", "exited with code 3"],
+  ["prints something else", "console.log('{}')", "protocol"],
+])("a helper that %s leaves the credentials unprotected", async (_how, script, reason) => {
+  const failing = new CredentialBroker(() => launchBroker(process.execPath, ["-e", script]));
+  expect(await failing.status()).toEqual({
+    state: "unprotected",
+    reason: expect.stringContaining(reason) as string,
   });
 });
 
