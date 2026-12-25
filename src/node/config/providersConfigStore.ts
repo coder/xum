@@ -11,6 +11,7 @@ import type {
 } from "@/common/config/schemas/providersConfig";
 import { log } from "@/node/services/log";
 import { ensurePrivateDirSync } from "@/node/utils/fs";
+import { dehydrateCredentialRefs, hydrateCredentialRefs } from "./credentialRefs";
 
 export type ProvidersConfig = CanonicalProvidersConfig | Record<string, ProviderConfig>;
 
@@ -36,7 +37,7 @@ export class ProvidersConfigStore {
       try: (): ProvidersConfig | null => {
         if (fs.existsSync(this.providersFile)) {
           const data = fs.readFileSync(this.providersFile, "utf-8");
-          return jsonc.parse(data) as ProvidersConfig;
+          return hydrateCredentialRefs(jsonc.parse(data) as ProvidersConfig);
         }
         return null;
       },
@@ -179,7 +180,7 @@ export class ProvidersConfigStore {
           ensurePrivateDirSync(this.rootDir);
         }
 
-        const jsonString = JSON.stringify(config, null, 2);
+        const jsonString = JSON.stringify(dehydrateCredentialRefs(config), null, 2);
 
         const contentWithComments = `// Providers configuration for xum
 // Configure your AI providers here
