@@ -24,6 +24,7 @@ interface Span {
 }
 
 interface RunningTurn {
+  key: string;
   workspaceId: string;
   parentId?: string;
   startMs: number;
@@ -66,19 +67,21 @@ export function formatWork(spans: readonly Span[]): string {
 
 /**
  * One row per workspace with turns in the spans: the finished ones from the analytics events,
- * whose timestamp is their start, and the running ones, which have no event yet.
+ * whose timestamp is their start, and the running ones, which have no event yet. What a turn's
+ * tools and refused attempts cost is in events of their own with the turn's response_index.
  */
 export function buildCostSql(spans: readonly Span[], running: readonly RunningTurn[]): string {
   const values = spans.map((s) => `('${s.workspaceId}', ${s.startMs}, ${s.endMs})`).join(", ");
   const id = (value: string | undefined) => (value === undefined ? "NULL" : `'${value}'`);
   const unfinished = running.map(
     (turn) =>
-      ` UNION ALL SELECT ${id(turn.workspaceId)}, ${id(turn.parentId)}, ${turn.startMs}, ${turn.endMs - turn.startMs}, ${turn.cost}`
+      ` UNION ALL SELECT ${id(turn.workspaceId)}, ${id(turn.parentId)}, ${turn.startMs}, ${turn.endMs - turn.startMs}, ${turn.cost}, NULL`
   );
   return `
     WITH RECURSIVE spans(root, start_ms, end_ms) AS (VALUES ${values}),
-    turns(workspace_id, parent_workspace_id, timestamp, duration_ms, total_cost_usd) AS (
-      SELECT workspace_id, parent_workspace_id, timestamp, duration_ms, total_cost_usd FROM events
+    turns(workspace_id, parent_workspace_id, timestamp, duration_ms, total_cost_usd, response_index) AS (
+      SELECT workspace_id, parent_workspace_id, timestamp, duration_ms, total_cost_usd, response_index
+      FROM events
       ${unfinished.join("")}
     ),
     tree(root, id) AS (
@@ -86,16 +89,26 @@ export function buildCostSql(spans: readonly Span[], running: readonly RunningTu
       UNION
       SELECT tree.root, turns.workspace_id
       FROM turns JOIN tree ON turns.parent_workspace_id = tree.id
+    ),
+    hits AS (
+      SELECT turns.workspace_id, turns.response_index, turns.total_cost_usd
+      FROM turns
+      WHERE EXISTS (
+        SELECT 1 FROM tree JOIN spans ON spans.root = tree.root
+        WHERE tree.id = turns.workspace_id
+          AND turns.timestamp <= spans.end_ms
+          AND turns.timestamp + coalesce(turns.duration_ms, 0) >= spans.start_ms
+      )
+    ),
+    counted AS (
+      SELECT workspace_id, total_cost_usd FROM hits WHERE response_index IS NULL
+      UNION ALL
+      SELECT workspace_id, total_cost_usd FROM events
+      WHERE (workspace_id, response_index) IN (SELECT workspace_id, response_index FROM hits)
     )
-    SELECT turns.workspace_id, sum(turns.total_cost_usd) AS cost
-    FROM turns
-    WHERE EXISTS (
-      SELECT 1 FROM tree JOIN spans ON spans.root = tree.root
-      WHERE tree.id = turns.workspace_id
-        AND turns.timestamp <= spans.end_ms
-        AND turns.timestamp + coalesce(turns.duration_ms, 0) >= spans.start_ms
-    )
-    GROUP BY turns.workspace_id`;
+    SELECT workspace_id, sum(total_cost_usd) AS cost
+    FROM counted
+    GROUP BY workspace_id`;
 }
 
 export function totalCost(spans: readonly Span[], costs: readonly WorkspaceCost[]): number {
@@ -152,6 +165,7 @@ export function readRunningTurns(
     return readdirSync(dir)
       .filter((name) => name.endsWith(".json"))
       .map((name) => ({
+        key: `${id}/${name}`,
         workspaceId: id,
         parentId: parents.get(id),
         endMs: nowMs,
@@ -159,7 +173,24 @@ export function readRunningTurns(
       }));
   });
   // This script runs in a turn, whose first step has recorded nothing yet: $0 so far, not unknown.
-  return [...recorded, { workspaceId, startMs: nowMs, endMs: nowMs, cost: 0 }];
+  return [...recorded, { key: "this turn", workspaceId, startMs: nowMs, endMs: nowMs, cost: 0 }];
+}
+
+/**
+ * A turn that ends between the two reads would count as running and as finished, so they are
+ * repeated until the same turns run before and after the query.
+ */
+export function consistentCosts(
+  readRunning: () => RunningTurn[],
+  query: (running: RunningTurn[]) => WorkspaceCost[]
+): WorkspaceCost[] {
+  const keys = (turns: RunningTurn[]) => turns.map((turn) => turn.key).join();
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const running = readRunning();
+    const costs = query(running);
+    if (keys(readRunning()) === keys(running)) return costs;
+  }
+  throw new Error("turns kept starting and ending while their cost was read; try again");
 }
 
 function run(command: string, args: string[]): string {
@@ -187,9 +218,15 @@ function main(): void {
   const scratchDir = process.env.XUM_SCRATCH_DIR;
   if (!scratchDir) throw new Error("XUM_SCRATCH_DIR is not set");
   // <Xum root>/sessions/<workspace ID>/scratch
-  const running = readRunningTurns(path.resolve(scratchDir, "../../.."), workspaceId, nowMs);
-  const query = ["api", "analytics", "execute-raw-query", "--sql", buildCostSql(spans, running)];
-  const { rows: costs } = JSON.parse(run("xum", query)) as { rows: WorkspaceCost[] };
+  const xumRoot = path.resolve(scratchDir, "../../..");
+  const costs = consistentCosts(
+    () => readRunningTurns(xumRoot, workspaceId, nowMs),
+    (running) => {
+      const sql = buildCostSql(spans, running);
+      const reply = run("xum", ["api", "analytics", "execute-raw-query", "--sql", sql]);
+      return (JSON.parse(reply) as { rows: WorkspaceCost[] }).rows;
+    }
+  );
   console.log(`costs=${totalCost(spans, costs).toFixed(2)}\nwork=${formatWork(spans)}`);
 }
 

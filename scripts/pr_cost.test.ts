@@ -5,7 +5,14 @@ import { executeRawQuery } from "@/node/services/analytics/queries";
 import { TestTempDir } from "@/node/services/tools/testHelpers";
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { buildCostSql, formatWork, parseWork, readRunningTurns, totalCost } from "./pr_cost";
+import {
+  buildCostSql,
+  consistentCosts,
+  formatWork,
+  parseWork,
+  readRunningTurns,
+  totalCost,
+} from "./pr_cost";
 
 const at = (time: string) => `2026-01-01T${time}:00Z`;
 const NOW_MS = Date.parse(at("20:00"));
@@ -109,6 +116,35 @@ describe("pr_cost", () => {
     expect(await cost(`${at("14:00")}..${at("14:30")},now`)).toBe(316);
     // Work that was over before these turns started does not include them.
     expect(await cost(`${at("10:00")}..${at("10:30")}`)).toBe(7);
+  });
+
+  test("counts what a turn's tools cost with the turn, also from before the span", async () => {
+    const conn = await longChat();
+    await conn.run(
+      "UPDATE events SET response_index = 7 WHERE workspace_id = 'chat' AND total_cost_usd = 1"
+    );
+    await conn.run(
+      `INSERT INTO events (workspace_id, timestamp, total_cost_usd, response_index)
+       VALUES ('chat', CAST(? AS BIGINT), 64, 7)`,
+      [String(Date.parse(at("10:05")))]
+    );
+    // The branch was created at 10:12, after the charge, in the turn from 10:00 to 10:30.
+    expect(await costOf(conn, `${at("10:12")}..${at("10:20")}`)).toBe(67);
+  });
+
+  test("reads again when a turn ends during the query, so it counts once", () => {
+    const turn = { key: "a", workspaceId: "chat", startMs: 0, endMs: 1, cost: 5 };
+    const reads = [[turn], [], [], []];
+    const costs = consistentCosts(
+      () => reads.shift() ?? [],
+      // The turn's event is there from the first query on.
+      (running) => [{ workspace_id: "chat", cost: 5 + running.length * 5 }]
+    );
+    expect(costs).toEqual([{ workspace_id: "chat", cost: 5 }]);
+
+    let key = 0;
+    const churn = () => [{ ...turn, key: String((key += 1)) }];
+    expect(() => consistentCosts(churn, () => [])).toThrow("try again");
   });
 
   test("the printed work means the same spans in another chat", () => {
