@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -124,21 +123,19 @@ func TestBodyCountsOnlyInAnExchange(t *testing.T) {
 	}
 }
 
-func TestBasicLoginAndJSONBody(t *testing.T) {
+func TestClientSecretInALoginOrAForm(t *testing.T) {
 	f := newFixture(t)
-	var login, body string
+	var login, param string
 	auth := upstream(t, func(_ http.ResponseWriter, r *http.Request) {
 		_, login, _ = r.BasicAuth()
-		raw, _ := io.ReadAll(r.Body)
-		body = string(raw)
+		param = r.PostFormValue("client_secret")
 	})
 	id := f.store(fmt.Sprintf(`{"value":"s:\"%%","label":"c","exchange":[%q]}`, auth))
 	f.do("POST", "/v1/forward", "session", map[string]string{
-		headerTarget: auth, headerExchange: "1", "Content-Type": "application/json",
-		"Authorization": "Basic " + base64.StdEncoding.EncodeToString([]byte("client:"+id)),
-	}, `{"client_secret":"`+id+`"}`)
-	if login != url.QueryEscape(`s:"%`) || body != `{"client_secret":"s:\"%"}` {
-		t.Fatalf("login %q body %q", login, body)
+		headerTarget: auth, headerExchange: "1", "Content-Type": "application/x-www-form-urlencoded", "Authorization": basicHeader("client:" + id),
+	}, "client_secret="+id)
+	if login != url.QueryEscape(`s:"%`) || param != `s:"%` {
+		t.Fatalf("login %q param %q", login, param)
 	}
 }
 
