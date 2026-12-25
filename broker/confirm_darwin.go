@@ -25,6 +25,8 @@ import "C"
 
 import "unsafe"
 
+const notConfirmed = "the request was not confirmed on this Mac"
+
 func confirmUser(reason string) bool {
 	text := C.CString(reason)
 	defer C.free(unsafe.Pointer(text))

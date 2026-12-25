@@ -4,6 +4,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -34,11 +35,15 @@ type Hello struct {
 // request headers and SSL_CERT_FILE can add a certificate authority.
 var allowedEnv = []string{"HOME", "USER", "TMPDIR", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"}
 
+// Marks the second start, so an environment that cannot be cleaned is an error and not a loop.
+const cleanedMark = "XUM_CREDENTIAL_BROKER_CLEANED=1"
+
 func cleanEnv(environ []string) []string {
 	kept := []string{}
 	for _, entry := range environ {
 		name, _, _ := strings.Cut(entry, "=")
-		if slices.Contains(allowedEnv, name) {
+		// The Go runtime adds GOTRACEBACK=none to a setuid program.
+		if slices.Contains(allowedEnv, name) || entry == cleanedMark || entry == "GOTRACEBACK=none" {
 			kept = append(kept, entry)
 		}
 	}
@@ -46,13 +51,19 @@ func cleanEnv(environ []string) []string {
 }
 
 func run() error {
+	if handled, err := adminCommand(os.Args[1:]); handled {
+		return err
+	}
 	if kept := cleanEnv(os.Environ()); len(kept) != len(os.Environ()) {
+		if slices.Contains(kept, cleanedMark) {
+			return errors.New("could not clean the environment")
+		}
 		self, err := os.Executable()
 		if err != nil {
 			return err
 		}
 		// The Go runtime reads GODEBUG before main, so only a new process image drops it.
-		return syscall.Exec(self, os.Args, kept)
+		return syscall.Exec(self, os.Args, append(kept, cleanedMark))
 	}
 	if err := disableCoreDumps(); err != nil {
 		return err
@@ -67,7 +78,11 @@ func run() error {
 	}
 	var audit *Audit
 	if *auditPath != "" {
-		file, err := os.OpenFile(*auditPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		var file *os.File
+		err := asCaller(func() (err error) {
+			file, err = os.OpenFile(*auditPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+			return err
+		})
 		if err != nil {
 			return err
 		}
@@ -75,15 +90,23 @@ func run() error {
 		audit = &Audit{out: file}
 	}
 
-	// MkdirTemp creates the folder with mode 0700, so only this user reaches the socket.
-	dir, err := os.MkdirTemp("", "xum-broker-")
+	// MkdirTemp creates the folder with mode 0700, so only the caller reaches the socket.
+	var dir, socket string
+	var listener net.Listener
+	err = asCaller(func() (err error) {
+		if dir, err = os.MkdirTemp("", "xum-broker-"); err != nil {
+			return err
+		}
+		socket = filepath.Join(dir, "s")
+		listener, err = net.Listen("unix", socket)
+		return err
+	})
+	defer asCaller(func() error { return os.RemoveAll(dir) })
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(dir)
-	socket := filepath.Join(dir, "s")
-	listener, err := net.Listen("unix", socket)
-	if err != nil {
+	// After the last change of identity, because Linux then resets it.
+	if err := hideMemory(); err != nil {
 		return err
 	}
 	token := randomHex(32)

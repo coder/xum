@@ -1,4 +1,4 @@
-//go:build !darwin
+//go:build !darwin && !linux
 
 package main
 
@@ -8,7 +8,7 @@ import (
 )
 
 func openStore(string) (Store, error) {
-	return nil, errors.New("no isolated credential store on " + runtime.GOOS)
+	return closedStore{errors.New(isolationGap())}, nil
 }
 
 func isolationGap() string { return "no isolated credential store on " + runtime.GOOS }

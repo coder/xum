@@ -35,7 +35,7 @@ func (b *Broker) reveal(w http.ResponseWriter, r *http.Request) {
 	}
 	reason := fmt.Sprintf("move %d Xum credentials out of the keychain, into files that every program you run can read", len(values))
 	if len(values) > 0 && !b.confirm(reason) {
-		fail(w, &refusal{http.StatusForbidden, "not_confirmed", "the request was not confirmed on this Mac"})
+		fail(w, &refusal{http.StatusForbidden, "not_confirmed", notConfirmed})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"values": values})
