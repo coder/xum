@@ -588,7 +588,11 @@ interface RotatingAuthServer {
  */
 async function withRotatingAuthServer(
   run: (fixture: RotatingAuthServer) => Promise<void>,
-  options: { metadata?: boolean } = {}
+  options: {
+    metadata?: boolean;
+    /** Every grant has the same tokens, as the credential broker's references look to Xum. */
+    references?: boolean;
+  } = {}
 ): Promise<void> {
   interface Grant {
     current: string;
@@ -602,7 +606,7 @@ async function withRotatingAuthServer(
   let minted = 0;
   let refusal: string | undefined;
   const mint = (grant: Grant, presented?: string) => {
-    minted += 1;
+    if (options.references !== true || minted === 0) minted += 1;
     const tokens = { access_token: `at-${minted}`, refresh_token: `rt-${minted}` };
     grant.previous = presented;
     grant.current = tokens.refresh_token;
@@ -649,6 +653,8 @@ async function withRotatingAuthServer(
       let body = "";
       for await (const chunk of req) body += String(chunk);
       const pathname = (req.url ?? "/").split("?")[0];
+      const bearer = req.headers.authorization?.replace(/^Bearer /, "") ?? "";
+      const accepted = liveAccessTokens.has(bearer);
       const held = holds.get(pathname)?.shift();
       if (held !== undefined) {
         held.arrived();
@@ -660,8 +666,7 @@ async function withRotatingAuthServer(
       };
       const issuer = `http://${req.headers.host ?? ""}`;
       if (pathname === "/mcp") {
-        const bearer = req.headers.authorization?.replace(/^Bearer /, "") ?? "";
-        res.statusCode = liveAccessTokens.has(bearer) ? 202 : 401;
+        res.statusCode = accepted ? 202 : 401;
         res.end();
       } else if (
         pathname === "/.well-known/oauth-authorization-server" &&
@@ -854,6 +859,22 @@ describe("McpOauthService OAuth flows", () => {
       const { entries } = JSON.parse(await storeFile()) as { entries: Record<string, unknown> };
       expect(entries["https://old.test/mcp"]).toEqual(entry("https://old.test/mcp"));
       expect(fake.values.size).toBe(3);
+    });
+
+    test("mapSecrets puts every secret back, and does not save when nothing changes", async () => {
+      const before = entry("https://mcp.test/mcp", binding);
+      await writeStore(before);
+      await service.sealCredentials(broker);
+      await service.mapSecrets((value) => fake.values.get(value)?.value ?? value);
+      const { entries } = JSON.parse(await storeFile()) as { entries: Record<string, unknown> };
+      // The ID token has no use, so the import dropped it.
+      const { id_token: _dropped, ...tokens } = before.tokens;
+      expect(entries["https://mcp.test/mcp"]).toMatchObject({ ...before, tokens });
+
+      const { mtimeMs, ino } = await fs.stat(path.join(xumHome, "mcp-oauth.json"));
+      await service.mapSecrets((value) => value);
+      const after = await fs.stat(path.join(xumHome, "mcp-oauth.json"));
+      expect([after.mtimeMs, after.ino]).toEqual([mtimeMs, ino]);
     });
 
     test("leaves a sign-in that is being renewed until the renewal is saved", async () => {
@@ -1970,22 +1991,31 @@ describe("McpOauthService OAuth flows", () => {
       }
     );
 
-    test("a connection refused with a bearer that another connection already renewed sends no refresh", async () => {
-      await withRotatingAuthServer(async (fixture) => {
-        const grant = fixture.issue();
-        await seed(fixture.serverUrl, client, grant);
-        fixture.expireAccessTokens();
-        // The server is slow to refuse one connection's request...
-        const refusal = fixture.hold("/mcp");
-        const slow = request(fixture.serverUrl);
-        await refusal.arrived;
-        // ...and meanwhile another connection is refused and renews the grant.
-        await request(fixture.serverUrl);
-        refusal.release();
-        await slow;
-        expect(refreshed(fixture)).toEqual([grant.refresh_token]);
-      });
-    });
+    test.each([
+      ["replaced", false],
+      ["renewed behind the same reference", true],
+    ])(
+      "a connection refused with a bearer that another connection already %s sends no refresh",
+      async (_how, references) => {
+        await withRotatingAuthServer(
+          async (fixture) => {
+            const grant = fixture.issue();
+            await seed(fixture.serverUrl, client, grant);
+            fixture.expireAccessTokens();
+            // The server is slow to refuse one connection's request...
+            const refusal = fixture.hold("/mcp");
+            const slow = request(fixture.serverUrl);
+            await refusal.arrived;
+            // ...and meanwhile another connection is refused and renews the grant.
+            await request(fixture.serverUrl);
+            refusal.release();
+            await slow;
+            expect(refreshed(fixture)).toEqual([grant.refresh_token]);
+          },
+          { references }
+        );
+      }
+    );
 
     test.each([
       ["new tokens", undefined],

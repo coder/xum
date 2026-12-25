@@ -636,7 +636,7 @@ function sameGrant(a: MCPOAuthTokens | undefined, b: MCPOAuthTokens): boolean {
 interface GrantRenewal {
   serverUrl: string;
   oauth: MCPServerOAuthConfig | undefined;
-  /** The bearer the connection presented; undefined when it had none. */
+  /** The bearer the connection presented (McpOauthService.bearerOf); undefined when it had none. */
   refused: string | undefined;
   /** The SDK's context of the 401: the response, and the connection's URL and fetch. */
   unauthorized: Parameters<NonNullable<AuthProvider["onUnauthorized"]>>[0];
@@ -1272,6 +1272,8 @@ export class McpOauthService {
   private readonly documentServeWatchers = new Set<{ url: string; served: boolean }>();
   /** Renewals under way, by server URL and the bearer the server refused (renewGrant). */
   private readonly renewals = new Map<string, Promise<void>>();
+  /** How often this process saved tokens for each server (bearerOf). */
+  private readonly tokenSaves = new Map<string, number>();
   /** Set while new renewals must wait (withoutRenewals). */
   private renewalsPaused: Promise<void> | undefined;
   /** Called after a save, which can leave new secrets in the store file. */
@@ -1606,8 +1608,9 @@ export class McpOauthService {
     let presented: string | undefined;
     return {
       token: async () => {
-        presented = (await this.readMatchingTokens(normalizedServerUrl, input.oauth))?.access_token;
-        return presented;
+        const tokens = await this.readMatchingTokens(normalizedServerUrl, input.oauth);
+        presented = this.bearerOf(normalizedServerUrl, tokens);
+        return tokens?.access_token;
       },
       onUnauthorized: (unauthorized) =>
         this.renewGrant({
@@ -2379,6 +2382,14 @@ export class McpOauthService {
   }
 
   /**
+   * Names the stored bearer of a server. The credential broker keeps the reference in the store
+   * when a renewal replaces the token behind it, so the number of saves is part of the name.
+   */
+  private bearerOf(serverUrl: string, tokens: MCPOAuthTokens | undefined): string | undefined {
+    return tokens && JSON.stringify([tokens.access_token, this.tokenSaves.get(serverUrl) ?? 0]);
+  }
+
+  /**
    * Renews the stored grant of a server that refused a connection's bearer (401), then asks for
    * a sign-in when nothing is stored that the connection can present.
    *
@@ -2430,7 +2441,7 @@ export class McpOauthService {
     const grant = await this.readMatchingTokens(input.serverUrl, input.oauth);
     // The refused bearer is no longer the stored one: a renewal that ended before this 401
     // arrived, a sign-in or a sign-out replaced it.
-    if (grant === undefined || grant.access_token !== input.refused) return;
+    if (grant === undefined || this.bearerOf(input.serverUrl, grant) !== input.refused) return;
 
     const { resourceMetadataUrl, scope } = extractWWWAuthenticateParams(
       input.unauthorized.response
@@ -2827,6 +2838,7 @@ export class McpOauthService {
       creds.updatedAtMs = Date.now();
 
       await this.persistStoreLocked(store);
+      this.tokenSaves.set(input.serverUrl, (this.tokenSaves.get(input.serverUrl) ?? 0) + 1);
       return true;
     });
     rejectDroppedFlowSave(saved, input.flowGeneration);
@@ -2893,6 +2905,7 @@ export class McpOauthService {
       creds.updatedAtMs = Date.now();
 
       await this.persistStoreLocked(store);
+      this.tokenSaves.set(input.serverUrl, (this.tokenSaves.get(input.serverUrl) ?? 0) + 1);
       return true;
     });
     rejectDroppedFlowSave(saved, input.flowGeneration);
