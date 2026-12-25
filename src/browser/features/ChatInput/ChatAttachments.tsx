@@ -28,8 +28,8 @@ export interface StagedChatAttachment {
 }
 
 /**
- * Non-provider file held in memory (bytes included) by a creation composer
- * until a workspace exists to stage it into.
+ * Non-provider file held by a creation composer until a workspace exists to stage it into: its
+ * bytes, or for a large file the id of its upload.
  */
 export interface PendingFileChatAttachment {
   kind: "pending-file";
@@ -37,7 +37,8 @@ export interface PendingFileChatAttachment {
   mediaType: string;
   filename: string;
   sizeBytes: number;
-  dataBase64: string;
+  dataBase64?: string;
+  uploadId?: string;
 }
 
 export type ChatAttachment =

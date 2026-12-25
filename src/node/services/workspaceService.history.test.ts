@@ -1,6 +1,7 @@
 import { describe, expect, test, spyOn } from "bun:test";
 import * as fsPromises from "fs/promises";
 import path from "path";
+import { MAX_STAGED_ATTACHMENT_SIZE_BYTES } from "@/common/constants/stagedAttachments";
 import { Err, Ok } from "@/common/types/result";
 import type { HistoryService } from "./historyService";
 import { createTestHistoryService } from "./testHistoryService";
@@ -204,6 +205,74 @@ describe("WorkspaceService.stageAttachment", () => {
       expect(result.success).toBe(true);
       if (!result.success) throw new Error(result.error);
       await fsPromises.access(path.join(workspacePath, result.data.stagedPath));
+    } finally {
+      await cleanup();
+    }
+  });
+});
+
+describe("WorkspaceService.uploadAttachmentChunk", () => {
+  test("stages an uploaded file and keeps the upload until staging succeeds", async () => {
+    const { config, historyService, cleanup } = await createTestHistoryService();
+    const workspaceId = "stage-upload";
+    const projectPath = path.join(config.rootDir, "project");
+    try {
+      await fsPromises.mkdir(projectPath, { recursive: true });
+      await config.addWorkspace(projectPath, {
+        id: workspaceId,
+        name: workspaceId,
+        projectName: "project",
+        projectPath,
+        runtimeConfig: { type: "local" },
+        namedWorkspacePath: projectPath,
+      });
+      const service = createWorkspaceServiceForTest({ config, historyService });
+      const upload = async (offset: number, text: string, uploadId?: string) =>
+        service.uploadAttachmentChunk({
+          uploadId,
+          offset,
+          dataBase64: Buffer.from(text).toString("base64"),
+        });
+
+      const first = await upload(0, "first ");
+      if (!first.success) throw new Error(first.error);
+      const { uploadId } = first.data;
+      expect((await upload(20, "gap", uploadId)).success).toBe(false);
+      expect((await upload(6, "second", uploadId)).success).toBe(true);
+      // Sending a chunk again after a lost reply changes nothing.
+      expect((await upload(6, "second", uploadId)).success).toBe(true);
+      expect((await upload(MAX_STAGED_ATTACHMENT_SIZE_BYTES, "x", uploadId)).success).toBe(false);
+
+      const stage = (sizeBytes: number) =>
+        service.stageAttachment({ workspaceId, filename: "big.txt", sizeBytes, uploadId });
+      expect((await stage(5)).success).toBe(false);
+      const staged = await stage(12);
+      if (!staged.success) throw new Error(staged.error);
+      const stagedFile = path.join(projectPath, staged.data.stagedPath);
+      expect(await fsPromises.readFile(stagedFile, "utf8")).toBe("first second");
+      const again = await stage(12);
+      expect(again.success ? "" : again.error).toContain("Attach it again");
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test("deletes only uploads past their retention when a new one starts", async () => {
+    const { config, historyService, cleanup } = await createTestHistoryService();
+    try {
+      const service = createWorkspaceServiceForTest({ config, historyService });
+      const start = async () => {
+        const result = await service.uploadAttachmentChunk({ offset: 0, dataBase64: "YQ==" });
+        if (!result.success) throw new Error(result.error);
+        return result.data.uploadId;
+      };
+      const uploadsDir = path.join(config.rootDir, "attachment-uploads");
+      const [stale, recent] = [await start(), await start()];
+      const eightDaysAgo = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+      await fsPromises.utimes(path.join(uploadsDir, stale), eightDaysAgo, eightDaysAgo);
+
+      const latest = await start();
+      expect((await fsPromises.readdir(uploadsDir)).sort()).toEqual([recent, latest].sort());
     } finally {
       await cleanup();
     }

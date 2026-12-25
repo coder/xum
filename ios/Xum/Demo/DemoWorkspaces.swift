@@ -301,6 +301,7 @@ extension DemoServer {
         case "projects/getFileCompletions": return fileCompletions(projectPath: body?["projectPath"]?.string, body: body)
         case "workspace/executeBash": return executeBash(id, body)
         case "workspace/stageAttachment": return stageAttachment(body)
+        case "workspace/uploadAttachmentChunk": return uploadAttachmentChunk(body)
         case "workspace/getRuntimeStatuses": return runtimeStatuses(body)
         case "workspace/stopRuntime": return stopRuntime(id)
         case "workspace/stats/clear":
@@ -415,14 +416,27 @@ extension DemoServer {
     /// octet-stream default the server infers.
     private func stageAttachment(_ body: JSONValue?) -> Reply {
         guard let id = body?["workspaceId"]?.string, let filename = body?["filename"]?.string,
-              let dataBase64 = body?["dataBase64"]?.string, let size = body?["sizeBytes"]?.int else { return .badRequest }
+              let size = body?["sizeBytes"]?.int else { return .badRequest }
         guard let workspace = state.workspace(id) else { return Self.workspaceNotFound }
-        guard Data(base64Encoded: dataBase64)?.count == size else { return .badRequest }
+        let uploadId = body?["uploadId"]?.string
+        let received = uploadId.flatMap { state.uploads[$0] }
+            ?? body?["dataBase64"]?.string.flatMap { Data(base64Encoded: $0)?.count }
+        guard received == size else { return .badRequest }
+        if let uploadId { state.uploads[uploadId] = nil }
         let root = workspace["namedWorkspacePath"]?.string ?? "\(Self.home)/.xum/scratch/\(id)"
         let media = body?["mediaType"].flatMap { $0.isNull ? nil : $0.string } ?? "application/octet-stream"
         return .success(["filename": .string(filename), "mediaType": .string(media),
                          "sizeBytes": .number(Double(size)),
                          "stagedPath": .string("\(root)/staged/\(UUID().uuidString.lowercased())-\(filename)")])
+    }
+
+    private func uploadAttachmentChunk(_ body: JSONValue?) -> Reply {
+        guard let offset = body?["offset"]?.int,
+              let chunk = body?["dataBase64"]?.string.flatMap({ Data(base64Encoded: $0) }) else { return .badRequest }
+        let id = body?["uploadId"]?.string ?? UUID().uuidString.lowercased()
+        guard state.uploads[id, default: 0] == offset else { return .failure("An upload chunk is missing.") }
+        state.uploads[id] = offset + chunk.count
+        return .success(["uploadId": .string(id)])
     }
 
     private func create(_ body: JSONValue?) -> Reply {

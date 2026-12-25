@@ -1,5 +1,5 @@
 import React from "react";
-import { APIContext, liveClientOf } from "@/browser/contexts/API";
+import { APIContext, liveClientOf, type APIClient } from "@/browser/contexts/API";
 import { useOptionalWorkspaceContext } from "@/browser/contexts/WorkspaceContext";
 import { cn } from "@/common/lib/utils";
 import type { DisplayedMessage } from "@/common/types/message";
@@ -41,13 +41,36 @@ import {
   Target,
 } from "lucide-react";
 
-function base64ToBlob(dataBase64: string, mediaType: string): Blob {
+function base64ToBytes(dataBase64: string): Uint8Array<ArrayBuffer> {
   const binary = atob(dataBase64);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) {
     bytes[i] = binary.charCodeAt(i);
   }
-  return new Blob([bytes], { type: mediaType });
+  return bytes;
+}
+
+type StagedDownloadEvents = Awaited<ReturnType<APIClient["workspace"]["downloadStagedAttachment"]>>;
+
+async function collectStagedDownload(
+  events: StagedDownloadEvents
+): Promise<{ blob: Blob; filename: string } | null> {
+  let file: { filename: string; mediaType: string; sizeBytes: number } | null = null;
+  const chunks: Array<Uint8Array<ArrayBuffer>> = [];
+  for await (const event of events) {
+    if (event.type === "error") {
+      console.error("Failed to download staged attachment:", event.error);
+      return null;
+    }
+    if (event.type === "start") file = event;
+    else chunks.push(base64ToBytes(event.dataBase64));
+  }
+  const blob = new Blob(chunks, { type: file?.mediaType });
+  if (file?.sizeBytes !== blob.size) {
+    console.error("Failed to download staged attachment: the download is incomplete");
+    return null;
+  }
+  return { blob, filename: file.filename };
 }
 
 /** Navigation info for navigating between user messages */
@@ -144,19 +167,12 @@ export const UserMessage: React.FC<UserMessageProps> = ({
           return null;
         }
 
-        const result = await api.workspace.downloadStagedAttachment({
+        const events = await api.workspace.downloadStagedAttachment({
           workspaceId,
           stagedPath: attachment.stagedPath,
         });
-        if (!result.success) {
-          console.error("Failed to download staged attachment:", result.error);
-          return null;
-        }
-
-        return {
-          blob: base64ToBlob(result.data.dataBase64, result.data.mediaType),
-          filename: result.data.filename || attachment.filename,
-        };
+        const file = await collectStagedDownload(events);
+        return file && { blob: file.blob, filename: file.filename || attachment.filename };
       },
       () => activeWorkspaceIdRef.current === workspaceId
     );

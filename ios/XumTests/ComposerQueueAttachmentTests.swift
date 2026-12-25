@@ -167,13 +167,36 @@ struct ComposerQueueAttachmentTests {
         #expect(AttachmentRules.providerMediaType(mediaType: "text/plain", filename: "notes.txt") == nil)
     }
 
-    @Test func stagingRefusesFilesOverTheLimit() throws {
-        let big = Data(count: AttachmentRules.maxStagedBytes + 1)
-        #expect(throws: AttachmentRules.Failure.tooLargeToStage) {
-            try AttachmentRules.stageRequest(workspaceId: "ws", data: big, filename: "big.bin", mediaType: nil)
+    @Test func stagingRefusesFilesOverTheLimit() async throws {
+        let noCall: RPCCall = { procedure, _ in Issue.record("called \(procedure)"); return .null }
+        await #expect(throws: AttachmentRules.Failure.tooLargeToStage) {
+            try await AttachmentRules.pendingKind(noCall, data: Data(count: AttachmentRules.maxStagedBytes + 1))
         }
-        let ok = try AttachmentRules.stageRequest(workspaceId: "ws", data: Data("hi".utf8), filename: "a.txt", mediaType: "text/plain")
+        let small = try await AttachmentRules.pendingKind(noCall, data: Data("hi".utf8))
+        let ok = AttachmentRules.stageRequest(workspaceId: "ws", kind: small, filename: "a.txt", mediaType: "text/plain")
         #expect(ok == ["workspaceId": "ws", "filename": "a.txt", "mediaType": "text/plain", "sizeBytes": 2, "dataBase64": "aGk="])
+    }
+
+    /// A large file uploads in order under the first chunk's id. The draft holds only that id, so it
+    /// stays under the server's draft limit, and staging names the upload.
+    @Test func aLargeFileUploadsInChunksAndStagesByItsUploadId() async throws {
+        let data = Data((0..<(AttachmentRules.maxInlineStagedBytes + 5)).map { UInt8(truncatingIfNeeded: $0 % 251) })
+        var received = Data()
+        var ids: [String?] = []
+        let kind = try await AttachmentRules.pendingKind({ procedure, body in
+            #expect(procedure == "workspace/uploadAttachmentChunk")
+            #expect(body?["offset"]?.int == received.count)
+            ids.append(body?["uploadId"]?.string)
+            received.append(try #require(body?["dataBase64"]?.string.flatMap { Data(base64Encoded: $0) }))
+            return ["success": true, "data": ["uploadId": "up-1"]]
+        }, data: data)
+        #expect(received == data)
+        #expect(ids.first == .some(nil) && ids.dropFirst().allSatisfy { $0 == "up-1" } && ids.count > 1)
+        let saved = DraftAttachment(kind: kind, mediaType: "application/zip", filename: "a.zip")
+        let restored = try #require(DraftAttachment(json: saved.json))
+        #expect(restored == saved && restored.isPendingFile)
+        let request = AttachmentRules.stageRequest(workspaceId: "ws", kind: restored.kind, filename: "a.zip", mediaType: nil)
+        #expect(request == ["workspaceId": "ws", "filename": "a.zip", "mediaType": .null, "sizeBytes": .number(Double(data.count)), "uploadId": "up-1"])
     }
 
     @Test func aLargeImageIsScaledToTheWebLimit() throws {

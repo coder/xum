@@ -679,7 +679,7 @@ struct NewChatView: View {
     /// new workspace (FirstSend). A failure does not hide the pick: it is reported here, and the
     /// file that was read but failed is not added.
     private func attachCreationFiles(count: Int, load: @escaping @MainActor () async -> [PickedFile]) {
-        guard let draft else { return }
+        guard let draft, let client = model.servers.currentClient else { return }
         processingAttachments += count
         Task {
             let files = await load()
@@ -697,7 +697,7 @@ struct NewChatView: View {
                         if let type = AttachmentRules.providerMediaType(mediaType: f.mediaType, filename: f.filename) {
                             return .success(try await Task.detached { try AttachmentRules.providerAttachment(data: f.data, mediaType: type, filename: f.filename) }.value)
                         }
-                        return .success(DraftAttachment(kind: .pendingFile(dataBase64: f.data.base64EncodedString(), sizeBytes: f.data.count),
+                        return .success(DraftAttachment(kind: try await AttachmentRules.pendingKind({ try await client.call($0, $1) }, data: f.data),
                                                         mediaType: f.mediaType ?? "application/octet-stream", filename: f.filename))
                     } catch {
                         return .failure(error)

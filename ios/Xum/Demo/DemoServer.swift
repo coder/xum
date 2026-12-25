@@ -508,6 +508,8 @@ nonisolated struct DemoState: Sendable {
     var checkoutUpdatedAt: Date?
     var artifactPins: [DemoShelf: JSONValue] = [:]
     var histories: [String: [JSONValue]]
+    /// Bytes received per `workspace.uploadAttachmentChunk` upload.
+    var uploads: [String: Int] = [:]
     var drafts: [String: DemoDraft] = [:]
     /// Creation-draft records (`drafts/creation-drafts/<id>.json`), by draft id.
     var creationDrafts: [String: JSONValue] = [:]

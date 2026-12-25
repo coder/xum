@@ -126,7 +126,7 @@ describe("stageWorkspaceAttachment", () => {
         filename: "notes.md",
         mediaType: "text/markdown",
         sizeBytes: bytes.byteLength,
-        dataBase64: bytes.toString("base64"),
+        bytes,
       },
     });
   });
@@ -394,7 +394,7 @@ describe("staged attachment session mirror", () => {
       sessionDir,
       stagedPath,
     });
-    expect(downloaded.success && downloaded.data.dataBase64).toBe(bytes.toString("base64"));
+    expect(downloaded.success && downloaded.data.bytes).toEqual(bytes);
 
     await rm(path.join(sessionDir, STAGED_ATTACHMENT_MIRROR_DIR_NAME), { recursive: true });
     const missing = await readStagedWorkspaceAttachment({
@@ -419,9 +419,7 @@ describe("staged attachment session mirror", () => {
       sessionDir,
       stagedPath: legacyPath,
     });
-    expect(downloaded.success && downloaded.data.dataBase64).toBe(
-      Buffer.from("legacy bytes").toString("base64")
-    );
+    expect(downloaded.success && downloaded.data.bytes).toEqual(Buffer.from("legacy bytes"));
   });
 
   test("rehydrates mirror entries into a recreated checkout", async () => {

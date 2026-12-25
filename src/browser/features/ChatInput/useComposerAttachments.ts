@@ -5,6 +5,7 @@ import {
   extractAttachmentsFromClipboard,
   extractAttachmentsFromDrop,
   processAttachmentFiles,
+  uploadAttachmentInChunks,
 } from "@/browser/utils/attachmentsHandling";
 import type { ChatAttachment } from "./ChatAttachments";
 import type { Toast } from "./ChatInputToast";
@@ -69,7 +70,7 @@ export function useComposerAttachments(options: UseComposerAttachmentsOptions) {
     return processAttachmentFiles(files, {
       stageAttachment:
         variant === "workspace"
-          ? async (file, dataBase64) => {
+          ? async (file, content) => {
               if (!liveApi) throw new Error("Not connected to server");
               if (workspaceId == null)
                 throw new Error("Files can be staged after opening a workspace.");
@@ -78,13 +79,17 @@ export function useComposerAttachments(options: UseComposerAttachmentsOptions) {
                 filename: file.name,
                 mediaType: file.type || null,
                 sizeBytes: file.size,
-                dataBase64,
+                ...content,
               });
               if (!result.success) throw new Error(result.error);
               return result.data;
             }
           : undefined,
       holdNonProviderFiles: variant === "creation",
+      uploadFile: (file) => {
+        if (!liveApi) throw new Error("Not connected to server");
+        return uploadAttachmentInChunks(liveApi, file);
+      },
     }).finally(() => setProcessingAttachmentCount((count) => Math.max(0, count - 1)));
   };
 

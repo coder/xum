@@ -318,4 +318,12 @@ extension DemoServerTests {
             guard case .http(400, _) = error else { Issue.record("\(error)"); return }
         }
     }
+
+    @Test func aLargeFileUploadsAndStages() async throws {
+        let client = demoClient()
+        let kind = try await AttachmentRules.pendingKind({ try await client.call($0, $1) }, data: Data(count: AttachmentRules.maxInlineStagedBytes + 1))
+        let request = AttachmentRules.stageRequest(workspaceId: workspaceId, kind: kind, filename: "big.zip", mediaType: nil)
+        let out = try #require(try await client.call("workspace/stageAttachment", request)["data"])
+        #expect(out["sizeBytes"]?.int == AttachmentRules.maxInlineStagedBytes + 1)
+    }
 }
