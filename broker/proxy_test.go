@@ -166,21 +166,25 @@ func TestForwardDoesNotFollowRedirects(t *testing.T) {
 	}
 }
 
-func TestPathsLimitWhereACredentialGoes(t *testing.T) {
+func TestRoutesLimitWhereACredentialGoes(t *testing.T) {
 	f := newFixture(t)
 	reached := ""
-	up := upstream(t, func(_ http.ResponseWriter, r *http.Request) { reached = r.RequestURI })
-	id := f.store(fmt.Sprintf(`{"value":%q,"label":"login","origins":[%q],"paths":["/api/ai","/api/list"],"headers":["authorization"]}`, secret, up))
-	for path, want := range map[string]int{
-		"/api/ai/openai/v1/responses?x=/users": 200, "/api/ai/gemini/models/m:generate": 200, "/api/ai": 200, "/api/ai/": 200, "/api/list": 200,
-		"/api/users/me/tokens": 403, "/api/aix": 403, "/api": 403, "/": 403, "": 403,
-		"/api/ai/../users": 403, "/api/ai/%2e%2e/users": 403, "/api/ai/..%2fusers": 403, "/api/ai/%252e%252e/users": 403,
-		"/api/ai//users": 403, "/api/ai/./x": 403, `/api/ai/..%5cusers`: 403, "/api/ai/..;/users": 403, "/api/users/../ai": 403,
+	up := upstream(t, func(_ http.ResponseWriter, r *http.Request) { reached = r.Method + " " + r.RequestURI })
+	id := f.store(fmt.Sprintf(`{"value":%q,"label":"key","origins":[%q],"routes":["POST /v1/responses","GET /v1/models","POST /ai/*","POST /my%%20proxy/v1/messages"],"headers":["authorization"]}`, secret, up))
+	for request, want := range map[string]int{
+		"POST /v1/responses": 200, "POST /v1/responses?x=/files": 200, "GET /v1/models?limit=9": 200, "POST /my%20proxy/v1/messages": 200,
+		"POST /ai/openai/v1/responses": 200, "POST /ai/models/gemini-3:streamGenerateContent?alt=sse": 200,
+		"GET /v1/responses": 403, "DELETE /v1/models": 403, "DELETE /v1/models/ft-1": 403, "GET /v1/responses/r1": 403, "GET /v1/files": 403,
+		"POST /v1/responses/": 403, "POST /v1//responses": 403, "POST /v1/%72esponses": 403, "POST /v1/files/../responses": 403,
+		"GET /ai/x": 403, "POST /ai": 403, "POST /aix": 403, "POST /": 403, "POST ": 403,
+		"POST /ai/../v1/files": 403, "POST /ai/%2e%2e/v1/files": 403, "POST /ai/..%2fv1/files": 403, "POST /ai/%252e%252e/v1/files": 403,
+		"POST /ai//v1/files": 403, "POST /ai/./x": 403, `POST /ai/..%5cv1/files`: 403, "POST /ai/..;/v1/files": 403,
 	} {
 		reached = ""
-		res, _ := f.do("GET", "/v1/forward", "session", map[string]string{headerTarget: up + path, "Authorization": "Bearer " + id}, "")
-		if res.StatusCode != want || (want == 200) != (reached != "") {
-			t.Errorf("%s: status %d, the server got %q", path, res.StatusCode, reached)
+		method, path, _ := strings.Cut(request, " ")
+		res, _ := f.do(method, "/v1/forward", "session", map[string]string{headerTarget: up + path, "Authorization": "Bearer " + id}, "")
+		if res.StatusCode != want || (want == 200) != (reached == request) {
+			t.Errorf("%s: status %d, the server got %q", request, res.StatusCode, reached)
 		}
 	}
 }

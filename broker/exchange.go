@@ -28,6 +28,7 @@ var publicFields = []string{"token_type", "expires_in", "scope", "error", "error
 type substitution struct {
 	store    Store
 	origin   string
+	method   string
 	path     string
 	endpoint string
 	records  map[string]Record
@@ -70,8 +71,9 @@ func (s *substitution) inHeader(name, line string) (string, error) {
 		return "", &refusal{http.StatusForbidden, "origin_not_approved",
 			fmt.Sprintf("%s is not approved for %s; enter the key again to use it there", record.Label, s.origin)}
 	}
-	if len(record.Paths) > 0 && !within(s.path, record.Paths) {
-		return "", wrongPlace(record.Label, "the path")
+	if len(record.Routes) > 0 && !onRoute(s.method, s.path, record.Routes) {
+		return "", &refusal{http.StatusForbidden, "route_not_approved",
+			fmt.Sprintf("%s is not approved for %s %s%s; after a change of the base URL, enter the key again", record.Label, s.method, s.origin, s.path)}
 	}
 	return scheme + record.Value, nil
 }

@@ -37,8 +37,8 @@ export interface CredentialUse {
   /** Servers that get it, in one of `headers`, alone or as a bearer token. */
   origins?: string[];
   headers?: string[];
-  /** The only paths of `origins` that get it, with what is below them. Without any, every path does. */
-  paths?: string[];
+  /** The only requests to `origins` that get it, as "METHOD /path" or "METHOD /path/*". */
+  routes?: string[];
   /** OAuth endpoints that get it in the body or as the client password. */
   exchange?: string[];
   /** Which credential takes each secret field of the answers of those endpoints. */

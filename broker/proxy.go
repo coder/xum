@@ -38,9 +38,10 @@ type Record struct {
 	Label string `json:"label"`
 	// Origins and Headers are the only servers and request headers that get the value.
 	Origins []string `json:"origins,omitempty"`
-	// Paths limit Origins to these paths and what is below them. A login can do more than Xum needs,
-	// such as make a new token that a program could keep.
-	Paths   []string `json:"paths,omitempty"`
+	// Routes limit Origins to these requests: a method and a path as it is sent, where "/*" at the
+	// end stands for everything below. A key can do more than Xum needs, such as delete files or
+	// make a new token that a program could keep.
+	Routes  []string `json:"routes,omitempty"`
 	Headers []string `json:"headers,omitempty"`
 	// Exchange lists the exact OAuth endpoints that get the value in a request body or as a client
 	// password. Any other place in a request can come back to the caller: a model repeats its
@@ -180,7 +181,7 @@ func (b *Broker) forward(w http.ResponseWriter, r *http.Request) {
 	for _, name := range []string{headerToken, headerTarget, headerExchange} {
 		out.Header.Del(name)
 	}
-	sub := &substitution{store: b.store, origin: origin, path: target.Path, endpoint: endpointOf(target), records: map[string]Record{}}
+	sub := &substitution{store: b.store, origin: origin, method: r.Method, path: target.EscapedPath(), endpoint: endpointOf(target), records: map[string]Record{}}
 	call := forwardCall{target: target}
 	err = sub.header(out.Header)
 	if err == nil && exchange {
@@ -296,14 +297,16 @@ func originOf(u *url.URL) string {
 // endpointOf keeps the path as it is sent, so an escaped or dotted spelling is another endpoint.
 func endpointOf(u *url.URL) string { return originOf(u) + u.EscapedPath() }
 
-// within reports whether path, already decoded once, is one of paths or below one. It refuses a
-// path that a server could read as another one.
-func within(target string, paths []string) bool {
-	if clean := path.Clean(target); target != clean && target != clean+"/" || strings.ContainsAny(target, `%\;`) {
-		return false
-	}
-	return slices.ContainsFunc(paths, func(allowed string) bool {
-		return target == allowed || strings.HasPrefix(target, allowed+"/")
+// onRoute reports whether routes hold this request. Below a "/*" it refuses a path that a server
+// could read as another one.
+func onRoute(method, target string, routes []string) bool {
+	clean := path.Clean(target) == target && !strings.ContainsAny(target, `%\;`)
+	return slices.ContainsFunc(routes, func(route string) bool {
+		below, tree := strings.CutSuffix(route, "*")
+		if tree {
+			return clean && strings.HasPrefix(method+" "+target, below)
+		}
+		return method+" "+target == route
 	})
 }
 
