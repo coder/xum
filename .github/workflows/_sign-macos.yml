@@ -5,6 +5,9 @@ name: Sign macOS App (Reusable)
 # builds each app unsigned and uploads it as `macos-app-unsigned-<arch>`. This workflow uploads
 # the signed app as `macos-app-signed-<arch>`, and a macOS job of the caller packages it.
 #
+# The credential broker of the npm package comes here too, inside a carrier app, with `artifact`
+# set, so that a run can sign it next to the Xum app.
+#
 # Each handover carries a sha256, because every job of a run can upload an artifact: a job
 # accepts only the file that the job before it made.
 
@@ -20,6 +23,11 @@ on:
         description: "developer-id (the release certificate; also notarizes) or throwaway (a certificate made in the job, for builds that are not released)"
         required: true
         type: string
+      artifact:
+        description: "Name of the artifacts and their files, before -unsigned-<arch> and -signed-<arch>"
+        required: false
+        type: string
+        default: macos-app
       sha256-x64:
         description: "sha256 of macos-app-unsigned-x64.tar"
         required: true
@@ -55,7 +63,7 @@ jobs:
       - name: Upload rcodesign
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          name: rcodesign
+          name: rcodesign-${{ inputs.artifact }}
           path: ${{ steps.rcodesign.outputs.path }}
           retention-days: 3
           if-no-files-found: error
@@ -81,6 +89,7 @@ jobs:
       sha256-arm64: ${{ steps.checksum.outputs.sha256-arm64 }}
     env:
       ARCH: ${{ matrix.arch }}
+      ARTIFACT: ${{ inputs.artifact }}
       CERTIFICATE: ${{ inputs.certificate }}
     steps:
       - name: Checkout code
@@ -112,7 +121,7 @@ jobs:
       - name: Download rcodesign
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: rcodesign
+          name: rcodesign-${{ inputs.artifact }}
           path: ${{ runner.temp }}/rcodesign
 
       - name: Install rcodesign
@@ -173,7 +182,7 @@ jobs:
       - name: Download the unsigned app
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: macos-app-unsigned-${{ matrix.arch }}
+          name: ${{ inputs.artifact }}-unsigned-${{ matrix.arch }}
           path: ${{ runner.temp }}/unsigned
 
       - name: Check the unsigned app
@@ -182,7 +191,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::No checksum from the build job."; exit 1; }
-          sha256sum -c <<<"$SHA256  $RUNNER_TEMP/unsigned/macos-app-unsigned-$ARCH.tar"
+          sha256sum -c <<<"$SHA256  $RUNNER_TEMP/unsigned/$ARTIFACT-unsigned-$ARCH.tar"
 
       - name: Sign
         env:
@@ -216,7 +225,7 @@ jobs:
           # server gives no answer.
           sign() {
             rm -rf "$RUNNER_TEMP/app" && mkdir -p "$RUNNER_TEMP/app" &&
-              tar -C "$RUNNER_TEMP/app" -xf "$RUNNER_TEMP/unsigned/macos-app-unsigned-$ARCH.tar" &&
+              tar -C "$RUNNER_TEMP/app" -xf "$RUNNER_TEMP/unsigned/$ARTIFACT-unsigned-$ARCH.tar" &&
               node scripts/macos-signing/sign-app.mjs "$RUNNER_TEMP"/app/*.app build/entitlements.mac.plist "${key_options[@]}"
           }
           for attempt in 1 2 3; do
@@ -249,14 +258,14 @@ jobs:
         run: |
           set -euo pipefail
           app=("$RUNNER_TEMP"/app/*.app)
-          tar -C "$RUNNER_TEMP/app" -cf "$RUNNER_TEMP/macos-app-signed-$ARCH.tar" "$(basename "${app[0]}")"
-          echo "sha256-$ARCH=$(sha256sum "$RUNNER_TEMP/macos-app-signed-$ARCH.tar" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          tar -C "$RUNNER_TEMP/app" -cf "$RUNNER_TEMP/$ARTIFACT-signed-$ARCH.tar" "$(basename "${app[0]}")"
+          echo "sha256-$ARCH=$(sha256sum "$RUNNER_TEMP/$ARTIFACT-signed-$ARCH.tar" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
 
       - name: Upload the signed app
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          name: macos-app-signed-${{ matrix.arch }}
-          path: ${{ runner.temp }}/macos-app-signed-${{ matrix.arch }}.tar
+          name: ${{ inputs.artifact }}-signed-${{ matrix.arch }}
+          path: ${{ runner.temp }}/${{ inputs.artifact }}-signed-${{ matrix.arch }}.tar
           retention-days: 3
           if-no-files-found: error
           overwrite: true

@@ -30,6 +30,7 @@ jobs:
       sha256-x64: ${{ steps.checksum.outputs.sha256-x64 }}
       sha256-arm64: ${{ steps.checksum.outputs.sha256-arm64 }}
     env:
+      REQUIRE_CREDENTIAL_BROKER: "1" # the app ships the helper
       NODE_OPTIONS: --max-old-space-size=4096
       # scripts/generate-version.sh stamps the release tag, not a git describe that the version
       # patch below would mark -dirty.
@@ -194,6 +195,7 @@ jobs:
     permissions:
       contents: write # Upload release assets
     env:
+      REQUIRE_CREDENTIAL_BROKER: "1" # the app ships the helper
       RELEASE_TAG: ${{ inputs.release_tag }}
       VERSION_OVERRIDE: ${{ inputs.version_override }}
     steps:
@@ -206,6 +208,10 @@ jobs:
 
       # electron-builder unpacks the checked Electron zip instead of downloading it without retries,
       # and finds the AppImage tool in its cache (fetched with retries and a pinned checksum).
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: broker/go.mod
+          cache: false # it has no dependencies
       - uses: ./.github/actions/setup-xum
         with:
           electron-zip: "true"

@@ -35,12 +35,76 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # The macOS credential broker works only with a signature of the Apple team: the keychain gives
+  # the credentials to that signature. A signature is part of the file, so npm delivers it.
+  build-credential-broker:
+    name: Build / Credential broker (macOS)
+    runs-on: macos-15
+    permissions:
+      contents: read
+    outputs:
+      sha256-x64: ${{ steps.checksum.outputs.sha256-x64 }}
+      sha256-arm64: ${{ steps.checksum.outputs.sha256-arm64 }}
+    env:
+      REQUIRE_CREDENTIAL_BROKER: "1" # the app ships the helper
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: broker/go.mod
+          cache: false # it has no dependencies
+
+      - name: Build the unsigned helpers
+        id: checksum
+        run: |
+          set -euo pipefail
+          make build-credential-broker
+          for arch in x64 arm64; do
+            ./scripts/macos-signing/credential-broker-carrier.sh pack "$arch"
+            echo "sha256-$arch=$(shasum -a 256 "release/credential-broker-unsigned-$arch.tar" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          done
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: credential-broker-unsigned-x64
+          path: release/credential-broker-unsigned-x64.tar
+          retention-days: 3
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: credential-broker-unsigned-arm64
+          path: release/credential-broker-unsigned-arm64.tar
+          retention-days: 3
+          if-no-files-found: error
+          overwrite: true
+
+  sign-credential-broker:
+    name: Sign the credential broker
+    needs: [build-credential-broker]
+    permissions:
+      contents: read
+      id-token: write # Google Cloud workload identity, for the release key
+    # By full path at main, as in _desktop-release.yml: the release key answers only to that file.
+    uses: coder/xum/.github/workflows/_sign-macos.yml@main # zizmor: ignore[unpinned-uses]
+    with:
+      ref: ${{ github.sha }}
+      certificate: developer-id
+      artifact: credential-broker
+      sha256-x64: ${{ needs.build-credential-broker.outputs.sha256-x64 }}
+      sha256-arm64: ${{ needs.build-credential-broker.outputs.sha256-arm64 }}
+    secrets: inherit # zizmor: ignore[secrets-inherit] -- the sign job reads the secrets of its environment
+
   # Runs the checkout's scripts, so it gets no id-token.
   build:
     name: Build NPM packages
+    needs: [sign-credential-broker]
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    env:
+      REQUIRE_CREDENTIAL_BROKER: "1" # the app ships the helper
     steps:
       - name: Checkout code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
@@ -49,6 +113,11 @@ jobs:
           persist-credentials: false
 
       - uses: ./.github/actions/setup-xum
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: broker/go.mod
+          cache: false # it has no dependencies
 
       # Node.js 24, as in the publish job: its npm packs what that job publishes.
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -122,6 +191,28 @@ jobs:
 
       - name: Build application
         run: make build
+
+      - name: Download the signed credential broker
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: credential-broker-signed-*
+          path: release
+          merge-multiple: true
+
+      - name: Put the signed credential broker in the package
+        env:
+          SHA256_X64: ${{ needs.sign-credential-broker.outputs.sha256-x64 }}
+          SHA256_ARM64: ${{ needs.sign-credential-broker.outputs.sha256-arm64 }}
+        run: |
+          set -euo pipefail
+          for sha256 in "$SHA256_X64" "$SHA256_ARM64"; do
+            [[ "$sha256" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::No checksum from the sign job."; exit 1; }
+          done
+          shasum -a 256 -c <<SUMS
+          $SHA256_X64  release/credential-broker-signed-x64.tar
+          $SHA256_ARM64  release/credential-broker-signed-arm64.tar
+          SUMS
+          for arch in x64 arm64; do ./scripts/macos-signing/credential-broker-carrier.sh unpack "$arch"; done
 
       - name: Pack npm package
         id: pack
@@ -240,12 +331,33 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # A package whose helper lost its signature would leave its users without their stored keys.
+  check-credential-broker:
+    name: Check the package on a Mac
+    needs: build
+    runs-on: macos-15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-xum
+        with:
+          skip-build-caches: "true"
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: npm-package
+          path: ${{ runner.temp }}/npm-package
+      - name: Install the package and check the helper
+        run: ./scripts/macos-signing/check-npm-helper.sh "$(echo "$RUNNER_TEMP"/npm-package/*.tgz)" developer-id
+
   # The only job that npm trusts: the trusted publishers name the npm environment, which accepts
   # only main. It runs nothing from the checkout and checks each manifest, so the code it
   # publishes cannot choose the dist-tag: latest comes only from release.yml, after its approval.
   publish:
     name: Publish to NPM
-    needs: build
+    needs: [build, check-credential-broker]
     runs-on: ubuntu-latest
     environment: npm
     permissions:

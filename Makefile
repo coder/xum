@@ -499,19 +499,21 @@ build-renderer: node_modules/.installed src/version.ts ## Build renderer process
 	@bun scripts/stamp-service-worker.ts dist
 
 .PHONY: build-credential-broker test-credential-broker
-# The credential broker needs the keychain, so only macOS has it. Without Go a local build leaves
-# it out and Xum keeps credentials in its config files; a release build must have it.
-build-credential-broker: ## Build the credential broker helper (macOS, needs Go)
-ifeq ($(shell uname -s),Darwin)
-	@if ! command -v go >/dev/null; then \
-		[ -z "$$CI" ] || { echo "Go is required to build the credential broker" >&2; exit 1; }; \
-		echo "Skipping the credential broker: Go is not installed"; exit 0; \
-	fi; \
-	mkdir -p dist/native && for arch in arm64:arm64 amd64:x64; do \
-		CGO_ENABLED=1 GOARCH=$${arch%%:*} go build -C broker -trimpath -ldflags "-s -w" \
-			-o "$(CURDIR)/dist/native/xum-credential-broker-darwin-$${arch##*:}" . || exit 1; \
+# The helper is optional: without Go, Xum keeps credentials in its config files. The CI jobs that
+# ship Xum set REQUIRE_CREDENTIAL_BROKER=1. GOTOOLCHAIN=local, so no build downloads another Go.
+# macOS builds need cgo for the keychain, so only a Mac makes those; the npm package, which Linux
+# builds, gets them signed (scripts/macos-signing/credential-broker-carrier.sh).
+CREDENTIAL_BROKER_TARGETS_Darwin := darwin/arm64/arm64 darwin/amd64/x64
+CREDENTIAL_BROKER_TARGETS_Linux := linux/amd64/x64 linux/arm64/arm64
+build-credential-broker: ## Build the credential broker helper for this OS (needs Go)
+	@for target in $(CREDENTIAL_BROKER_TARGETS_$(shell uname -s)); do \
+		os=$${target%%/*} arch=$${target##*/} goarch=$${target#*/}; goarch=$${goarch%/*}; \
+		file="$(CURDIR)/dist/native/xum-credential-broker-$$os-$$arch"; \
+		if mkdir -p dist/native && CGO_ENABLED=$$([ "$$os" = darwin ] && echo 1 || echo 0) GOTOOLCHAIN=local \
+			GOOS=$$os GOARCH=$$goarch go build -C broker -trimpath -ldflags "-s -w" -o "$$file" . && chmod 755 "$$file"; then continue; fi; \
+		[ "$$REQUIRE_CREDENTIAL_BROKER" != 1 ] || exit 1; \
+		echo "Skipping the credential broker: it needs the Go version of broker/go.mod"; exit 0; \
 	done
-endif
 
 test-credential-broker: ## Test the credential broker helper (needs Go; on macOS with a temporary keychain)
 	@cd broker && test -z "$$(gofmt -l .)" && go vet ./... && go test -race ./...

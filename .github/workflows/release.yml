@@ -283,6 +283,7 @@ jobs:
     with:
       channel: latest
       release_tag: ${{ inputs.version }}
+    secrets: inherit # zizmor: ignore[secrets-inherit] -- signing the credential broker needs the secrets of its environment
 
   publish:
     name: Publish the GitHub release
