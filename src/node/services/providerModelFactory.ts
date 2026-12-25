@@ -247,7 +247,7 @@ export function buildAIProviderRequestHeaders(existingHeaders: HeadersInit | und
  * headersTimeout: 0 to prevent BodyTimeoutError on long-running
  * reasoning models.
  */
-const defaultFetchWithUnlimitedTimeout = (async (
+export const defaultFetchWithUnlimitedTimeout = (async (
   input: RequestInfo | URL,
   init?: RequestInit
 ): Promise<Response> => {
