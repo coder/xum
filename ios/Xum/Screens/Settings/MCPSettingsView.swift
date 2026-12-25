@@ -68,11 +68,10 @@ private struct MCPServerRow: View {
 struct MCPServerDetailView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.openURL) private var openURL
     let mcp: MCPSettingsModel
     let name: String
     @State private var editing = false
-    @State private var oauthFlow: String?
+    @State private var signingIn = false
 
     private var s: ServerSettingsStore { model.serverSettings }
 
@@ -214,8 +213,6 @@ struct MCPServerDetailView: View {
         }
     }
 
-    /// The server OAuth flow: the provider redirects back to this server's own origin, which the
-    /// phone already reaches (mcpOauthService.ts:1293).
     private func oauthLoginButton(_ server: MCPServer, relogin: Bool = false) -> some View {
         Button {
             Task { await login(server) }
@@ -223,28 +220,17 @@ struct MCPServerDetailView: View {
             HStack {
                 Label(relogin ? "Re-login" : "Login via OAuth", systemImage: "person.badge.key")
                 Spacer()
-                if oauthFlow != nil { ProgressView() }
+                if signingIn { ProgressView() }
             }
         }
-        .disabled(oauthFlow != nil)
+        .disabled(signingIn)
         .surfaceListRow()
     }
 
     private func login(_ server: MCPServer) async {
-        let flowId = UUID().uuidString
-        oauthFlow = flowId
-        defer { oauthFlow = nil }
-        do {
-            let start = try await s.perform(MCPCalls.startServerFlow(name: server.name, flowId: flowId, pending: nil))
-            guard let url = start["data"]?["authorizeUrl"]?.string.flatMap(URL.init(string:)) else { return }
-            openURL(url)
-            _ = try await s.perform(MCPCalls.waitForServerFlow(start["data"]?["flowId"]?.string ?? flowId))
-            await mcp.reload(s)
-            await mcp.test(server.name, s)
-        } catch {
-            if !APIClient.isCancellation(error) { mcp.actionError = error.localizedDescription }
-            _ = try? await s.perform(MCPCalls.cancelServerFlow(flowId))
-        }
+        signingIn = true
+        defer { signingIn = false }
+        await mcp.signIn(server, s, open: InAppBrowser.openSignIn, close: InAppBrowser.closeSignIn)
     }
 }
 
