@@ -86,10 +86,7 @@ export function useComposerAttachments(options: UseComposerAttachmentsOptions) {
             }
           : undefined,
       holdNonProviderFiles: variant === "creation",
-      uploadFile: (file) => {
-        if (!liveApi) throw new Error("Not connected to server");
-        return uploadAttachmentInChunks(liveApi, file);
-      },
+      uploadFile: (file) => uploadAttachmentInChunks(liveApi, file),
     }).finally(() => setProcessingAttachmentCount((count) => Math.max(0, count - 1)));
   };
 

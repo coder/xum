@@ -123,9 +123,10 @@ async function readFileForStaging(
 }
 
 export async function uploadAttachmentInChunks(
-  api: { workspace: Pick<APIClient["workspace"], "uploadAttachmentChunk"> },
+  api: { workspace: Pick<APIClient["workspace"], "uploadAttachmentChunk"> } | null,
   file: Blob
 ): Promise<string> {
+  if (!api) throw new Error("Not connected to server");
   let uploadId: string | null = null;
   let offset = 0;
   do {

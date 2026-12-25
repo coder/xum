@@ -1,5 +1,5 @@
 import { EXPERIMENT_IDS } from "@/common/constants/experiments";
-import { STAGED_ATTACHMENT_CHUNK_BYTES } from "@/common/constants/stagedAttachments";
+import { toStagedDownloadEvents } from "@/node/utils/attachments/stageWorkspaceAttachment";
 /**
  * oRPC router: procedure definitions only — behavior lives in services.
  *
@@ -2233,17 +2233,9 @@ export const router = (authToken?: string) => {
         .input(schemas.workspace.downloadStagedAttachment.input)
         .output(schemas.workspace.downloadStagedAttachment.output)
         .handler(async function* ({ context, input }) {
-          const result = await context.workspaceService.downloadStagedAttachment(input);
-          if (!result.success) {
-            yield { type: "error" as const, error: result.error };
-            return;
-          }
-          const { bytes, ...file } = result.data;
-          yield { type: "start" as const, ...file };
-          for (let at = 0; at < bytes.byteLength; at += STAGED_ATTACHMENT_CHUNK_BYTES) {
-            const dataBase64 = bytes.toString("base64", at, at + STAGED_ATTACHMENT_CHUNK_BYTES);
-            yield { type: "chunk" as const, dataBase64 };
-          }
+          yield* toStagedDownloadEvents(
+            await context.workspaceService.downloadStagedAttachment(input)
+          );
         }),
       sendMessage: t
         .input(schemas.workspace.sendMessage.input)

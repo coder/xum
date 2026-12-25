@@ -36,40 +36,49 @@ export async function writeAttachmentUploadChunk(input: {
         `Attachments larger than ${MAX_STAGED_ATTACHMENT_SIZE_BYTES.toLocaleString()} bytes cannot be staged.`
       );
     }
-    if (input.uploadId == null) {
-      if (input.offset !== 0) return Err("The first chunk of an upload must start at 0.");
-      await ensurePrivateDir(input.uploadsDir);
-      await deleteStaleUploads(input.uploadsDir);
-      const uploadId = randomUUID();
-      await fsPromises.writeFile(path.join(input.uploadsDir, uploadId), bytes, {
-        flag: "wx",
-        mode: 0o600,
-      });
-      return Ok({ uploadId });
+    if (input.uploadId != null) {
+      return await continueUpload(input.uploadsDir, input.uploadId, input.offset, bytes);
     }
-
-    const filePath = uploadPath(input.uploadsDir, input.uploadId);
-    if (filePath == null) return Err(UPLOAD_GONE);
-    const handle = await fsPromises.open(filePath, "r+");
-    try {
-      // A gap would read back as zero bytes.
-      if (input.offset > (await handle.stat()).size) return Err("An upload chunk is missing.");
-      let written = 0;
-      while (written < bytes.byteLength) {
-        const { bytesWritten } = await handle.write(
-          bytes,
-          written,
-          bytes.byteLength - written,
-          input.offset + written
-        );
-        written += bytesWritten;
-      }
-    } finally {
-      await handle.close();
-    }
-    return Ok({ uploadId: input.uploadId });
+    if (input.offset !== 0) return Err("The first chunk of an upload must start at 0.");
+    return Ok({ uploadId: await startUpload(input.uploadsDir, bytes) });
   } catch (error) {
     return Err(isErrnoWithCode(error, "ENOENT") ? UPLOAD_GONE : getErrorMessage(error));
+  }
+}
+
+async function startUpload(uploadsDir: string, bytes: Buffer): Promise<string> {
+  await ensurePrivateDir(uploadsDir);
+  await deleteStaleUploads(uploadsDir);
+  const uploadId = randomUUID();
+  await fsPromises.writeFile(path.join(uploadsDir, uploadId), bytes, { flag: "wx", mode: 0o600 });
+  return uploadId;
+}
+
+async function continueUpload(
+  uploadsDir: string,
+  uploadId: string,
+  offset: number,
+  bytes: Buffer
+): Promise<Result<{ uploadId: string }, string>> {
+  const filePath = uploadPath(uploadsDir, uploadId);
+  if (filePath == null) return Err(UPLOAD_GONE);
+  const handle = await fsPromises.open(filePath, "r+");
+  try {
+    // A gap would read back as zero bytes.
+    if (offset > (await handle.stat()).size) return Err("An upload chunk is missing.");
+    let written = 0;
+    while (written < bytes.byteLength) {
+      const { bytesWritten } = await handle.write(
+        bytes,
+        written,
+        bytes.byteLength - written,
+        offset + written
+      );
+      written += bytesWritten;
+    }
+    return Ok({ uploadId });
+  } finally {
+    await handle.close();
   }
 }
 

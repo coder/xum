@@ -7,6 +7,7 @@ import { StringDecoder } from "node:string_decoder";
 
 import {
   MAX_STAGED_ATTACHMENT_SIZE_BYTES,
+  STAGED_ATTACHMENT_CHUNK_BYTES,
   STAGED_ATTACHMENT_DIR,
   STAGED_ATTACHMENT_DIRS,
   STAGED_ATTACHMENT_MIRROR_DIR_NAME,
@@ -152,6 +153,22 @@ export async function readStagedWorkspaceAttachment(input: {
     });
   } catch (error) {
     return Err(getErrorMessage(error));
+  }
+}
+
+/** A download as small messages, so that a large file does not block the connection. */
+export function* toStagedDownloadEvents(
+  result: Result<DownloadedStagedWorkspaceAttachment, string>
+) {
+  if (!result.success) {
+    yield { type: "error" as const, error: result.error };
+    return;
+  }
+  const { bytes, ...file } = result.data;
+  yield { type: "start" as const, ...file };
+  for (let at = 0; at < bytes.byteLength; at += STAGED_ATTACHMENT_CHUNK_BYTES) {
+    const dataBase64 = bytes.toString("base64", at, at + STAGED_ATTACHMENT_CHUNK_BYTES);
+    yield { type: "chunk" as const, dataBase64 };
   }
 }
 
