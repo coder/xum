@@ -118,7 +118,7 @@ Xum can keep provider API keys, secret request headers, the Codex and Coder logi
 **Settings → Providers → Key storage** shows whether the keys are protected, and why not.
 
 - **Upgrading**: Xum moves the keys at the first start, and again when `providers.jsonc` gets a new one. You enter nothing again. A key leaves the file only after the helper confirms its copy, so a locked Keychain or a missing helper leaves everything as it was.
-- **Fixed places**: a key goes only to the servers that it was saved for, in the header where it belongs. After you change a provider's base URL to another server, enter the key again.
+- **Fixed places**: a key goes only to the servers that it was saved for, in the header where it belongs. The Codex and Coder logins work only for the requests that Xum makes with them, so a program cannot use the Coder login to create a new token. After you change a provider's base URL to another server, enter the key again.
 - **Going back to an older version**: first turn off **Protect provider keys** in the same section, and Xum writes the keys back to its files. macOS asks you to confirm. On Linux, first run `sudo /usr/local/libexec/xum-credential-broker allow-export`, and on Windows `xum credentials allow-export`. Without this step, an older version shows the providers as not configured.
 - **Old copies**: the same section lists copies of the config files that still hold keys. Delete them and replace those keys at their providers, because other programs could have read them.
 - **Log**: `~/.xum/credential-audit.jsonl` has a line for each use of a stored key: the time, the server, the path and the status. It never holds a key.

@@ -166,6 +166,25 @@ func TestForwardDoesNotFollowRedirects(t *testing.T) {
 	}
 }
 
+func TestPathsLimitWhereACredentialGoes(t *testing.T) {
+	f := newFixture(t)
+	reached := ""
+	up := upstream(t, func(_ http.ResponseWriter, r *http.Request) { reached = r.RequestURI })
+	id := f.store(fmt.Sprintf(`{"value":%q,"label":"login","origins":[%q],"paths":["/api/ai","/api/list"],"headers":["authorization"]}`, secret, up))
+	for path, want := range map[string]int{
+		"/api/ai/openai/v1/responses?x=/users": 200, "/api/ai/gemini/models/m:generate": 200, "/api/ai": 200, "/api/ai/": 200, "/api/list": 200,
+		"/api/users/me/tokens": 403, "/api/aix": 403, "/api": 403, "/": 403, "": 403,
+		"/api/ai/../users": 403, "/api/ai/%2e%2e/users": 403, "/api/ai/..%2fusers": 403, "/api/ai/%252e%252e/users": 403,
+		"/api/ai//users": 403, "/api/ai/./x": 403, `/api/ai/..%5cusers`: 403, "/api/ai/..;/users": 403, "/api/users/../ai": 403,
+	} {
+		reached = ""
+		res, _ := f.do("GET", "/v1/forward", "session", map[string]string{headerTarget: up + path, "Authorization": "Bearer " + id}, "")
+		if res.StatusCode != want || (want == 200) != (reached != "") {
+			t.Errorf("%s: status %d, the server got %q", path, res.StatusCode, reached)
+		}
+	}
+}
+
 func TestRefusesTrace(t *testing.T) {
 	f := newFixture(t)
 	reached := false

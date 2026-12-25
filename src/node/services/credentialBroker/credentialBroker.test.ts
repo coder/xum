@@ -149,10 +149,12 @@ describe("sealProviderCredentials", () => {
       refresh: "SYNTH-cr",
       clientId: "client",
       clientSecret: "SYNTH-cs",
+      registrationAccessToken: "SYNTH-crat",
+      registrationClientUri: "https://coder.test/oauth2/clients/7",
       expires: 1,
     };
     save({ openai: { codexOauth }, coder: { deploymentUrl: "https://moved.test", coderOauth } });
-    expect(await seal()).toMatchObject({ sealed: 5, kept: [] });
+    expect(await seal()).toMatchObject({ sealed: 6, kept: [] });
     expect(await rawFile()).not.toContain("SYNTH");
     const stored = Object.fromEntries(
       [...fake.values].map(([id, { value, ...rest }]) => [value, { id, ...rest }])
@@ -161,12 +163,19 @@ describe("sealProviderCredentials", () => {
       access_token: stored[`SYNTH-${prefix}a`].id,
       refresh_token: "self",
     });
-    expect(stored["SYNTH-a"].origins).toEqual(["https://chatgpt.com"]);
+    expect(stored["SYNTH-a"]).toMatchObject({
+      origins: ["https://chatgpt.com"],
+      paths: ["/backend-api/codex/responses"],
+    });
     expect(stored["SYNTH-r"]).toMatchObject({
       exchange: ["https://auth.openai.com/oauth/token"],
       grants: grantsOf(""),
     });
-    expect(stored["SYNTH-ca"].origins).toEqual(["https://coder.test"]);
+    expect(stored["SYNTH-ca"]).toMatchObject({
+      origins: ["https://coder.test"],
+      paths: ["/api/v2/aibridge", "/api/v2/ai/providers"],
+    });
+    expect(stored["SYNTH-crat"]).toMatchObject({ paths: ["/oauth2/clients/7"] });
     expect(stored["SYNTH-cr"]).toMatchObject({
       exchange: ["https://coder.test/oauth2/tokens", "https://coder.test/oauth2/revoke"],
       grants: grantsOf("c"),

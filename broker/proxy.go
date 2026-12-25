@@ -11,7 +11,9 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"path"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -36,6 +38,9 @@ type Record struct {
 	Label string `json:"label"`
 	// Origins and Headers are the only servers and request headers that get the value.
 	Origins []string `json:"origins,omitempty"`
+	// Paths limit Origins to these paths and what is below them. A login can do more than Xum needs,
+	// such as make a new token that a program could keep.
+	Paths   []string `json:"paths,omitempty"`
 	Headers []string `json:"headers,omitempty"`
 	// Exchange lists the exact OAuth endpoints that get the value in a request body or as a client
 	// password. Any other place in a request can come back to the caller: a model repeats its
@@ -175,7 +180,7 @@ func (b *Broker) forward(w http.ResponseWriter, r *http.Request) {
 	for _, name := range []string{headerToken, headerTarget, headerExchange} {
 		out.Header.Del(name)
 	}
-	sub := &substitution{store: b.store, origin: origin, endpoint: endpointOf(target), records: map[string]Record{}}
+	sub := &substitution{store: b.store, origin: origin, path: target.Path, endpoint: endpointOf(target), records: map[string]Record{}}
 	call := forwardCall{target: target}
 	err = sub.header(out.Header)
 	if err == nil && exchange {
@@ -290,6 +295,17 @@ func originOf(u *url.URL) string {
 
 // endpointOf keeps the path as it is sent, so an escaped or dotted spelling is another endpoint.
 func endpointOf(u *url.URL) string { return originOf(u) + u.EscapedPath() }
+
+// within reports whether path, already decoded once, is one of paths or below one. It refuses a
+// path that a server could read as another one.
+func within(target string, paths []string) bool {
+	if clean := path.Clean(target); target != clean && target != clean+"/" || strings.ContainsAny(target, `%\;`) {
+		return false
+	}
+	return slices.ContainsFunc(paths, func(allowed string) bool {
+		return target == allowed || strings.HasPrefix(target, allowed+"/")
+	})
+}
 
 func randomHex(n int) string {
 	buf := make([]byte, n)
