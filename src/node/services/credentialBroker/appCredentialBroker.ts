@@ -4,7 +4,7 @@ import { getXumHome } from "@/common/constants/paths";
 import { getErrorMessage } from "@/common/utils/errors";
 import { log } from "@/node/services/log";
 import writeFileAtomic from "@/node/utils/writeFileAtomic";
-import { CredentialBroker, launchBroker } from "./credentialBroker";
+import { CredentialBroker, launchBroker, type BrokerProcess } from "./credentialBroker";
 
 const EXTENSION = process.platform === "win32" ? ".exe" : "";
 const FILE_NAME = `xum-credential-broker-${process.platform}-${process.arch}${EXTENSION}`;
@@ -33,8 +33,14 @@ async function resolveLinuxBroker(shipped: string): Promise<string | undefined> 
   return undefined;
 }
 
-async function shareBroker(shared: string, helper: Buffer): Promise<void> {
+function sharedBrokerPath(xumHome: string): string {
+  return path.join(xumHome, "runtime", "credential-broker", FILE_NAME);
+}
+
+async function shareBroker(shared: string, shipped: string): Promise<void> {
   try {
+    const [helper, current] = await Promise.all([fs.readFile(shipped), readIfPresent(shared)]);
+    if (current?.equals(helper)) return;
     await fs.mkdir(path.dirname(shared), { recursive: true, mode: 0o700 });
     await writeFileAtomic(shared, helper, { mode: 0o700 });
   } catch (error) {
@@ -55,17 +61,33 @@ export async function resolveBrokerBinary(
   platform: NodeJS.Platform = process.platform
 ): Promise<string | undefined> {
   if (platform === "linux") return resolveLinuxBroker(shipped);
-  const shared = path.join(xumHome, "runtime", "credential-broker", FILE_NAME);
-  const [shippedBytes, sharedBytes] = await Promise.all([shipped, shared].map(readIfPresent));
-  if (shippedBytes === undefined) return sharedBytes === undefined ? undefined : shared;
-  if (sharedBytes?.equals(shippedBytes) !== true) await shareBroker(shared, shippedBytes);
-  return shipped;
+  for (const file of [shipped, sharedBrokerPath(xumHome)]) {
+    if ((await readIfPresent(file)) !== undefined) return file;
+  }
+  return undefined;
+}
+
+/** Starts the helper of this install. The parameters are for tests. */
+export async function launchAppBroker(
+  xumHome: string,
+  shipped: string = shippedBrokerPath(),
+  platform: NodeJS.Platform = process.platform
+): Promise<BrokerProcess> {
+  const binary = await resolveBrokerBinary(xumHome, shipped, platform);
+  if (binary === undefined) throw new Error("this build of Xum has no credential broker");
+  const started = await launchBroker(binary, [
+    "-audit",
+    path.join(xumHome, "credential-audit.jsonl"),
+  ]);
+  // A local build without a signature must not replace a helper that can open the store.
+  if (platform !== "linux" && binary === shipped && started.hello.isolated) {
+    await shareBroker(sharedBrokerPath(xumHome), shipped);
+  }
+  return started;
 }
 
 /** The broker of this process. The helper starts with the first use. */
-export const appCredentialBroker = new CredentialBroker(async () => {
-  const xumHome = getXumHome();
-  const binary = await resolveBrokerBinary(xumHome);
-  if (binary === undefined) throw new Error("this build of Xum has no credential broker");
-  return launchBroker(binary, ["-audit", path.join(xumHome, "credential-audit.jsonl")]);
-}, getXumHome);
+export const appCredentialBroker = new CredentialBroker(
+  () => launchAppBroker(getXumHome()),
+  getXumHome
+);

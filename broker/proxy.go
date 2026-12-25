@@ -297,14 +297,13 @@ func originOf(u *url.URL) string {
 // endpointOf keeps the path as it is sent, so an escaped or dotted spelling is another endpoint.
 func endpointOf(u *url.URL) string { return originOf(u) + u.EscapedPath() }
 
-// onRoute reports whether routes hold this request. Below a "/*" it refuses a path that a server
-// could read as another one.
+// onRoute reports whether routes hold this request.
 func onRoute(method, target string, routes []string) bool {
-	clean := path.Clean(target) == target && !strings.ContainsAny(target, `%\;`)
 	return slices.ContainsFunc(routes, func(route string) bool {
-		below, tree := strings.CutSuffix(route, "*")
-		if tree {
-			return clean && strings.HasPrefix(method+" "+target, below)
+		if base, tree := strings.CutSuffix(route, "/*"); tree {
+			below, ok := strings.CutPrefix(method+" "+target, base)
+			// A server could read such a path as one outside of base.
+			return ok && len(below) > 1 && below[0] == '/' && path.Clean(below) == below && !strings.ContainsAny(below, `%\;`)
 		}
 		return method+" "+target == route
 	})

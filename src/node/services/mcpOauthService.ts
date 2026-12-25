@@ -1272,8 +1272,8 @@ export class McpOauthService {
   private readonly documentServeWatchers = new Set<{ url: string; served: boolean }>();
   /** Renewals under way, by server URL and the bearer the server refused (renewGrant). */
   private readonly renewals = new Map<string, Promise<void>>();
-  /** How often this process saved tokens for each server (bearerOf). */
-  private readonly tokenSaves = new Map<string, number>();
+  /** How often this process renewed the grant of each server (bearerOf). */
+  private readonly renewed = new Map<string, number>();
   /** Set while new renewals must wait (withoutRenewals). */
   private renewalsPaused: Promise<void> | undefined;
   /** Called after a save, which can leave new secrets in the store file. */
@@ -2383,10 +2383,10 @@ export class McpOauthService {
 
   /**
    * Names the stored bearer of a server. The credential broker keeps the reference in the store
-   * when a renewal replaces the token behind it, so the number of saves is part of the name.
+   * when a renewal replaces the token behind it, so the number of renewals is part of the name.
    */
   private bearerOf(serverUrl: string, tokens: MCPOAuthTokens | undefined): string | undefined {
-    return tokens && JSON.stringify([tokens.access_token, this.tokenSaves.get(serverUrl) ?? 0]);
+    return tokens && JSON.stringify([tokens.access_token, this.renewed.get(serverUrl) ?? 0]);
   }
 
   /**
@@ -2455,14 +2455,17 @@ export class McpOauthService {
         fetchFn: input.unauthorized.fetchFn,
       }
     );
-    // The grant cannot be renewed: the server needs an interactive sign-in.
-    if (result !== "AUTHORIZED") {
-      await this.invalidateStoredCredentials({
-        serverUrl: input.serverUrl,
-        scope: "tokens",
-        refreshedFrom: grant,
-      });
+    if (result === "AUTHORIZED") {
+      // Not with each save of the tokens: the SDK also saves the old ones, to add their issuer.
+      this.renewed.set(input.serverUrl, (this.renewed.get(input.serverUrl) ?? 0) + 1);
+      return;
     }
+    // The grant cannot be renewed: the server needs an interactive sign-in.
+    await this.invalidateStoredCredentials({
+      serverUrl: input.serverUrl,
+      scope: "tokens",
+      refreshedFrom: grant,
+    });
   }
 
   /**
@@ -2838,7 +2841,6 @@ export class McpOauthService {
       creds.updatedAtMs = Date.now();
 
       await this.persistStoreLocked(store);
-      this.tokenSaves.set(input.serverUrl, (this.tokenSaves.get(input.serverUrl) ?? 0) + 1);
       return true;
     });
     rejectDroppedFlowSave(saved, input.flowGeneration);
@@ -2905,7 +2907,6 @@ export class McpOauthService {
       creds.updatedAtMs = Date.now();
 
       await this.persistStoreLocked(store);
-      this.tokenSaves.set(input.serverUrl, (this.tokenSaves.get(input.serverUrl) ?? 0) + 1);
       return true;
     });
     rejectDroppedFlowSave(saved, input.flowGeneration);

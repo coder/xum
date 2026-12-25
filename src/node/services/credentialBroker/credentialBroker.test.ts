@@ -6,7 +6,7 @@ import { MockAgent, request } from "undici/index.js";
 import * as jsonc from "jsonc-parser";
 import { FileLeaseManager } from "@/node/config/fileLeaseManager";
 import { ProvidersConfigStore, type ProvidersConfig } from "@/node/config/providersConfigStore";
-import { resolveBrokerBinary } from "./appCredentialBroker";
+import { launchAppBroker, resolveBrokerBinary } from "./appCredentialBroker";
 import { CredentialBroker, KEY_HEADERS, launchBroker } from "./credentialBroker";
 import { FakeBroker } from "./fakeBroker.testHarness";
 import { providerPlaces, sealProviderCredentials } from "./sealProviderCredentials";
@@ -286,12 +286,27 @@ test("an install without a helper uses the one that another install shared", asy
   const [shipped, missing] = ["desktop", "npm"].map((dir) => path.join(root, dir, "helper"));
   const home = path.join(root, "home");
   await fs.mkdir(path.dirname(shipped), { recursive: true });
-  expect(await resolveBrokerBinary(home, missing, "darwin")).toBeUndefined();
-  for (const version of ["v1", "v2"]) {
-    await fs.writeFile(shipped, version);
-    expect(await resolveBrokerBinary(home, shipped, "darwin")).toBe(shipped);
-    const shared = (await resolveBrokerBinary(home, missing, "darwin"))!;
-    expect(await fs.readFile(shared, "utf-8")).toBe(version);
-    expect((await fs.stat(shared)).mode & 0o777).toBe(0o700);
-  }
+  // Each starts with a hello line that says whether the helper has a store of its own.
+  const ship = async (version: string, isolated: boolean) => {
+    const hello = JSON.stringify({ protocol: 1, socket: "s", token: "t", isolated });
+    await fs.writeFile(shipped, `#!/bin/sh\n# ${version}\necho '${hello}'\ncat > /dev/null\n`, {
+      mode: 0o755,
+    });
+    const { stop } = await launchAppBroker(home, shipped, "darwin");
+    stop();
+  };
+  const shared = async () => {
+    const file = await resolveBrokerBinary(home, missing, "darwin");
+    return file && /# (.*)/.exec(await fs.readFile(file, "utf-8"))?.[1];
+  };
+  expect(await shared()).toBeUndefined();
+  await ship("v1", true);
+  expect(await shared()).toBe("v1");
+  await ship("v2", true);
+  expect(await shared()).toBe("v2");
+  // A local build without a signature cannot open the store of the others.
+  await ship("unsigned", false);
+  expect(await shared()).toBe("v2");
+  const file = (await resolveBrokerBinary(home, missing, "darwin"))!;
+  expect((await fs.stat(file)).mode & 0o777).toBe(0o700);
 });

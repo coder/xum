@@ -1991,6 +1991,27 @@ describe("McpOauthService OAuth flows", () => {
       }
     );
 
+    test("a connection refused while the SDK stamps the grant with its issuer joins the renewal", async () => {
+      await withRotatingAuthServer(async (fixture) => {
+        // From before the upgrade: without an issuer, so the SDK saves the grant before it renews it.
+        const grant = fixture.issue();
+        await seed(fixture.serverUrl, client, grant);
+        fixture.expireAccessTokens();
+        const exchange = fixture.hold("/token");
+        const first = request(fixture.serverUrl);
+        await exchange.arrived;
+        const refusal = fixture.hold("/mcp");
+        const second = request(fixture.serverUrl);
+        await refusal.arrived;
+        refusal.release();
+        // Long enough for a second renewal to reach the server.
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        exchange.release();
+        await Promise.all([first, second]);
+        expect(refreshed(fixture)).toEqual([grant.refresh_token]);
+      });
+    });
+
     test.each([
       ["replaced", false],
       ["renewed behind the same reference", true],
