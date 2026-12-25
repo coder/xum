@@ -61,7 +61,7 @@ describe("sealProviderCredentials", () => {
       },
       {
         value: "synthetic-header",
-        label: "gateway X-Auth-Token",
+        label: "gateway headers.X-Auth-Token",
         origins: ["https://gateway.test:8443"],
       },
     ]);
@@ -136,6 +136,64 @@ describe("sealProviderCredentials", () => {
     expect((jsonc.parse(await rawFile()) as { unknown: unknown }).unknown).toEqual({
       apiKey: "synthetic-unknown",
     });
+  });
+
+  const codexOauth = { type: "oauth", access: "SYNTH-a", refresh: "SYNTH-r", expires: 1 };
+
+  test("moves a login as a whole, with the servers and the renewal of its tokens fixed", async () => {
+    const coderOauth = {
+      type: "oauth",
+      sessionId: "s",
+      deploymentUrl: "https://coder.test",
+      access: "SYNTH-ca",
+      refresh: "SYNTH-cr",
+      clientId: "client",
+      clientSecret: "SYNTH-cs",
+      expires: 1,
+    };
+    save({ openai: { codexOauth }, coder: { deploymentUrl: "https://moved.test", coderOauth } });
+    expect(await seal()).toMatchObject({ sealed: 5, kept: [] });
+    expect(await rawFile()).not.toContain("SYNTH");
+    const stored = Object.fromEntries(
+      [...fake.values].map(([id, { value, ...rest }]) => [value, { id, ...rest }])
+    );
+    const grantsOf = (prefix: string) => ({
+      access_token: stored[`SYNTH-${prefix}a`].id,
+      refresh_token: "self",
+    });
+    expect(stored["SYNTH-a"].origins).toEqual(["https://chatgpt.com"]);
+    expect(stored["SYNTH-r"]).toMatchObject({
+      origins: ["https://auth.openai.com"],
+      grants: grantsOf(""),
+    });
+    expect(stored["SYNTH-cr"]).toMatchObject({
+      origins: ["https://coder.test"],
+      grants: grantsOf("c"),
+    });
+  });
+
+  test("keeps a whole login in the file when one of its tokens cannot move", async () => {
+    save({ openai: { codexOauth } });
+    const before = await rawFile();
+    let stores = 0;
+    fake.onAdmin = (route) =>
+      route === "POST /v1/credentials" && ++stores === 2 ? new Error("full") : undefined;
+    expect(await seal()).toMatchObject({
+      sealed: 0,
+      kept: [{ provider: "openai", field: "codexOauth", reason: "full" }],
+    });
+    expect(await rawFile()).toBe(before);
+    expect(fake.values.size).toBe(0);
+  });
+
+  test("a token that changed later moves next to the ones that are stored", async () => {
+    save({ openai: { codexOauth } });
+    await seal();
+    const login = store.loadProvidersConfig()!.openai!.codexOauth as Record<string, unknown>;
+    save({ openai: { codexOauth: { ...login, refresh: "SYNTH-r2" } } });
+    expect((await seal()).sealed).toBe(1);
+    const renewed = [...fake.values.values()].find(({ value }) => value === "SYNTH-r2");
+    expect(renewed).toMatchObject({ grants: { access_token: login.access } });
   });
 
   test("binds a key to the base URL that is in use", () => {

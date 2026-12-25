@@ -111,3 +111,12 @@ func TestGrantMustNameAStoredCredential(t *testing.T) {
 		t.Fatalf("status %d", res.StatusCode)
 	}
 }
+
+func TestSignInWithStoredClientSecretReturnsTheTokens(t *testing.T) {
+	f := newFixture(t)
+	auth := upstream(t, func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, `{"access_token":"new"}`) })
+	id := f.store(fmt.Sprintf(`{"value":"s","label":"c","origins":[%q]}`, auth))
+	if _, text := f.do("POST", "/v1/forward", "session", map[string]string{headerTarget: auth, headerExchange: "1"}, "client_secret="+id); text != `{"access_token":"new"}` {
+		t.Fatalf("answer %s", text)
+	}
+}

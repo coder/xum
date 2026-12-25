@@ -1,17 +1,19 @@
 import { isDeepStrictEqual } from "node:util";
 import type { BaseProviderConfig } from "@/common/config/schemas/providersConfig";
+import { CODEX_ENDPOINT, CODEX_OAUTH_TOKEN_URL } from "@/common/constants/codexOAuth";
 import { MODEL_DISCOVERY_BASE_URLS } from "@/constants/modelDiscovery";
 import { resolveConfigBaseUrl } from "@/common/utils/providers/baseUrl";
 import { getErrorMessage } from "@/common/utils/errors";
 import {
   isCredentialPlaceholder,
   listSecretSlots,
-  withSecretSlot,
+  withSecretAt,
   type SecretSlot,
 } from "@/node/config/credentialRefs";
 import type { FileLeaseManager } from "@/node/config/fileLeaseManager";
 import type { ProvidersConfig, ProvidersConfigStore } from "@/node/config/providersConfigStore";
 import { log } from "@/node/services/log";
+import { parseCoderOauthAuth } from "@/node/utils/coderOauthAuth";
 import { PROVIDER_ENV_VARS } from "@/node/utils/providerRequirements";
 import type { BrokerStatus, CredentialBroker } from "./credentialBroker";
 
@@ -23,10 +25,23 @@ export interface SealResult {
   kept: Array<{ provider: string; field: string; reason: string }>;
 }
 
-interface Moved {
-  provider: string;
+interface PlannedSecret {
   slot: SecretSlot;
-  id: string;
+  origins: string[];
+  /** Field of an OAuth answer -> the path of the credential that takes it. */
+  grants?: Record<string, readonly string[]>;
+}
+
+/** Secrets that move together or not at all: a key alone, or every token of a login. */
+interface PlannedGroup {
+  provider: string;
+  field: string;
+  secrets: PlannedSecret[];
+}
+
+interface MovedGroup {
+  provider: string;
+  secrets: Array<{ slot: SecretSlot; id: string }>;
 }
 
 /** The servers that get a provider's credential now, so an upgrade keeps each request working. */
@@ -52,26 +67,119 @@ export function credentialOrigins(
   return [...new Set(origins)];
 }
 
-function plaintextSlots(config: ProvidersConfig): Array<Omit<Moved, "id">> {
-  return Object.entries(config).flatMap(([provider, section]) =>
-    listSecretSlots(section)
-      // `op://` values are references of a removed integration, not secrets.
-      .filter((slot) => !isCredentialPlaceholder(slot.value) && !slot.value.startsWith("op://"))
-      .map((slot) => ({ provider, slot }))
-  );
+const LOGINS: Record<
+  string,
+  {
+    /** The servers that get the token at `path`. */
+    origins: (section: Record<string, unknown>, field: string) => string[];
+    grants: Record<string, Record<string, string>>;
+  }
+> = {
+  codexOauth: {
+    origins: (_section, field) => [
+      new URL(field === "refresh" ? CODEX_OAUTH_TOKEN_URL : CODEX_ENDPOINT).origin,
+    ],
+    grants: { refresh: { access_token: "access", refresh_token: "refresh" } },
+  },
+  coderOauth: {
+    // The deployment that issued the tokens, not the configured one: they are valid only there.
+    origins: (section) => {
+      const issuer = parseCoderOauthAuth(section.coderOauth)?.deploymentUrl;
+      return issuer !== undefined && URL.canParse(issuer) ? [new URL(issuer).origin] : [];
+    },
+    grants: { refresh: { access_token: "access", refresh_token: "refresh" } },
+  },
+};
+
+function planGroups(config: ProvidersConfig): PlannedGroup[] {
+  return Object.entries(config).flatMap(([provider, section]) => {
+    const groups = new Map<string, PlannedGroup>();
+    for (const slot of listSecretSlots(section)) {
+      const [root, field] = slot.path;
+      const login = Object.hasOwn(LOGINS, root) ? LOGINS[root] : undefined;
+      const name = login ? root : slot.path.join(".");
+      const group = groups.get(name) ?? { provider, field: name, secrets: [] };
+      const grants = Object.entries(login?.grants[field] ?? {});
+      group.secrets.push({
+        slot,
+        origins: login ? login.origins(section, field) : credentialOrigins(provider, section),
+        ...(grants.length > 0
+          ? { grants: Object.fromEntries(grants.map(([from, to]) => [from, [root, to]])) }
+          : {}),
+      });
+      groups.set(name, group);
+    }
+    return [...groups.values()].filter((group) => group.secrets.some(({ slot }) => isPlain(slot)));
+  });
 }
 
-/** Puts the placeholders in the file, for the credentials that did not change since. */
-async function applyMoved(moved: Moved[], deps: SealDeps): Promise<Moved[]> {
-  let applied: Moved[] = [];
+function isPlain({ value }: SecretSlot): boolean {
+  // `op://` values are references of a removed integration, not secrets.
+  return !isCredentialPlaceholder(value) && !value.startsWith("op://");
+}
+
+/** Stores the secrets of a group in their order, so a grant names a credential that exists. */
+async function storeGroup(group: PlannedGroup, broker: CredentialBroker): Promise<MovedGroup> {
+  const ids = new Map<string, string>();
+  const secrets: MovedGroup["secrets"] = [];
+  try {
+    for (const { slot, origins, grants } of group.secrets) {
+      const key = slot.path.join(".");
+      if (!isPlain(slot)) {
+        ids.set(key, slot.value);
+        continue;
+      }
+      if (origins.length === 0) throw new Error("Xum does not know which server gets it");
+      const id = await broker.store({
+        value: slot.value,
+        label: `${group.provider} ${key}`,
+        origins,
+        ...(grants
+          ? {
+              grants: Object.fromEntries(
+                Object.entries(grants).map(([field, path]) => [
+                  field,
+                  ids.get(path.join(".")) ?? "self",
+                ])
+              ),
+            }
+          : {}),
+      });
+      ids.set(key, id);
+      secrets.push({ slot, id });
+    }
+    return { provider: group.provider, secrets };
+  } catch (error) {
+    await removeUnused([{ provider: group.provider, secrets }], broker);
+    throw error;
+  }
+}
+
+async function removeUnused(groups: MovedGroup[], broker: CredentialBroker): Promise<void> {
+  for (const { id } of groups.flatMap((group) => group.secrets)) {
+    await broker.remove(id).catch((error: unknown) => {
+      log.warn("[credential-broker] could not remove an unused credential", {
+        error: getErrorMessage(error),
+      });
+    });
+  }
+}
+
+/** Puts the placeholders in the file, for the groups that did not change since. */
+async function applyMoved(moved: MovedGroup[], deps: SealDeps): Promise<MovedGroup[]> {
+  let applied: MovedGroup[] = [];
   await deps.leases.withProvidersFileLock(() => {
     const next: Record<string, BaseProviderConfig> = { ...deps.store.loadProvidersConfig() };
-    const matching = moved.filter(({ provider, slot }) =>
-      listSecretSlots(next[provider]).some((now) => isDeepStrictEqual(now, slot))
-    );
+    const matching = moved.filter(({ provider, secrets }) => {
+      const now = listSecretSlots(next[provider]);
+      return secrets.every(({ slot }) => now.some((entry) => isDeepStrictEqual(entry, slot)));
+    });
     if (matching.length === 0) return;
-    for (const { provider, slot, id } of matching) {
-      next[provider] = withSecretSlot(next[provider], slot, id);
+    for (const { provider, secrets } of matching) {
+      next[provider] = secrets.reduce<BaseProviderConfig>(
+        (section, { slot, id }) => withSecretAt(section, slot.path, id),
+        next[provider]
+      );
     }
     deps.store.saveProvidersConfig(next);
     applied = matching;
@@ -96,34 +204,30 @@ export async function sealProviderCredentials(deps: SealDeps): Promise<SealResul
   const result: SealResult = { status, sealed: 0, kept: [] };
   if (status.state !== "protected") return result;
 
-  const moved: Moved[] = [];
-  const config = store.loadProvidersConfig() ?? {};
-  for (const { provider, slot } of plaintextSlots(config)) {
-    const field = slot.header ?? slot.field;
-    const origins = credentialOrigins(provider, config[provider] as Record<string, unknown>);
+  const moved: MovedGroup[] = [];
+  for (const group of planGroups(store.loadProvidersConfig() ?? {})) {
     try {
-      if (origins.length === 0) throw new Error("Xum does not know which server gets it");
-      const id = await broker.store({ value: slot.value, label: `${provider} ${field}`, origins });
-      moved.push({ provider, slot, id });
+      moved.push(await storeGroup(group, broker));
     } catch (error) {
-      result.kept.push({ provider, field, reason: getErrorMessage(error) });
+      result.kept.push({
+        provider: group.provider,
+        field: group.field,
+        reason: getErrorMessage(error),
+      });
     }
   }
   if (moved.length === 0) return result;
 
-  const applied = await applyMoved(moved, deps).catch((error: unknown): Moved[] => {
+  const applied = await applyMoved(moved, deps).catch((error: unknown): MovedGroup[] => {
     log.warn("[credential-broker] could not update providers.jsonc; it keeps its credentials", {
       error: getErrorMessage(error),
     });
     return [];
   });
-  result.sealed = applied.length;
-  for (const orphan of moved.filter((entry) => !applied.includes(entry))) {
-    await broker.remove(orphan.id).catch((error: unknown) => {
-      log.warn("[credential-broker] could not remove an unused credential", {
-        error: getErrorMessage(error),
-      });
-    });
-  }
+  result.sealed = applied.flatMap((group) => group.secrets).length;
+  await removeUnused(
+    moved.filter((group) => !applied.includes(group)),
+    broker
+  );
   return result;
 }

@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as jsonc from "jsonc-parser";
+import { parseCodexOauthAuth } from "@/node/utils/codexOauthAuth";
 import { ProvidersConfigStore, type ProvidersConfig } from "./providersConfigStore";
 
 const KEY_ID = `xumcred_${"a".repeat(32)}`;
@@ -57,6 +58,28 @@ describe("credential references in providers.jsonc", () => {
     delete loaded.anthropic!.apiKey;
     store.saveProvidersConfig(loaded);
     expect(onDisk().anthropic).toEqual({ cacheTtl: "1h" });
+  });
+
+  test("a sealed login reads as signed out in an older Xum, and as signed in here", () => {
+    const codexOauth = { type: "oauth", access: KEY_ID, refresh: HEADER_ID, expires: 5 };
+    store.saveProvidersConfig({ openai: { codexOauth } });
+    const raw = onDisk().openai;
+    expect(raw).toEqual({
+      codexOauth: { type: "oauth", expires: 5 },
+      credentialRefs: { codexOauth: { access: KEY_ID, refresh: HEADER_ID } },
+    });
+    expect(parseCodexOauthAuth(raw.codexOauth)).toBeNull();
+    expect(parseCodexOauthAuth(store.loadProvidersConfig()?.openai?.codexOauth)).toMatchObject({
+      access: KEY_ID,
+      refresh: HEADER_ID,
+    });
+  });
+
+  test("a login that an older Xum removed stays removed", () => {
+    writeRaw({
+      openai: { credentialRefs: { codexOauth: { access: KEY_ID, refresh: HEADER_ID } } },
+    });
+    expect(store.loadProvidersConfig()).toEqual({ openai: {} });
   });
 
   test("malformed references and sections never break loading", () => {

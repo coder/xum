@@ -4,9 +4,17 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { BrokerHello, BrokerProcess } from "./credentialBroker";
 
+interface StoredCredential {
+  value: string;
+  label: string;
+  origins: string[];
+  grants?: Record<string, string>;
+}
+
 /** The admin routes of `broker/`, and a forward route that reports the request instead of sending it. */
 export class FakeBroker {
-  readonly values = new Map<string, { value: string; label: string; origins: string[] }>();
+  readonly values = new Map<string, StoredCredential>();
+  private nextId = 1;
   launches = 0;
   hello: Partial<BrokerHello> = {};
   /** Runs before each admin request; an Error answer fails the request. */
@@ -57,17 +65,12 @@ export class FakeBroker {
       this.values.delete(path.basename(req.url ?? ""));
       return { status: 204 };
     }
-    const input = JSON.parse(text) as {
-      id: string;
-      value: string;
-      label: string;
-      origins: string[];
-    };
+    const input = JSON.parse(text) as StoredCredential & { id: string };
     if (req.url === "/v1/credentials/verify") {
       const match = !this.corrupt && this.values.get(input.id)?.value === input.value;
       return { status: 200, body: { match } };
     }
-    const id = `xumcred_${(this.values.size + 1).toString(16).padStart(32, "0")}`;
+    const id = `xumcred_${(this.nextId++).toString(16).padStart(32, "0")}`;
     this.values.set(id, input);
     return { status: 201, body: { id } };
   }

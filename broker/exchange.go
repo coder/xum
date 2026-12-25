@@ -109,10 +109,15 @@ func jsonEscape(value string) string {
 	return string(quoted[1 : len(quoted)-1])
 }
 
+// grants is nil when no credential of the request obtains tokens, as in a sign-in with a stored
+// client secret: Xum gets those tokens and stores them itself.
 func (s *substitution) grants() map[string]string {
-	grants := map[string]string{}
+	var grants map[string]string
 	for _, record := range s.records {
 		for field, id := range record.Grants {
+			if grants == nil {
+				grants = map[string]string{}
+			}
 			grants[field] = id
 		}
 	}

@@ -12,6 +12,7 @@ const HELLO_TIMEOUT_MS = 10_000;
 const ADMIN_TIMEOUT_MS = 10_000;
 const TOKEN_HEADER = "x-xum-broker-token";
 const TARGET_HEADER = "x-xum-broker-target";
+export const EXCHANGE_HEADER = "x-xum-broker-exchange";
 
 const HelloSchema = z.object({
   protocol: z.literal(PROTOCOL),
@@ -131,7 +132,13 @@ export class CredentialBroker {
   }
 
   /** Stores a value and returns its placeholder, after the broker confirmed the stored copy. */
-  async store(input: { value: string; label: string; origins: string[] }): Promise<string> {
+  async store(input: {
+    value: string;
+    label: string;
+    origins: string[];
+    /** For an OAuth credential: which credential takes each secret field of the answers. */
+    grants?: Record<string, string>;
+  }): Promise<string> {
     const { id } = z
       .object({ id: z.string().regex(CREDENTIAL_PLACEHOLDER) })
       .parse(await this.admin("POST", "/v1/credentials", input));
@@ -153,7 +160,7 @@ export class CredentialBroker {
   readonly interceptor: Dispatcher.DispatcherComposeInterceptor =
     (dispatch) => (options, handler) => {
       const headers = headerPairs(options.headers);
-      if (!headers.some(([, value]) => CREDENTIAL_PLACEHOLDER.test(value))) {
+      if (!headers.some(needsBroker)) {
         return dispatch(options, handler);
       }
       this.connect().then(
@@ -237,6 +244,11 @@ export class CredentialBroker {
     }
     return text === "" ? undefined : JSON.parse(text);
   }
+}
+
+function needsBroker([name, value]: [string, string]): boolean {
+  // HTTP Basic hides a placeholder in base64, so an OAuth request says itself that it has one.
+  return CREDENTIAL_PLACEHOLDER.test(value) || name.toLowerCase() === EXCHANGE_HEADER;
 }
 
 function headerPairs(headers: Dispatcher.DispatchOptions["headers"]): Array<[string, string]> {

@@ -14,6 +14,7 @@
  * contract (a cancelled flow must never commit a replacement login) is
  * preserved structurally rather than re-derived.
  */
+import { brokeredInit } from "@/node/services/credentialBroker/brokeredInit";
 import * as crypto from "crypto";
 import type http from "node:http";
 import { Duration, Effect, Fiber, Schema } from "effect";
@@ -1414,19 +1415,25 @@ export class CoderOauthService {
       const response = yield* Effect.tryPromise({
         // async thunk: mirrors the old `await fetch(...)` coercion (see above).
         try: async () =>
-          fetch(registrationClientUri, {
-            method: "PUT",
-            headers: {
-              "Content-Type": "application/json",
-              Accept: "application/json",
-              Authorization: `Bearer ${registrationAccessToken}`,
-            },
-            body: JSON.stringify({
-              ...buildCoderClientMetadata(redirectUri),
-              client_id: stored.clientId,
-            }),
-            signal: AbortSignal.timeout(CLIENT_UPDATE_TIMEOUT_MS),
-          }),
+          fetch(
+            registrationClientUri,
+            brokeredInit(
+              {
+                method: "PUT",
+                headers: {
+                  "Content-Type": "application/json",
+                  Accept: "application/json",
+                  Authorization: `Bearer ${registrationAccessToken}`,
+                },
+                body: JSON.stringify({
+                  ...buildCoderClientMetadata(redirectUri),
+                  client_id: stored.clientId,
+                }),
+                signal: AbortSignal.timeout(CLIENT_UPDATE_TIMEOUT_MS),
+              },
+              [registrationAccessToken]
+            )
+          ),
         catch: (error) => {
           // Thrown before any response arrived (timeout / connection error): the
           // deployment may have received the request and could still commit it.
@@ -1914,7 +1921,10 @@ export class CoderOauthService {
         // yet the exchange already consumed the stored refresh token. Like the
         // CAS-lost path below, revoke the orphaned rotation (best-effort) so a
         // full-privilege token no tracking references cannot stay alive.
-        yield* self.revokeTokensEffect(result.auth.deploymentUrl, result.auth);
+        // The credential broker replaces the token in place: the stored reference still names it.
+        if (result.auth.refresh !== current.refresh) {
+          yield* self.revokeTokensEffect(result.auth.deploymentUrl, result.auth);
+        }
         return yield* Effect.fail(new CoderOauthError({ reason: persistResult.error }));
       }
 
@@ -2019,12 +2029,22 @@ export class CoderOauthService {
                 });
 
           const timeoutSignal = AbortSignal.timeout(TOKEN_REQUEST_TIMEOUT_MS);
-          return await fetch(tokenEndpoint, {
-            method: "POST",
-            headers: { "Content-Type": "application/x-www-form-urlencoded" },
-            body,
-            signal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal,
-          });
+          return await fetch(
+            tokenEndpoint,
+            brokeredInit(
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/x-www-form-urlencoded" },
+                body,
+                signal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal,
+              },
+              [
+                input.client.clientSecret,
+                input.kind === "refresh" ? input.refreshToken : undefined,
+              ],
+              { exchange: true }
+            )
+          );
         },
         catch: (error) =>
           new CoderOauthError({
@@ -2110,12 +2130,19 @@ export class CoderOauthService {
         body.set("token", auth.refresh);
         body.set("client_id", auth.clientId);
         body.set("client_secret", auth.clientSecret);
-        await fetch(`${deploymentUrl}/oauth2/revoke`, {
-          method: "POST",
-          headers: { "Content-Type": "application/x-www-form-urlencoded" },
-          body,
-          signal: AbortSignal.timeout(REVOKE_TIMEOUT_MS),
-        });
+        await fetch(
+          `${deploymentUrl}/oauth2/revoke`,
+          brokeredInit(
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/x-www-form-urlencoded" },
+              body,
+              signal: AbortSignal.timeout(REVOKE_TIMEOUT_MS),
+            },
+            [auth.refresh, auth.clientSecret],
+            { exchange: true }
+          )
+        );
       },
       catch: getErrorMessage,
     }).pipe(
@@ -2149,13 +2176,22 @@ export class CoderOauthService {
         // async thunk: mirrors the old `await fetch(...)` coercion (see above).
         // Interruption (dispose(), #5762) aborts the request too.
         try: async (interrupted) =>
-          fetch(`${auth.deploymentUrl}${CODER_AI_PROVIDERS_PATH}`, {
-            headers: {
-              Authorization: `Bearer ${auth.access}`,
-              Accept: "application/json",
-            },
-            signal: AbortSignal.any([interrupted, AbortSignal.timeout(CATALOG_FETCH_TIMEOUT_MS)]),
-          }),
+          fetch(
+            `${auth.deploymentUrl}${CODER_AI_PROVIDERS_PATH}`,
+            brokeredInit(
+              {
+                headers: {
+                  Authorization: `Bearer ${auth.access}`,
+                  Accept: "application/json",
+                },
+                signal: AbortSignal.any([
+                  interrupted,
+                  AbortSignal.timeout(CATALOG_FETCH_TIMEOUT_MS),
+                ]),
+              },
+              [auth.access]
+            )
+          ),
         catch: getErrorMessage,
       });
       if (!response.ok) {
@@ -2235,10 +2271,16 @@ export class CoderOauthService {
           if (coderGatewayWireProtocol(provider.type) === "anthropic") {
             headers["anthropic-version"] = "2023-06-01";
           }
-          return await fetch(`${coderAibridgeBaseUrl(auth.deploymentUrl, providerName)}/models`, {
-            headers,
-            signal: AbortSignal.timeout(CATALOG_FETCH_TIMEOUT_MS),
-          });
+          return await fetch(
+            `${coderAibridgeBaseUrl(auth.deploymentUrl, providerName)}/models`,
+            brokeredInit(
+              {
+                headers,
+                signal: AbortSignal.timeout(CATALOG_FETCH_TIMEOUT_MS),
+              },
+              [auth.access]
+            )
+          );
         },
         catch: getErrorMessage,
       });

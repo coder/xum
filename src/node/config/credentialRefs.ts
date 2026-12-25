@@ -11,15 +11,24 @@ export const CREDENTIAL_PLACEHOLDER = /xumcred_[0-9a-f]{32}/;
 const WHOLE_PLACEHOLDER = /^xumcred_[0-9a-f]{32}$/;
 const CREDENTIAL_REFS_KEY = "credentialRefs";
 
-const SECRET_FIELDS = ["apiKey", "bearerToken"] as const;
+/** The secrets of a section besides its headers, as paths into it. */
+const SECRET_PATHS: ReadonlyArray<readonly string[]> = [
+  ["apiKey"],
+  ["bearerToken"],
+  ["codexOauth", "access"],
+  ["codexOauth", "refresh"],
+  ["coderOauth", "access"],
+  ["coderOauth", "clientSecret"],
+  ["coderOauth", "registrationAccessToken"],
+  ["coderOauth", "refresh"],
+];
 const SECRET_HEADER_NAME = /(authorization|api[-_]?key|token|secret|password|cookie)/i;
 
 type Section = Record<string, unknown>;
 
 /** One place in a provider section that can hold a secret. */
 export interface SecretSlot {
-  field: string;
-  header?: string;
+  path: readonly string[];
   value: string;
 }
 
@@ -35,35 +44,35 @@ function isPresent(value: unknown): value is string {
   return typeof value === "string" && value.trim() !== "";
 }
 
+function valueAt(section: Section, path: readonly string[]): unknown {
+  return path.reduce<unknown>((node, key) => (isRecord(node) ? node[key] : undefined), section);
+}
+
 /** The secrets of a section, as plaintext or placeholder. Blank values are not secrets. */
 export function listSecretSlots(section: unknown): SecretSlot[] {
   if (!isRecord(section)) return [];
-  const headers = Object.entries(isRecord(section.headers) ? section.headers : {});
-  const candidates: Array<Omit<SecretSlot, "value"> & { value: unknown }> = [
-    ...SECRET_FIELDS.map((field) => ({ field, value: section[field] })),
-    ...headers
-      .filter(([header]) => SECRET_HEADER_NAME.test(header))
-      .map(([header, value]) => ({ field: "headers", header, value })),
+  const headers = isRecord(section.headers) ? Object.keys(section.headers) : [];
+  const paths = [
+    ...SECRET_PATHS,
+    ...headers.filter((name) => SECRET_HEADER_NAME.test(name)).map((name) => ["headers", name]),
   ];
-  return candidates.flatMap(({ value, ...slot }) => (isPresent(value) ? [{ ...slot, value }] : []));
+  return paths.flatMap((path) => {
+    const value = valueAt(section, path);
+    return isPresent(value) ? [{ path, value }] : [];
+  });
 }
 
-/** A copy of `section` with `value` in the slot, or without the slot when `value` is undefined. */
-export function withSecretSlot(
+/** A copy of `section` with `value` at the path, or without that field when it is undefined. */
+export function withSecretAt(
   section: Section,
-  slot: Pick<SecretSlot, "field" | "header">,
+  [key, ...rest]: readonly string[],
   value: string | undefined
 ): Section {
-  if (slot.header === undefined) {
-    const { [slot.field]: _previous, ...rest } = section;
-    return value === undefined ? rest : { ...rest, [slot.field]: value };
+  const { [key]: previous, ...others } = section;
+  if (rest.length > 0) {
+    return { ...section, [key]: withSecretAt(isRecord(previous) ? previous : {}, rest, value) };
   }
-  const headers = isRecord(section[slot.field]) ? (section[slot.field] as Section) : {};
-  const { [slot.header]: _previous, ...rest } = headers;
-  return {
-    ...section,
-    [slot.field]: value === undefined ? rest : { ...rest, [slot.header]: value },
-  };
+  return value === undefined ? others : { ...others, [key]: value };
 }
 
 function readRefs(section: Section): SecretSlot[] {
@@ -83,11 +92,14 @@ function mapSections<T>(config: T, map: (section: Section) => Section): T {
 export function hydrateCredentialRefs<T extends Record<string, BaseProviderConfig>>(config: T): T {
   return mapSections(config, (section) => {
     const { [CREDENTIAL_REFS_KEY]: _refs, ...plain } = section;
-    // A value next to its reference is newer: an older Xum or a hand edit wrote it.
-    const taken = new Set(listSecretSlots(plain).map(slotKey));
-    return readRefs(section)
-      .filter((slot) => !taken.has(slotKey(slot)))
-      .reduce((next, slot) => withSecretSlot(next, slot, slot.value), plain);
+    return (
+      readRefs(section)
+        // A value next to its reference is newer: an older Xum or a hand edit wrote it. A login
+        // or header list that is gone was removed there.
+        .filter(({ path }) => !isPresent(valueAt(plain, path)))
+        .filter(({ path }) => path.length === 1 || isRecord(plain[path[0]]))
+        .reduce((next, { path, value }) => withSecretAt(next, path, value), plain)
+    );
   });
 }
 
@@ -99,12 +111,11 @@ export function dehydrateCredentialRefs<T extends Record<string, BaseProviderCon
     const { [CREDENTIAL_REFS_KEY]: _refs, ...plain } = section;
     const sealed = listSecretSlots(plain).filter((slot) => isCredentialPlaceholder(slot.value));
     if (sealed.length === 0) return plain;
-    const stripped = sealed.reduce((next, slot) => withSecretSlot(next, slot, undefined), plain);
-    const refs = sealed.reduce<Section>((next, slot) => withSecretSlot(next, slot, slot.value), {});
+    const stripped = sealed.reduce((next, { path }) => withSecretAt(next, path, undefined), plain);
+    const refs = sealed.reduce<Section>(
+      (next, { path, value }) => withSecretAt(next, path, value),
+      {}
+    );
     return { ...stripped, [CREDENTIAL_REFS_KEY]: refs };
   });
-}
-
-function slotKey(slot: Pick<SecretSlot, "field" | "header">): string {
-  return `${slot.field}\0${slot.header ?? ""}`;
 }
