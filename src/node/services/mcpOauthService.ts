@@ -2993,6 +2993,25 @@ export class McpOauthService {
     return { sealed: ids.length, kept };
   }
 
+  /** Replaces each secret of the store by `map` of it, and saves the store if one changed. */
+  async mapSecrets(map: (value: string) => string): Promise<void> {
+    await this.storeLock.withLock(this.storeFilePath, async () => {
+      const store = await this.ensureStoreLoadedLocked();
+      let changed = false;
+      const apply = (value: string) => {
+        const next = map(value);
+        changed ||= next !== value;
+        return next;
+      };
+      for (const { tokens, clientInformation: client } of Object.values(store.entries)) {
+        if (tokens) tokens.access_token = apply(tokens.access_token);
+        if (tokens?.refresh_token) tokens.refresh_token = apply(tokens.refresh_token);
+        if (client?.client_secret) client.client_secret = apply(client.client_secret);
+      }
+      if (changed) await this.persistStoreLocked(store);
+    });
+  }
+
   private async persistStoreBestEffortLocked(store: McpOauthStoreFile): Promise<void> {
     try {
       await this.persistStoreLocked(store);

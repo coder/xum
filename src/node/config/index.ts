@@ -3449,6 +3449,7 @@ export class Config {
       keepScreenAwake: parseOptionalBoolean(parsed.keepScreenAwake),
       toolSearchEnabled: parseOptionalBoolean(parsed.toolSearchEnabled),
       bashAiProxyEnabled: parseOptionalBoolean(parsed.bashAiProxyEnabled),
+      credentialStorage: parsed.credentialStorage === "file" ? "file" : undefined,
       agentHeartbeatsEnabled: parseOptionalBoolean(parsed.agentHeartbeatsEnabled),
       heartbeatDefaultPrompt: parseOptionalNonEmptyString(parsed.heartbeatDefaultPrompt),
       heartbeatDefaultIntervalMs: parseOptionalHeartbeatIntervalMs(
@@ -3604,6 +3605,7 @@ export class Config {
       if (parseOptionalBoolean(config.bashAiProxyEnabled) === true) {
         data.bashAiProxyEnabled = true;
       }
+      if (config.credentialStorage === "file") data.credentialStorage = "file";
 
       if (parseOptionalBoolean(config.agentHeartbeatsEnabled) === true) {
         data.agentHeartbeatsEnabled = true;
@@ -4063,6 +4065,14 @@ export class Config {
     await this.editConfig((config) => {
       if (enabled) delete config.toolSearchEnabled;
       else config.toolSearchEnabled = false;
+      return config;
+    });
+  }
+
+  async updateCredentialStorage(storage: "keychain" | "file"): Promise<void> {
+    await this.editConfig((config) => {
+      if (storage === "file") config.credentialStorage = "file";
+      else delete config.credentialStorage;
       return config;
     });
   }

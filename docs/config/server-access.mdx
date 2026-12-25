@@ -166,7 +166,7 @@ To work with the server's own state (its streams, Stop, and queues) from the des
 
 How it works:
 
-- The desktop app reads the server's address and token from `server.lock` in the Xum data directory, so you do not paste a token. The token is only used to sign the server window in.
+- The desktop app reads the server's address and token from `server.lock` in the Xum data directory, so you do not paste a token. The token is only used to sign the server window in. It is a token of the current run of the server, not the one that you set with `--auth-token`, and it ends when the server stops.
 - The server window opens next to your local window, which keeps working. One server window can be open at a time. Running the action again focuses it. If the server restarted with a new token, the window reloads and signs in again.
 - If no server runs for this data directory, the action opens **Settings → Remote Connection**. You can also connect to another server by URL there.
 - The server window runs the server's web UI in an isolated window. It cannot use desktop-only features: opening files in your editor, native file pickers, notifications, and voice input. Terminal and desktop pop-outs open inside the server window's session.

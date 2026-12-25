@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -43,17 +45,25 @@ func (m *memoryStore) Delete(id string) error {
 	return nil
 }
 
+func (m *memoryStore) List() ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Collect(maps.Keys(m.records)), nil
+}
+
 type fixture struct {
-	t     *testing.T
-	url   string
-	audit *bytes.Buffer
+	t      *testing.T
+	url    string
+	audit  *bytes.Buffer
+	broker *Broker
 }
 
 func newFixture(t *testing.T) *fixture {
 	audit := &bytes.Buffer{}
-	server := httptest.NewServer(NewBroker(&memoryStore{records: map[string]Record{}}, "session", &Audit{out: audit}, newTransport()))
+	broker := NewBroker(&memoryStore{records: map[string]Record{}}, "session", &Audit{out: audit}, newTransport())
+	server := httptest.NewServer(broker)
 	t.Cleanup(server.Close)
-	return &fixture{t, server.URL, audit}
+	return &fixture{t, server.URL, audit, broker}
 }
 
 func (f *fixture) do(method, path, token string, header map[string]string, body string) (*http.Response, string) {

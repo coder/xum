@@ -40,6 +40,7 @@ import { ProviderIcon, ProviderWithIcon } from "@/browser/components/ProviderIco
 import { getStoredAuthToken } from "@/browser/components/AuthTokenModal/AuthTokenModal";
 import { useLiveAPI } from "@/browser/contexts/API";
 import { DocsLink } from "@/browser/components/DocsLink/DocsLink";
+import { CredentialProtectionSettings } from "./CredentialProtectionSettings";
 import { ConfigSwitchSetting, type SettingsApi } from "./ConfigSwitchSetting";
 import { useSettings } from "@/browser/contexts/SettingsContext";
 import { useProvidersConfig } from "@/browser/hooks/useProvidersConfig";
@@ -3320,6 +3321,12 @@ export function ProvidersSection() {
           />
         </div>
       )}
+
+      <div className="space-y-2 pt-2">
+        <div className="text-muted text-xs font-medium tracking-wide uppercase">Key storage</div>
+        <SettingsMark id="credential-storage" />
+        <CredentialProtectionSettings />
+      </div>
 
       <div className="space-y-2 pt-2">
         <div className="text-muted text-xs font-medium tracking-wide uppercase">Bash commands</div>

@@ -630,6 +630,13 @@ export const SETTING_DEFINITIONS = {
       "Providers that use OpenAI Chat Completions, OpenAI Responses, or Anthropic Messages.",
     keywords: ["openai compatible", "base url", "api format", "self-hosted"],
   },
+  "credential-storage": {
+    section: "providers",
+    label: "Keep provider keys in the macOS Keychain",
+    description:
+      "Where Xum stores provider keys and sign-ins, and old copies that still hold them.",
+    keywords: ["credentials", "plaintext", "downgrade", "touch id"],
+  },
   "bash-ai-calls": {
     section: "providers",
     label: "Count AI calls from bash commands",

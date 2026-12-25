@@ -10,6 +10,8 @@ import { getErrorMessage } from "@/common/utils/errors";
 const PROTOCOL = 1;
 const HELLO_TIMEOUT_MS = 10_000;
 const ADMIN_TIMEOUT_MS = 10_000;
+/** The user confirms this one in a dialog on the Mac. */
+const REVEAL_TIMEOUT_MS = 5 * 60_000;
 const TOKEN_HEADER = "x-xum-broker-token";
 const TARGET_HEADER = "x-xum-broker-target";
 export const EXCHANGE_HEADER = "x-xum-broker-exchange";
@@ -131,7 +133,11 @@ export async function launchBroker(binary: string, args: string[]): Promise<Brok
 export class CredentialBroker {
   private session: Promise<Session> | undefined;
 
-  constructor(private readonly launch: () => Promise<BrokerProcess>) {}
+  /** `owner` names the Xum home that refers to what this broker stores. */
+  constructor(
+    private readonly launch: () => Promise<BrokerProcess>,
+    private readonly owner: () => string = () => ""
+  ) {}
 
   /** Never throws: a broker that cannot start leaves credentials where they are. */
   async status(): Promise<BrokerStatus> {
@@ -149,7 +155,7 @@ export class CredentialBroker {
   async store(input: { value: string; label: string } & CredentialUse): Promise<string> {
     const { id } = z
       .object({ id: z.string().regex(CREDENTIAL_PLACEHOLDER) })
-      .parse(await this.admin("POST", "/v1/credentials", input));
+      .parse(await this.admin("POST", "/v1/credentials", { ...input, owner: this.owner() }));
     const { match } = z
       .object({ match: z.boolean() })
       .parse(await this.admin("POST", "/v1/credentials/verify", { id, value: input.value }));
@@ -162,6 +168,17 @@ export class CredentialBroker {
 
   async remove(id: string): Promise<void> {
     await this.admin("DELETE", `/v1/credentials/${id}`);
+  }
+
+  /** The values of `ids`, for going back to files. The helper asks the user on the Mac first. */
+  async reveal(ids: string[]): Promise<Record<string, string>> {
+    const answer = await this.admin("POST", "/v1/credentials/reveal", { ids }, REVEAL_TIMEOUT_MS);
+    return z.object({ values: z.record(z.string(), z.string()) }).parse(answer).values;
+  }
+
+  /** Removes the credentials of this Xum home that are old and not in `keep`. */
+  async prune(keep: string[]): Promise<void> {
+    await this.admin("POST", "/v1/credentials/prune", { owner: this.owner(), keep });
   }
 
   /** Sends requests with a placeholder in a header through the broker, and the others as before. */
@@ -232,14 +249,19 @@ export class CredentialBroker {
     return session;
   }
 
-  private async admin(method: "POST" | "DELETE", path: string, body?: unknown): Promise<unknown> {
+  private async admin(
+    method: "POST" | "DELETE",
+    path: string,
+    body?: unknown,
+    timeoutMs = ADMIN_TIMEOUT_MS
+  ): Promise<unknown> {
     const { hello, agent } = await this.connect();
     const response = await request(`http://broker${path}`, {
       method,
       dispatcher: agent,
       headers: { [TOKEN_HEADER]: hello.token, "content-type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(ADMIN_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     const text = await response.body.text();
     if (response.statusCode >= 300) {

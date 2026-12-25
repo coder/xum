@@ -47,4 +47,4 @@ export const appCredentialBroker = new CredentialBroker(async () => {
   const binary = await resolveBrokerBinary(xumHome);
   if (binary === undefined) throw new Error("this build of Xum has no credential broker");
   return launchBroker(binary, ["-audit", path.join(xumHome, "credential-audit.jsonl")]);
-});
+}, getXumHome);

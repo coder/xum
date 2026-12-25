@@ -3025,6 +3025,16 @@ export const router = (authToken?: string) => {
         .output(schemas.perf.pushRendererFlightRecorderBatch.output)
         .handler(({ context, input }) => context.perfFlightRecorder.ingestRendererBatch(input)),
     },
+    credentials: {
+      status: t
+        .input(schemas.credentials.status.input)
+        .output(schemas.credentials.status.output)
+        .handler(({ context }) => context.credentialProtection.status()),
+      setStorage: t
+        .input(schemas.credentials.setStorage.input)
+        .output(schemas.credentials.setStorage.output)
+        .handler(({ context, input }) => context.credentialProtection.setStorage(input.storage)),
+    },
     agentResourceLimits: {
       get: t
         .input(schemas.agentResourceLimits.get.input)

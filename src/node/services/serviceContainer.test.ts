@@ -107,7 +107,7 @@ import type { PreflightCounter } from "@/node/services/preflightCounter";
  * production mapping lives in the Layer files); `Record<keyof …>` keeps it
  * exhaustive, so a field added to `ORPCContext` without a tag fails to compile
  * here. `perfFlightRecorder`, `perfCaptures`, `perfReports`, `sessionTapes`,
- * `agentResourceLimits` and `agentSandbox` are container-owned (constructed directly by
+ * `agentResourceLimits`, `credentialProtection` and `agentSandbox` are container-owned (constructed directly by
  * ServiceContainer, outside the DI graph) and are checked separately below. `rowTreeClient` is added by `xum server` only
  * (src/cli/server.ts).
  */
@@ -124,6 +124,7 @@ const ORPC_FIELD_TAGS: Record<
     | "perfReports"
     | "sessionTapes"
     | "agentResourceLimits"
+    | "credentialProtection"
     | "agentSandbox"
   >,
   Context.Key<AppTags, unknown>
@@ -927,6 +928,7 @@ describe("ServiceContainer", () => {
     "extensionMetadata.initialize",
     "telemetryService.initialize",
     "coderOauthService.separateDiscoveredModels",
+    "credentialProtection.start",
     "experimentsService.initialize",
     "bashAiProxy.restore",
     "projectService.watchProjectTrust",
@@ -1750,6 +1752,7 @@ describe("ServiceContainer", () => {
     expect(orpcContext.perfReports).toBe(services.perfReports);
     expect(orpcContext.sessionTapes).toBe(services.sessionTapes);
     expect(orpcContext.agentResourceLimits).toBe(services.agentResourceLimits);
+    expect(orpcContext.credentialProtection).toBe(services.credentialProtection);
     expect(orpcContext.workspaceCli).toBe(services.workspaceCli);
     expect(orpcContext.agentSandbox).toBe(services.agentSandbox);
     expect(services.runtime.get(IdleDispatcherTag)).toBe(services.idleDispatcher);

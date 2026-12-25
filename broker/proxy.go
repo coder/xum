@@ -44,12 +44,16 @@ type Record struct {
 	// credential that takes the new value. It is fixed when the credential is stored, so a caller
 	// cannot have a new token bound to a server of its choice.
 	Grants map[string]string `json:"grants,omitempty"`
+	// Owner is the Xum home that refers to the credential.
+	Owner   string    `json:"owner,omitempty"`
+	Created time.Time `json:"created"`
 }
 
 type Store interface {
 	Get(id string) (Record, error)
 	Put(id string, record Record) error
 	Delete(id string) error
+	List() ([]string, error)
 }
 
 type refusal struct {
@@ -65,6 +69,9 @@ type Broker struct {
 	token string
 	audit *Audit
 	proxy *httputil.ReverseProxy
+	// Tests replace these.
+	confirm      func(reason string) bool
+	now, created func() time.Time
 }
 
 func newTransport() *http.Transport {
@@ -86,7 +93,7 @@ func newTransport() *http.Transport {
 }
 
 func NewBroker(store Store, token string, audit *Audit, transport http.RoundTripper) *Broker {
-	b := &Broker{store: store, token: token, audit: audit}
+	b := &Broker{store: store, token: token, audit: audit, confirm: confirmUser, now: time.Now, created: time.Now}
 	b.proxy = &httputil.ReverseProxy{
 		Transport:     transport,
 		FlushInterval: -1,
@@ -133,6 +140,10 @@ func (b *Broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		b.create(w, r)
 	case r.URL.Path == "/v1/credentials/verify" && r.Method == http.MethodPost:
 		b.verify(w, r)
+	case r.URL.Path == "/v1/credentials/reveal" && r.Method == http.MethodPost:
+		b.reveal(w, r)
+	case r.URL.Path == "/v1/credentials/prune" && r.Method == http.MethodPost:
+		b.prune(w, r)
 	case strings.HasPrefix(r.URL.Path, "/v1/credentials/") && r.Method == http.MethodDelete:
 		b.remove(w, strings.TrimPrefix(r.URL.Path, "/v1/credentials/"))
 	default:
@@ -192,6 +203,7 @@ func (b *Broker) create(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	record.Created = b.created().UTC()
 	id := "xumcred_" + randomHex(16)
 	for field, grantee := range record.Grants {
 		if grantee == "self" {

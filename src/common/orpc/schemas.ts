@@ -192,6 +192,7 @@ export {
   memory,
   artifacts,
   agentResourceLimits,
+  credentials,
   agentSandbox,
   mcpApps,
   secrets,

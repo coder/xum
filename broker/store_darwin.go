@@ -66,6 +66,28 @@ static OSStatus xum_get(const char *account, CFDataRef *out) {
 	return status;
 }
 
+// The account names of all items, one per line.
+static OSStatus xum_list(CFStringRef *out) {
+	CFMutableDictionaryRef q = xum_search("");
+	CFDictionaryRemoveValue(q, kSecAttrAccount);
+	CFDictionarySetValue(q, kSecMatchLimit, kSecMatchLimitAll);
+	CFDictionarySetValue(q, kSecReturnAttributes, kCFBooleanTrue);
+	CFArrayRef items = NULL;
+	OSStatus status = SecItemCopyMatching(q, (CFTypeRef *)&items);
+	CFRelease(q);
+	if (status != errSecSuccess) return status;
+	CFMutableStringRef names = CFStringCreateMutable(NULL, 0);
+	for (CFIndex i = 0; i < CFArrayGetCount(items); i++) {
+		CFStringRef name = CFDictionaryGetValue(CFArrayGetValueAtIndex(items, i), kSecAttrAccount);
+		if (name == NULL) continue;
+		CFStringAppend(names, name);
+		CFStringAppend(names, CFSTR("\n"));
+	}
+	CFRelease(items);
+	*out = names;
+	return errSecSuccess;
+}
+
 static OSStatus xum_delete(const char *account) {
 	CFMutableDictionaryRef q = xum_search(account);
 	OSStatus status = SecItemDelete(q);
@@ -104,7 +126,9 @@ import "C"
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strings"
 	"unsafe"
 )
 
@@ -151,6 +175,24 @@ func (keychainStore) Delete(id string) error {
 	account := C.CString(id)
 	defer C.free(unsafe.Pointer(account))
 	return keychainError(C.xum_delete(account))
+}
+
+func (keychainStore) List() ([]string, error) {
+	var names C.CFStringRef
+	if err := keychainError(C.xum_list(&names)); err != nil {
+		if errors.Is(err, errNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer C.CFRelease(C.CFTypeRef(names))
+	size := C.CFStringGetMaximumSizeForEncoding(C.CFStringGetLength(names), C.kCFStringEncodingUTF8) + 1
+	buffer := (*C.char)(C.malloc(C.size_t(size)))
+	defer C.free(unsafe.Pointer(buffer))
+	if C.CFStringGetCString(names, buffer, size, C.kCFStringEncodingUTF8) == 0 {
+		return nil, errors.New("the keychain gave an unreadable name")
+	}
+	return strings.Fields(C.GoString(buffer)), nil
 }
 
 func keychainError(status C.OSStatus) error {

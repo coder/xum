@@ -71,8 +71,7 @@ import type { HeartbeatService } from "@/node/services/heartbeatService";
 import type { AgentStatusService } from "@/node/services/agentStatusService";
 import type { BashAiProxyService } from "@/node/services/bashAiProxy/bashAiProxyService";
 import { appCredentialBroker } from "@/node/services/credentialBroker/appCredentialBroker";
-import { CredentialSealer } from "@/node/services/credentialBroker/credentialSealer";
-import { sealProviderCredentials } from "@/node/services/credentialBroker/sealProviderCredentials";
+import { CredentialProtection } from "@/node/services/credentialBroker/credentialProtection";
 import type { XumToolBridgeService } from "@/node/services/xumToolBridge/xumToolBridgeService";
 import type {
   IdleCompactionService,
@@ -313,21 +312,7 @@ export class ServiceContainer {
   public readonly heartbeatService: HeartbeatService;
   public readonly agentStatusService: AgentStatusService;
   public readonly bashAiProxy: BashAiProxyService;
-  public readonly credentialSealer = new CredentialSealer(async () => {
-    const result = await sealProviderCredentials({
-      broker: appCredentialBroker,
-      store: this.providersConfigStore,
-      leases: this.fileLeaseManager,
-    });
-    if (result.status.state !== "protected") return result;
-    const mcp = await this.mcpOauthService.sealCredentials(appCredentialBroker);
-    const kept = mcp.kept.map(({ serverUrl, reason }) => ({
-      provider: serverUrl,
-      field: "MCP sign-in",
-      reason,
-    }));
-    return { ...result, sealed: result.sealed + mcp.sealed, kept: [...result.kept, ...kept] };
-  });
+  public readonly credentialProtection: CredentialProtection;
   public readonly workspaceCli: WorkspaceCliHost;
   public readonly xumToolBridge: XumToolBridgeService;
   // Shared between initializeCore() and runStartupHousekeeping() so the completion log still
@@ -454,6 +439,13 @@ export class ServiceContainer {
     this.heartbeatService = get(Heartbeat);
     this.agentStatusService = get(AgentStatus);
     this.bashAiProxy = get(BashAiProxy);
+    this.credentialProtection = new CredentialProtection({
+      broker: appCredentialBroker,
+      config: this.config,
+      store: this.providersConfigStore,
+      leases: this.fileLeaseManager,
+      mcpOauthService: this.mcpOauthService,
+    });
     this.xumToolBridge = get(XumToolBridge);
     this.workspaceCli = new WorkspaceCliHost(
       {
@@ -510,11 +502,11 @@ export class ServiceContainer {
     // After the coder migration, which rewrites the same file. The subscription covers a key that
     // the user enters later, and one that a hand edit or an older Xum puts in the file.
     {
-      name: "credentialSealer.run",
+      name: "credentialProtection.start",
       run: () => {
-        this.providerService.onConfigChanged(() => void this.credentialSealer.run());
-        this.mcpOauthService.onCredentialsSaved = () => void this.credentialSealer.run();
-        return this.credentialSealer.run();
+        this.providerService.onConfigChanged(() => void this.credentialProtection.protect());
+        this.mcpOauthService.onCredentialsSaved = () => void this.credentialProtection.protect();
+        return this.credentialProtection.start();
       },
       bestEffort: true,
     },
@@ -875,6 +867,7 @@ export class ServiceContainer {
       perfFlightRecorder: this.perfFlightRecorder,
       perfCaptures: this.perfCaptures,
       agentResourceLimits: this.agentResourceLimits,
+      credentialProtection: this.credentialProtection,
       agentSandbox: this.agentSandbox,
       perfReports: this.perfReports,
       sessionTapes: this.sessionTapes,

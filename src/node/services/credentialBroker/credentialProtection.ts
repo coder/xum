@@ -1,0 +1,134 @@
+import type { CredentialStatus } from "@/common/orpc/schemas/credentials";
+import type { BaseProviderConfig } from "@/common/config/schemas/providersConfig";
+import type { Result } from "@/common/types/result";
+import { Err, Ok } from "@/common/types/result";
+import { getErrorMessage } from "@/common/utils/errors";
+import type { Config } from "@/node/config";
+import {
+  isCredentialPlaceholder,
+  listSecretSlots,
+  withSecretAt,
+} from "@/node/config/credentialRefs";
+import type { FileLeaseManager } from "@/node/config/fileLeaseManager";
+import type { ProvidersConfigStore } from "@/node/config/providersConfigStore";
+import { log } from "@/node/services/log";
+import type { McpOauthService } from "@/node/services/mcpOauthService";
+import type { CredentialBroker } from "./credentialBroker";
+import { CredentialSealer } from "./credentialSealer";
+import { findLeftoverCredentialFiles } from "./leftoverCredentialFiles";
+import { sealProviderCredentials, type SealResult } from "./sealProviderCredentials";
+
+interface CredentialProtectionDeps {
+  broker: CredentialBroker;
+  config: Pick<Config, "rootDir" | "loadConfigOrDefault" | "updateCredentialStorage">;
+  store: ProvidersConfigStore;
+  leases: FileLeaseManager;
+  mcpOauthService: Pick<McpOauthService, "sealCredentials" | "mapSecrets">;
+}
+
+/** Keeps the credentials of this Xum home in the broker, or in the files when the user says so. */
+export class CredentialProtection {
+  private readonly sealer = new CredentialSealer(() => this.seal());
+
+  constructor(private readonly deps: CredentialProtectionDeps) {}
+
+  /** Moves new credentials into the broker. Never rejects. */
+  protect(): Promise<void> {
+    return this.sealer.run();
+  }
+
+  /** The startup run, which also removes the credentials that nothing refers to any more. */
+  async start(): Promise<void> {
+    await this.protect();
+    if (this.sealer.last?.status.state !== "protected") return;
+    try {
+      await this.deps.broker.prune(await this.references());
+    } catch (error) {
+      log.warn("[credential-broker] could not remove unused credentials", {
+        error: getErrorMessage(error),
+      });
+    }
+  }
+
+  async status(): Promise<CredentialStatus> {
+    await this.protect();
+    const last = this.sealer.last;
+    return {
+      storage: this.keepsFiles() ? "file" : "keychain",
+      protection: last?.status ?? { state: "unprotected", reason: "the import failed" },
+      kept: last?.kept ?? [],
+      leftovers: await findLeftoverCredentialFiles(this.deps.config.rootDir),
+    };
+  }
+
+  async setStorage(storage: "keychain" | "file"): Promise<Result<CredentialStatus, string>> {
+    const before = this.keepsFiles();
+    try {
+      // First, so that no import moves a credential back while it is written to the file.
+      await this.deps.config.updateCredentialStorage(storage);
+      await this.protect();
+      if (storage === "file") await this.moveToFiles();
+      return Ok(await this.status());
+    } catch (error) {
+      await this.deps.config.updateCredentialStorage(before ? "file" : "keychain");
+      await this.protect();
+      return Err(getErrorMessage(error));
+    }
+  }
+
+  private keepsFiles(): boolean {
+    return this.deps.config.loadConfigOrDefault().credentialStorage === "file";
+  }
+
+  private async seal(): Promise<SealResult> {
+    if (this.keepsFiles()) {
+      return {
+        status: { state: "unprotected", reason: "the Keychain is turned off in Settings" },
+        sealed: 0,
+        kept: [],
+      };
+    }
+    const result = await sealProviderCredentials(this.deps);
+    if (result.status.state !== "protected") return result;
+    const mcp = await this.deps.mcpOauthService.sealCredentials(this.deps.broker);
+    const kept = mcp.kept.map(({ serverUrl, reason }) => ({
+      provider: serverUrl,
+      field: "MCP sign-in",
+      reason,
+    }));
+    return { ...result, sealed: result.sealed + mcp.sealed, kept: [...result.kept, ...kept] };
+  }
+
+  private async references(): Promise<string[]> {
+    const ids = Object.values(this.deps.store.loadProvidersConfig() ?? {}).flatMap((section) =>
+      listSecretSlots(section).map(({ value }) => value)
+    );
+    await this.deps.mcpOauthService.mapSecrets((value) => {
+      ids.push(value);
+      return value;
+    });
+    return [...new Set(ids.filter(isCredentialPlaceholder))];
+  }
+
+  /** The broker keeps its copies until they are unused for a while, so a failure loses nothing. */
+  private async moveToFiles(): Promise<void> {
+    const { broker, leases, store, mcpOauthService } = this.deps;
+    const ids = await this.references();
+    if (ids.length === 0) return;
+    const values = await broker.reveal(ids);
+    const plain = (value: string) => values[value] ?? value;
+    await leases.withCoderOauthRefreshLock(() =>
+      leases.withProvidersFileLock(() => {
+        const next: Record<string, BaseProviderConfig> = { ...store.loadProvidersConfig() };
+        for (const [provider, section] of Object.entries(next)) {
+          next[provider] = listSecretSlots(section).reduce<BaseProviderConfig>(
+            (rest, { path, value }) => withSecretAt(rest, path, plain(value)),
+            section
+          );
+        }
+        store.saveProvidersConfig(next);
+      })
+    );
+    await mcpOauthService.mapSecrets(plain);
+  }
+}

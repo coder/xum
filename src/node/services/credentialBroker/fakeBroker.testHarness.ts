@@ -15,6 +15,7 @@ export class FakeBroker {
   /** Runs before each admin request; an Error answer fails the request. */
   onAdmin: (route: string) => Error | void | Promise<void> = () => undefined;
   corrupt = false;
+  readonly pruned: unknown[] = [];
   private servers: Array<{ server: http.Server; dir: string; exit: () => void }> = [];
 
   readonly launch = async (): Promise<BrokerProcess> => {
@@ -60,13 +61,23 @@ export class FakeBroker {
       this.values.delete(path.basename(req.url ?? ""));
       return { status: 204 };
     }
-    const input = JSON.parse(text) as StoredCredential & { id: string };
+    const input = JSON.parse(text) as StoredCredential & { id: string; owner?: string };
+    if (req.url === "/v1/credentials/prune") {
+      this.pruned.push(input);
+      return { status: 200, body: { removed: 0 } };
+    }
+    if (req.url === "/v1/credentials/reveal") {
+      const { ids } = JSON.parse(text) as { ids: string[] };
+      const values = Object.fromEntries(ids.map((id) => [id, this.values.get(id)?.value]));
+      return { status: 200, body: { values } };
+    }
     if (req.url === "/v1/credentials/verify") {
       const match = !this.corrupt && this.values.get(input.id)?.value === input.value;
       return { status: 200, body: { match } };
     }
     const id = `xumcred_${(this.nextId++).toString(16).padStart(32, "0")}`;
-    this.values.set(id, input);
+    const { owner: _owner, ...stored } = input;
+    this.values.set(id, stored);
     return { status: 201, body: { id } };
   }
 }

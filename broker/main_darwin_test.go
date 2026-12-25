@@ -114,6 +114,9 @@ func TestKeychainRoundTripAcrossRestarts(t *testing.T) {
 	if env, _ := exec.Command("ps", "eww", "-o", "command=", "-p", strconv.Itoa(second.cmd.Process.Pid)).Output(); strings.Contains(string(env), "GODEBUG") {
 		t.Fatal("GODEBUG survived the restart")
 	}
+	if status, text := second.call("POST", "/v1/credentials/prune", nil, `{"owner":"","keep":[]}`); status != 200 || strings.TrimSpace(text) != `{"removed":0}` {
+		t.Fatalf("prune %d %s", status, text)
+	}
 	if status, _ := second.call("DELETE", "/v1/credentials/"+created.ID, nil, ""); status != 204 {
 		t.Fatalf("delete %d", status)
 	}
