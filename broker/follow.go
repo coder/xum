@@ -4,7 +4,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"regexp"
 	"slices"
 	"strings"
 )
@@ -14,8 +13,6 @@ import (
 // change what the server answers there.
 
 const maxNamedRoutes = 32
-
-var endpointEvent = regexp.MustCompile(`(?:^|\n)event: ?endpoint\r?\ndata: ?([^\r\n]+)[\r\n]`)
 
 func (b *Broker) routesNamed(id string) []string {
 	b.mu.Lock()
@@ -83,12 +80,36 @@ func (e *endpointReader) Read(p []byte) (int, error) {
 		return n, err
 	}
 	e.start = append(e.start, p[:n]...)
-	match := endpointEvent.FindSubmatch(e.start)
-	if match != nil {
-		e.found(string(match[1]))
+	data, ok := endpointIn(string(e.start))
+	if ok {
+		e.found(data)
 	}
-	if match != nil || len(e.start) > 16<<10 {
+	if ok || len(e.start) > 16<<10 {
 		e.start, e.found = nil, nil
 	}
 	return n, err
+}
+
+var lineEnds = strings.NewReplacer("\r\n", "\n", "\r", "\n")
+
+// endpointIn returns the data of the first complete endpoint event, as an SSE client reads it.
+func endpointIn(stream string) (string, bool) {
+	events := strings.Split(lineEnds.Replace(strings.TrimPrefix(stream, "\ufeff")), "\n\n")
+	// What follows the last empty line is not complete.
+	for _, event := range events[:len(events)-1] {
+		kind, data := "", []string{}
+		for line := range strings.SplitSeq(event, "\n") {
+			name, value, _ := strings.Cut(line, ":")
+			switch value = strings.TrimPrefix(value, " "); name {
+			case "event":
+				kind = value
+			case "data":
+				data = append(data, value)
+			}
+		}
+		if kind == "endpoint" && len(data) > 0 {
+			return strings.Join(data, "\n"), true
+		}
+	}
+	return "", false
 }
