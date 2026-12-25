@@ -15,7 +15,12 @@ import type { ProvidersConfig, ProvidersConfigStore } from "@/node/config/provid
 import { log } from "@/node/services/log";
 import { parseCoderOauthAuth } from "@/node/utils/coderOauthAuth";
 import { PROVIDER_ENV_VARS } from "@/node/utils/providerRequirements";
-import type { BrokerStatus, CredentialBroker } from "./credentialBroker";
+import {
+  KEY_HEADERS,
+  type BrokerStatus,
+  type CredentialBroker,
+  type CredentialUse,
+} from "./credentialBroker";
 
 export interface SealResult {
   status: BrokerStatus;
@@ -27,9 +32,8 @@ export interface SealResult {
 
 interface PlannedSecret {
   slot: SecretSlot;
-  origins: string[];
-  /** Field of an OAuth answer -> the path of the credential that takes it. */
-  grants?: Record<string, readonly string[]>;
+  /** The grants name paths here, not credentials: those exist only once they are stored. */
+  use: CredentialUse;
 }
 
 /** Secrets that move together or not at all: a key alone, or every token of a login. */
@@ -67,46 +71,45 @@ export function credentialOrigins(
   return [...new Set(origins)];
 }
 
-const LOGINS: Record<
-  string,
-  {
-    /** The servers that get the token at `path`. */
-    origins: (section: Record<string, unknown>, field: string) => string[];
-    grants: Record<string, Record<string, string>>;
+const RENEWS = { access_token: "access", refresh_token: "refresh" };
+
+function codexUse(_section: Record<string, unknown>, field: string): CredentialUse {
+  return field === "refresh"
+    ? { exchange: [CODEX_OAUTH_TOKEN_URL], grants: RENEWS }
+    : { origins: [new URL(CODEX_ENDPOINT).origin], headers: KEY_HEADERS };
+}
+
+function coderUse(section: Record<string, unknown>, field: string): CredentialUse {
+  // The deployment that issued the tokens, not the configured one: they are valid only there.
+  const issuer = parseCoderOauthAuth(section.coderOauth)?.deploymentUrl;
+  if (issuer === undefined || !URL.canParse(issuer)) return {};
+  if (field === "access" || field === "registrationAccessToken") {
+    return { origins: [new URL(issuer).origin], headers: KEY_HEADERS };
   }
-> = {
-  codexOauth: {
-    origins: (_section, field) => [
-      new URL(field === "refresh" ? CODEX_OAUTH_TOKEN_URL : CODEX_ENDPOINT).origin,
-    ],
-    grants: { refresh: { access_token: "access", refresh_token: "refresh" } },
-  },
-  coderOauth: {
-    // The deployment that issued the tokens, not the configured one: they are valid only there.
-    origins: (section) => {
-      const issuer = parseCoderOauthAuth(section.coderOauth)?.deploymentUrl;
-      return issuer !== undefined && URL.canParse(issuer) ? [new URL(issuer).origin] : [];
-    },
-    grants: { refresh: { access_token: "access", refresh_token: "refresh" } },
-  },
-};
+  const exchange = [`${issuer}/oauth2/tokens`, `${issuer}/oauth2/revoke`];
+  return field === "refresh" ? { exchange, grants: RENEWS } : { exchange };
+}
+
+/** The use of each field of a login. The grants name fields of the same login. */
+const LOGINS: Record<string, typeof codexUse> = { codexOauth: codexUse, coderOauth: coderUse };
+
+function useOf(provider: string, section: BaseProviderConfig, path: readonly string[]) {
+  const [root, field] = path;
+  if (Object.hasOwn(LOGINS, root)) return LOGINS[root](section, field);
+  const origins = credentialOrigins(provider, section);
+  // A custom header is stored whole and goes only into the header of that name.
+  return origins.length === 0
+    ? {}
+    : { origins, headers: root === "headers" ? [field] : KEY_HEADERS };
+}
 
 function planGroups(config: ProvidersConfig): PlannedGroup[] {
   return Object.entries(config).flatMap(([provider, section]) => {
     const groups = new Map<string, PlannedGroup>();
     for (const slot of listSecretSlots(section)) {
-      const [root, field] = slot.path;
-      const login = Object.hasOwn(LOGINS, root) ? LOGINS[root] : undefined;
-      const name = login ? root : slot.path.join(".");
+      const name = Object.hasOwn(LOGINS, slot.path[0]) ? slot.path[0] : slot.path.join(".");
       const group = groups.get(name) ?? { provider, field: name, secrets: [] };
-      const grants = Object.entries(login?.grants[field] ?? {});
-      group.secrets.push({
-        slot,
-        origins: login ? login.origins(section, field) : credentialOrigins(provider, section),
-        ...(grants.length > 0
-          ? { grants: Object.fromEntries(grants.map(([from, to]) => [from, [root, to]])) }
-          : {}),
-      });
+      group.secrets.push({ slot, use: useOf(provider, section, slot.path) });
       groups.set(name, group);
     }
     return [...groups.values()].filter((group) => group.secrets.some(({ slot }) => isPlain(slot)));
@@ -121,36 +124,32 @@ function isPlain({ value }: SecretSlot): boolean {
 /** Stores the secrets of a group in their order, so a grant names a credential that exists. */
 async function storeGroup(group: PlannedGroup, broker: CredentialBroker): Promise<MovedGroup> {
   const ids = new Map<string, string>();
-  const secrets: MovedGroup["secrets"] = [];
+  const moved: MovedGroup = { provider: group.provider, secrets: [] };
   try {
-    for (const { slot, origins, grants } of group.secrets) {
-      const key = slot.path.join(".");
-      if (!isPlain(slot)) {
-        ids.set(key, slot.value);
-        continue;
+    for (const { slot, use } of group.secrets) {
+      const field = slot.path[slot.path.length - 1];
+      let id = slot.value;
+      if (isPlain(slot)) {
+        if (!use.origins && !use.exchange) {
+          throw new Error("Xum does not know which server gets it");
+        }
+        const grants = Object.entries(use.grants ?? {}).map(([from, to]) => [
+          from,
+          to === field ? "self" : ids.get(to),
+        ]);
+        id = await broker.store({
+          value: slot.value,
+          label: `${group.provider} ${slot.path.join(".")}`,
+          ...use,
+          ...(use.grants ? { grants: Object.fromEntries(grants) as Record<string, string> } : {}),
+        });
+        moved.secrets.push({ slot, id });
       }
-      if (origins.length === 0) throw new Error("Xum does not know which server gets it");
-      const id = await broker.store({
-        value: slot.value,
-        label: `${group.provider} ${key}`,
-        origins,
-        ...(grants
-          ? {
-              grants: Object.fromEntries(
-                Object.entries(grants).map(([field, path]) => [
-                  field,
-                  ids.get(path.join(".")) ?? "self",
-                ])
-              ),
-            }
-          : {}),
-      });
-      ids.set(key, id);
-      secrets.push({ slot, id });
+      ids.set(field, id);
     }
-    return { provider: group.provider, secrets };
+    return moved;
   } catch (error) {
-    await removeUnused([{ provider: group.provider, secrets }], broker);
+    await removeUnused([moved], broker);
     throw error;
   }
 }
@@ -199,10 +198,20 @@ interface SealDeps {
  * A credential leaves the file only after the broker confirmed its copy; any failure keeps it.
  */
 export async function sealProviderCredentials(deps: SealDeps): Promise<SealResult> {
-  const { broker, store } = deps;
-  const status = await broker.status();
+  const status = await deps.broker.status();
   const result: SealResult = { status, sealed: 0, kept: [] };
   if (status.state !== "protected") return result;
+  const groups = planGroups(deps.store.loadProvidersConfig() ?? {});
+  if (groups.length === 0) return result;
+  const seal = () => sealGroups(result, deps);
+  // A Coder refresh saves its new tokens only while the file still holds the one it used.
+  return groups.some((group) => group.field === "coderOauth")
+    ? deps.leases.withCoderOauthRefreshLock(seal)
+    : seal();
+}
+
+async function sealGroups(result: SealResult, deps: SealDeps): Promise<SealResult> {
+  const { broker, store } = deps;
 
   const moved: MovedGroup[] = [];
   for (const group of planGroups(store.loadProvidersConfig() ?? {})) {

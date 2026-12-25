@@ -1,3 +1,9 @@
+import { credentialFetch } from "@/node/services/credentialBroker/brokeredInit";
+import type { CredentialBroker } from "@/node/services/credentialBroker/credentialBroker";
+import {
+  hasPlainMcpSecret,
+  sealMcpCredentials,
+} from "@/node/services/credentialBroker/sealMcpCredentials";
 import * as crypto from "crypto";
 import assert from "@/common/utils/assert";
 import { getOwn } from "@/common/utils/getOwn";
@@ -295,7 +301,7 @@ async function pluginFlowDiscoveryState(
 /** `fetch` whose requests also end when `signal` aborts. */
 function abortableFetch(signal: AbortSignal): FetchLike {
   return (url, init) =>
-    fetch(url, {
+    credentialFetch(url, {
       ...init,
       signal: init?.signal ? AbortSignal.any([init.signal, signal]) : signal,
     });
@@ -1266,6 +1272,8 @@ export class McpOauthService {
   private readonly documentServeWatchers = new Set<{ url: string; served: boolean }>();
   /** Renewals under way, by server URL and the bearer the server refused (renewGrant). */
   private readonly renewals = new Map<string, Promise<void>>();
+  /** Called after a save, which can leave new secrets in the store file. */
+  onCredentialsSaved: () => void = () => undefined;
   private readonly telemetryService?: TelemetryService;
   /** Sends the client document probe (probeClientDocument). */
   private readonly probeStatus: PinnedHttpsStatusProbe;
@@ -2580,6 +2588,8 @@ export class McpOauthService {
       const result = await auth(provider, {
         serverUrl: flow.serverUrlForDiscovery,
         authorizationCode: input.code,
+        // The exchange can present a client secret that the credential broker holds.
+        fetchFn: credentialFetch,
         // RFC 9207 mix-up defense: the SDK compares `iss` to the discovered
         // issuer and requires it when the issuer advertises support. Forward it
         // unmodified; null -> undefined because the SDK treats only undefined as absent.
@@ -2797,6 +2807,7 @@ export class McpOauthService {
     });
     rejectDroppedFlowSave(saved, input.flowGeneration);
     this.endInsufficientScopePrompt(saved, input);
+    if (saved) this.onCredentialsSaved();
   }
 
   /** A stale flow's write, or a refresh's back-stamp of a client another sign-in replaced. */
@@ -2942,6 +2953,44 @@ export class McpOauthService {
       await this.persistStoreBestEffortLocked(reset);
       return reset;
     }
+  }
+
+  /**
+   * Moves the secrets of the store into the credential broker. A sign-in moves as a whole, and one
+   * that is being renewed waits for the next save: the renewal looks for the grant it started from.
+   */
+  async sealCredentials(
+    broker: CredentialBroker
+  ): Promise<{ sealed: number; kept: Array<{ serverUrl: string; reason: string }> }> {
+    const kept: Array<{ serverUrl: string; reason: string }> = [];
+    const ids: string[] = [];
+    const renewing = (serverUrl: string) =>
+      [...this.renewals.keys()].some((key) => (JSON.parse(key) as unknown[])[0] === serverUrl);
+    await this.storeLock.withLock(this.storeFilePath, async () => {
+      const store = await this.ensureStoreLoadedLocked();
+      for (const [serverUrl, credentials] of Object.entries(store.entries)) {
+        if (!hasPlainMcpSecret(credentials) || renewing(serverUrl)) continue;
+        try {
+          const sealed = await sealMcpCredentials(credentials, broker);
+          if (renewing(serverUrl)) {
+            await Promise.allSettled(sealed.ids.map((id) => broker.remove(id)));
+            continue;
+          }
+          store.entries[serverUrl] = sealed.credentials;
+          ids.push(...sealed.ids);
+        } catch (error) {
+          kept.push({ serverUrl, reason: getErrorMessage(error) });
+        }
+      }
+      if (ids.length === 0) return;
+      try {
+        await this.persistStoreLocked(store);
+      } catch (error) {
+        await Promise.allSettled(ids.splice(0).map((id) => broker.remove(id)));
+        throw error;
+      }
+    });
+    return { sealed: ids.length, kept };
   }
 
   private async persistStoreBestEffortLocked(store: McpOauthStoreFile): Promise<void> {

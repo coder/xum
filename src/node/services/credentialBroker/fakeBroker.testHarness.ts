@@ -2,14 +2,9 @@ import * as fs from "node:fs/promises";
 import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { BrokerHello, BrokerProcess } from "./credentialBroker";
+import type { BrokerHello, BrokerProcess, CredentialUse } from "./credentialBroker";
 
-interface StoredCredential {
-  value: string;
-  label: string;
-  origins: string[];
-  grants?: Record<string, string>;
-}
+type StoredCredential = { value: string; label: string } & CredentialUse;
 
 /** The admin routes of `broker/`, and a forward route that reports the request instead of sending it. */
 export class FakeBroker {

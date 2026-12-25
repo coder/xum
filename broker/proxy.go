@@ -29,11 +29,17 @@ var placeholderPattern = regexp.MustCompile(`xumcred_[0-9a-f]{32}`)
 
 var errNotFound = errors.New("credential not found")
 
-// Record is one stored credential. Origins are the only servers its value may be sent to.
+// Record is one stored credential, with the only places in a request that its value may go to.
 type Record struct {
-	Value   string   `json:"value"`
-	Label   string   `json:"label"`
-	Origins []string `json:"origins"`
+	Value string `json:"value"`
+	Label string `json:"label"`
+	// Origins and Headers are the only servers and request headers that get the value.
+	Origins []string `json:"origins,omitempty"`
+	Headers []string `json:"headers,omitempty"`
+	// Exchange lists the exact OAuth endpoints that get the value in a request body or as a client
+	// password. Any other place in a request can come back to the caller: a model repeats its
+	// prompt, and an API quotes an unknown organization.
+	Exchange []string `json:"exchange,omitempty"`
 	// Grants names, for each secret field of an OAuth answer that this credential obtains, the
 	// credential that takes the new value. It is fixed when the credential is stored, so a caller
 	// cannot have a new token bound to a server of its choice.
@@ -146,7 +152,7 @@ func (b *Broker) forward(w http.ResponseWriter, r *http.Request) {
 	for _, name := range []string{headerToken, headerTarget, headerExchange} {
 		out.Header.Del(name)
 	}
-	sub := &substitution{store: b.store, origin: origin, records: map[string]Record{}}
+	sub := &substitution{store: b.store, origin: origin, endpoint: endpointOf(target), records: map[string]Record{}}
 	err = sub.header(out.Header)
 	if err == nil && exchange {
 		err = sub.body(out)
@@ -182,17 +188,9 @@ func (b *Broker) create(w http.ResponseWriter, r *http.Request) {
 		fail(w, &refusal{http.StatusBadRequest, "bad_value", "the credential value is empty or not a header value"})
 		return
 	}
-	if len(record.Origins) == 0 {
-		fail(w, &refusal{http.StatusBadRequest, "bad_origin", "a credential needs at least one origin"})
+	if err := record.normalize(); err != nil {
+		fail(w, err)
 		return
-	}
-	for i, raw := range record.Origins {
-		target, err := parseTarget(raw)
-		if err != nil {
-			fail(w, err)
-			return
-		}
-		record.Origins[i] = originOf(target)
 	}
 	id := "xumcred_" + randomHex(16)
 	for field, grantee := range record.Grants {
@@ -234,6 +232,30 @@ func (b *Broker) remove(w http.ResponseWriter, id string) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func (r *Record) normalize() error {
+	if len(r.Origins)+len(r.Exchange) == 0 || (len(r.Origins) == 0) != (len(r.Headers) == 0) {
+		return &refusal{http.StatusBadRequest, "bad_use", "a credential needs origins with headers, or an exchange endpoint"}
+	}
+	for i, raw := range r.Origins {
+		target, err := parseTarget(raw)
+		if err != nil {
+			return err
+		}
+		r.Origins[i] = originOf(target)
+	}
+	for i, raw := range r.Exchange {
+		target, err := parseTarget(raw)
+		if err != nil {
+			return err
+		}
+		r.Exchange[i] = endpointOf(target)
+	}
+	for i, name := range r.Headers {
+		r.Headers[i] = strings.ToLower(name)
+	}
+	return nil
+}
+
 func parseTarget(raw string) (*url.URL, error) {
 	target, err := url.Parse(raw)
 	if err != nil || target.Hostname() == "" || target.User != nil ||
@@ -251,6 +273,9 @@ func originOf(u *url.URL) string {
 	}
 	return u.Scheme + "://" + net.JoinHostPort(strings.ToLower(u.Hostname()), port)
 }
+
+// endpointOf keeps the path as it is sent, so an escaped or dotted spelling is another endpoint.
+func endpointOf(u *url.URL) string { return originOf(u) + u.EscapedPath() }
 
 func randomHex(n int) string {
 	buf := make([]byte, n)

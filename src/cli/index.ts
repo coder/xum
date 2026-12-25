@@ -24,6 +24,7 @@ process.umask(0o077);
  * process.defaultApp is true in dev mode and undefined in packaged apps.
  */
 import "@/node/compat/installLegacyMuxEnvironment";
+import { ignoreInspectorSignal } from "@/node/utils/ignoreInspectorSignal";
 import { Command } from "commander";
 import { VERSION } from "../version";
 import {
@@ -43,6 +44,8 @@ import { warnIfUnsupportedNode } from "./nodeVersion";
 
 import { cleanupObsoleteXumBinArtifacts } from "@/common/constants/paths";
 import { initializeXumHomeTransition } from "@/node/compat/xumTransition";
+
+ignoreInspectorSignal();
 
 void bootstrapCli();
 

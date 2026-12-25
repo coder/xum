@@ -7,7 +7,7 @@ import * as jsonc from "jsonc-parser";
 import { FileLeaseManager } from "@/node/config/fileLeaseManager";
 import { ProvidersConfigStore, type ProvidersConfig } from "@/node/config/providersConfigStore";
 import { resolveBrokerBinary } from "./appCredentialBroker";
-import { CredentialBroker } from "./credentialBroker";
+import { CredentialBroker, KEY_HEADERS } from "./credentialBroker";
 import { FakeBroker } from "./fakeBroker.testHarness";
 import { credentialOrigins, sealProviderCredentials } from "./sealProviderCredentials";
 
@@ -53,16 +53,23 @@ describe("sealProviderCredentials", () => {
     expect(result).toMatchObject({ sealed: 3, kept: [] });
     expect(await rawFile()).not.toMatch(/synthetic-/);
     expect([...fake.values.values()]).toEqual([
-      { value: KEY, label: "anthropic apiKey", origins: ["https://api.anthropic.com"] },
+      {
+        value: KEY,
+        label: "anthropic apiKey",
+        origins: ["https://api.anthropic.com"],
+        headers: KEY_HEADERS,
+      },
       {
         value: "synthetic-gateway-key",
         label: "gateway apiKey",
         origins: ["https://gateway.test:8443"],
+        headers: KEY_HEADERS,
       },
       {
         value: "synthetic-header",
         label: "gateway headers.X-Auth-Token",
         origins: ["https://gateway.test:8443"],
+        headers: ["X-Auth-Token"],
       },
     ]);
     const loaded = store.loadProvidersConfig() as Record<string, Record<string, unknown>>;
@@ -163,11 +170,12 @@ describe("sealProviderCredentials", () => {
     });
     expect(stored["SYNTH-a"].origins).toEqual(["https://chatgpt.com"]);
     expect(stored["SYNTH-r"]).toMatchObject({
-      origins: ["https://auth.openai.com"],
+      exchange: ["https://auth.openai.com/oauth/token"],
       grants: grantsOf(""),
     });
+    expect(stored["SYNTH-ca"].origins).toEqual(["https://coder.test"]);
     expect(stored["SYNTH-cr"]).toMatchObject({
-      origins: ["https://coder.test"],
+      exchange: ["https://coder.test/oauth2/tokens", "https://coder.test/oauth2/revoke"],
       grants: grantsOf("c"),
     });
   });

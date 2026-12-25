@@ -22,49 +22,83 @@ const (
 // The fields of OAuth answers that are secrets (RFC 6749, 7591 and 7592, OpenID Connect).
 var secretFields = []string{"access_token", "refresh_token", "id_token", "client_secret", "registration_access_token"}
 
-// substitution swaps placeholders for their values. Every placeholder must be bound to origin, so
-// changing a provider's base URL cannot send its key to another server.
+// substitution swaps placeholders for their values, only in the places that each credential is
+// bound to. A placeholder anywhere else refuses the request.
 type substitution struct {
-	store   Store
-	origin  string
-	records map[string]Record
-	used    []string
+	store    Store
+	origin   string
+	endpoint string
+	records  map[string]Record
+	used     []string
 }
 
-func (s *substitution) text(text string, escape func(string) string) (string, error) {
+func (s *substitution) load(id string) (Record, error) {
+	if record, ok := s.records[id]; ok {
+		return record, nil
+	}
+	record, err := s.store.Get(id)
+	if errors.Is(err, errNotFound) {
+		return record, &refusal{http.StatusConflict, "credential_missing", "the credential is not in the broker's store"}
+	}
+	if err != nil {
+		return record, unavailable(err)
+	}
+	s.used = append(s.used, id)
+	s.records[id] = record
+	return record, nil
+}
+
+// inHeader accepts a header that is one placeholder, alone or as a bearer token.
+func (s *substitution) inHeader(name, line string) (string, error) {
+	scheme, id := "", line
+	if len(line) > len("Bearer ") && strings.EqualFold(line[:len("Bearer ")], "Bearer ") {
+		scheme, id = line[:len("Bearer ")], line[len("Bearer "):]
+	}
+	if placeholderPattern.FindString(id) != id {
+		return "", wrongPlace("a credential", name)
+	}
+	record, err := s.load(id)
+	if err != nil {
+		return "", err
+	}
+	if !slices.Contains(record.Headers, strings.ToLower(name)) {
+		return "", wrongPlace(record.Label, name)
+	}
+	if !slices.Contains(record.Origins, s.origin) {
+		return "", &refusal{http.StatusForbidden, "origin_not_approved",
+			fmt.Sprintf("%s is not approved for %s; enter the key again to use it there", record.Label, s.origin)}
+	}
+	return scheme + record.Value, nil
+}
+
+func wrongPlace(label, place string) error {
+	return &refusal{http.StatusForbidden, "place_not_approved", fmt.Sprintf("%s is not approved for %s of this request", label, place)}
+}
+
+// inExchange swaps the placeholders in text that goes to an OAuth endpoint.
+func (s *substitution) inExchange(text string, escape func(string) string) (string, error) {
 	for _, id := range placeholderPattern.FindAllString(text, -1) {
-		if _, ok := s.records[id]; ok {
-			continue
-		}
-		record, err := s.store.Get(id)
-		if errors.Is(err, errNotFound) {
-			return "", &refusal{http.StatusConflict, "credential_missing", "the credential is not in the broker's store"}
-		}
+		record, err := s.load(id)
 		if err != nil {
-			return "", unavailable(err)
+			return "", err
 		}
-		s.used = append(s.used, id)
-		if !slices.Contains(record.Origins, s.origin) {
-			return "", &refusal{http.StatusForbidden, "origin_not_approved",
-				fmt.Sprintf("%s is not approved for %s; enter the key again to use it there", record.Label, s.origin)}
+		if !slices.Contains(record.Exchange, s.endpoint) {
+			return "", wrongPlace(record.Label, "the body or login")
 		}
-		s.records[id] = record
 	}
 	return placeholderPattern.ReplaceAllStringFunc(text, func(id string) string { return escape(s.records[id].Value) }), nil
 }
 
-func plain(value string) string { return value }
-
 func (s *substitution) header(header http.Header) error {
-	for _, lines := range header {
+	for name, lines := range header {
 		for i, line := range lines {
 			var err error
 			if login, ok := basicLogin(line); ok {
 				// HTTP Basic hides the placeholder of an OAuth client secret in base64.
-				login, err = s.text(login, url.QueryEscape)
+				login, err = s.inExchange(login, url.QueryEscape)
 				lines[i] = "Basic " + base64.StdEncoding.EncodeToString([]byte(login))
-			} else {
-				lines[i], err = s.text(line, plain)
+			} else if placeholderPattern.MatchString(line) {
+				lines[i], err = s.inHeader(name, line)
 			}
 			if err != nil {
 				return err
@@ -92,7 +126,7 @@ func (s *substitution) body(r *http.Request) error {
 	if strings.Contains(r.Header.Get("Content-Type"), "json") {
 		escape = jsonEscape
 	}
-	text, err := s.text(string(raw), escape)
+	text, err := s.inExchange(string(raw), escape)
 	if err != nil {
 		return err
 	}

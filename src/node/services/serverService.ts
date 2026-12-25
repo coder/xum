@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { resolveXumEnvironmentValue } from "@/common/compat/legacyMux";
 import { createOrpcServer, type OrpcServer, type OrpcServerOptions } from "@/node/orpc/server";
 import { ServerLockfile } from "./serverLockfile";
@@ -422,11 +423,16 @@ export class ServerService {
     // explicit env override for TLS-terminating proxies that rewrite forwarded proto.
     const allowHttpOrigin = options.allowHttpOrigin ?? resolveAllowHttpOriginEnvFlag();
 
+    // The file must not hold the user's own token, which outlives this run. Without authentication
+    // the token stays empty, which tells the readers so.
+    const lockToken = options.authToken.trim() === "" ? "" : randomBytes(32).toString("hex");
+
     const serverOptions: OrpcServerOptions = {
       host: bindHost,
       port: options.port ?? 0,
       context: options.context,
       authToken: options.authToken,
+      lockToken,
       router: options.router,
       desktopBridgeServer: options.context.desktopBridgeServer,
       serveStatic,
@@ -441,7 +447,7 @@ export class ServerService {
     // Discovery is a publication: never advertise an endpoint before winning root ownership.
     try {
       await options.context.workspaceCli?.attach(server.baseUrl);
-      await lockfile.acquire(server.baseUrl, options.authToken, {
+      await lockfile.acquire(server.baseUrl, lockToken, {
         bindHost,
         port: server.port,
         networkBaseUrls,

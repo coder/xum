@@ -84,7 +84,7 @@ func TestKeychainRoundTripAcrossRestarts(t *testing.T) {
 	if first.hello.Protocol != protocolVersion || first.hello.Isolated || first.hello.Reason == "" {
 		t.Fatalf("an ad-hoc build must not claim isolation: %+v", first.hello)
 	}
-	status, text := first.call("POST", "/v1/credentials", nil, `{"value":"`+secret+`","label":"k","origins":["`+up.URL+`"]}`)
+	status, text := first.call("POST", "/v1/credentials", nil, `{"value":"`+secret+`","label":"k","origins":["`+up.URL+`"],"headers":["x-api-key"]}`)
 	var created struct{ ID string }
 	if json.Unmarshal([]byte(text), &created); status != 201 {
 		t.Fatalf("create %d %s", status, text)

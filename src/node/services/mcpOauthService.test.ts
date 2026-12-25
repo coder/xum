@@ -1,4 +1,6 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { CredentialBroker } from "@/node/services/credentialBroker/credentialBroker";
+import { FakeBroker } from "@/node/services/credentialBroker/fakeBroker.testHarness";
+import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { createServer, Server, type ServerResponse } from "http";
 import * as fs from "fs/promises";
 import * as os from "os";
@@ -772,6 +774,101 @@ describe("McpOauthService OAuth flows", () => {
     await service.dispose();
     await fs.rm(xumHome, { recursive: true, force: true });
     await fs.rm(projectPath, { recursive: true, force: true });
+  });
+
+  describe("sealCredentials", () => {
+    const fake = new FakeBroker();
+    const broker = new CredentialBroker(fake.launch);
+    const storeFile = () => fs.readFile(path.join(xumHome, "mcp-oauth.json"), "utf-8");
+    const entry = (serverUrl: string, binding: object = {}) => ({
+      serverUrl,
+      updatedAtMs: 1,
+      clientInformation: { client_id: "client", client_secret: "SYNTH-secret", ...binding },
+      tokens: {
+        access_token: "SYNTH-access",
+        refresh_token: "SYNTH-refresh",
+        id_token: "SYNTH-id",
+        token_type: "Bearer",
+        ...binding,
+      },
+    });
+    const writeStore = (...entries: Array<ReturnType<typeof entry>>) =>
+      fs.writeFile(
+        path.join(xumHome, "mcp-oauth.json"),
+        JSON.stringify({
+          version: 2,
+          entries: Object.fromEntries(entries.map((value) => [value.serverUrl, value])),
+        })
+      );
+    const binding = {
+      authorization_server: "https://auth.test",
+      token_endpoint: "https://auth.test/token",
+    };
+
+    afterAll(async () => {
+      broker.dispose();
+      await fake.crash();
+    });
+    beforeEach(() => fake.values.clear());
+
+    test("moves a sign-in as a whole and binds each secret to its place", async () => {
+      await writeStore(entry("https://mcp.test/mcp", binding));
+      expect(await service.sealCredentials(broker)).toEqual({ sealed: 3, kept: [] });
+      expect(await storeFile()).not.toContain("SYNTH");
+      const stored = [...fake.values].map(([id, { value, label: _label, ...use }]) => ({
+        id,
+        value,
+        use,
+      }));
+      expect(stored.map(({ value, use }) => ({ value, use }))).toEqual([
+        {
+          value: "SYNTH-access",
+          use: { origins: ["https://mcp.test"], headers: ["authorization"] },
+        },
+        {
+          value: "SYNTH-refresh",
+          use: {
+            exchange: ["https://auth.test/token"],
+            grants: { access_token: stored[0].id, refresh_token: "self" },
+          },
+        },
+        { value: "SYNTH-secret", use: { exchange: ["https://auth.test/token"] } },
+      ]);
+      expect(await service.getAuthStatus({ serverUrl: "https://mcp.test/mcp" })).toMatchObject({
+        isLoggedIn: true,
+        hasRefreshToken: true,
+      });
+      expect(await service.sealCredentials(broker)).toEqual({ sealed: 0, kept: [] });
+    });
+
+    test("keeps a sign-in whose token endpoint is unknown, and moves the others", async () => {
+      await writeStore(entry("https://old.test/mcp"), entry("https://mcp.test/mcp", binding));
+      expect(await service.sealCredentials(broker)).toMatchObject({
+        sealed: 3,
+        kept: [{ serverUrl: "https://old.test/mcp" }],
+      });
+      const { entries } = JSON.parse(await storeFile()) as { entries: Record<string, unknown> };
+      expect(entries["https://old.test/mcp"]).toEqual(entry("https://old.test/mcp"));
+      expect(fake.values.size).toBe(3);
+    });
+
+    test("leaves a sign-in that is being renewed until the renewal is saved", async () => {
+      await withRotatingAuthServer(async (server) => {
+        const tokens = { ...server.issue(), token_type: "Bearer" };
+        const stored = entry(server.serverUrl, { ...tokens, token_endpoint: undefined });
+        await writeStore({ ...stored, clientInformation: { client_id: "client" } as never });
+        const send = await connect(service, server.serverUrl);
+        server.expireAccessTokens();
+        const held = server.hold("/token");
+        const sent = send();
+        await held.arrived;
+        expect((await service.sealCredentials(broker)).sealed).toBe(0);
+        held.release();
+        await sent;
+        // The renewed pair is stored: the import did not make the renewal drop it.
+        expect(await storeFile()).toContain("rt-2");
+      });
+    });
   });
 
   test("API helpers default global scope and derive callback origins", async () => {

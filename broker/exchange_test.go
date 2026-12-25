@@ -23,8 +23,8 @@ func (f *fixture) store(body string) string {
 
 // login stores an access token for api and a refresh token for auth, as a sign-in does.
 func (f *fixture) login(api, auth string) (string, string) {
-	access := f.store(fmt.Sprintf(`{"value":"access-1","label":"a","origins":[%q]}`, api))
-	refresh := f.store(fmt.Sprintf(`{"value":"refresh+1","label":"r","origins":[%q],"grants":{"access_token":%q,"refresh_token":"self"}}`, auth, access))
+	access := f.store(fmt.Sprintf(`{"value":"access-1","label":"a","origins":[%q],"headers":["authorization"]}`, api))
+	refresh := f.store(fmt.Sprintf(`{"value":"refresh+1","label":"r","exchange":[%q],"grants":{"access_token":%q,"refresh_token":"self"}}`, auth, access))
 	return access, refresh
 }
 
@@ -41,7 +41,7 @@ func TestRefreshKeepsNewTokensInTheStore(t *testing.T) {
 	})
 	var bearer string
 	api := upstream(t, func(_ http.ResponseWriter, r *http.Request) { bearer = r.Header.Get("Authorization") })
-	access, refresh := f.login(api, auth)
+	access, refresh := f.login(api, auth+"/token")
 	for round := 2; round <= 3; round++ {
 		res, text := f.do("POST", "/v1/forward", "session", map[string]string{
 			headerTarget: auth + "/token", headerExchange: "1", "Content-Type": "application/x-www-form-urlencoded",
@@ -80,7 +80,7 @@ func TestExchangeFailureKeepsTheLogin(t *testing.T) {
 func TestBodyCountsOnlyInAnExchange(t *testing.T) {
 	f := newFixture(t)
 	other := upstream(t, func(http.ResponseWriter, *http.Request) { t.Error("the request reached another server") })
-	_, refresh := f.login("https://api.test", "https://auth.test")
+	_, refresh := f.login("https://api.test", "https://auth.test/token")
 	if res, _ := f.do("POST", "/v1/forward", "session", map[string]string{headerTarget: other, headerExchange: "1"}, "refresh_token="+refresh); res.StatusCode != 403 {
 		t.Fatalf("exchange with another server: %d", res.StatusCode)
 	}
@@ -94,7 +94,7 @@ func TestBasicLoginAndJSONBody(t *testing.T) {
 		raw, _ := io.ReadAll(r.Body)
 		body = string(raw)
 	})
-	id := f.store(fmt.Sprintf(`{"value":"s:\"%%","label":"c","origins":[%q]}`, auth))
+	id := f.store(fmt.Sprintf(`{"value":"s:\"%%","label":"c","exchange":[%q]}`, auth))
 	f.do("POST", "/v1/forward", "session", map[string]string{
 		headerTarget: auth, headerExchange: "1", "Content-Type": "application/json",
 		"Authorization": "Basic " + base64.StdEncoding.EncodeToString([]byte("client:"+id)),
@@ -107,7 +107,7 @@ func TestBasicLoginAndJSONBody(t *testing.T) {
 func TestGrantMustNameAStoredCredential(t *testing.T) {
 	f := newFixture(t)
 	if res, _ := f.do("POST", "/v1/credentials", "session", nil,
-		`{"value":"v","label":"l","origins":["https://a.test"],"grants":{"access_token":"xumcred_`+strings.Repeat("0", 32)+`"}}`); res.StatusCode != 400 {
+		`{"value":"v","label":"l","exchange":["https://a.test/token"],"grants":{"access_token":"xumcred_`+strings.Repeat("0", 32)+`"}}`); res.StatusCode != 400 {
 		t.Fatalf("status %d", res.StatusCode)
 	}
 }
@@ -115,7 +115,7 @@ func TestGrantMustNameAStoredCredential(t *testing.T) {
 func TestSignInWithStoredClientSecretReturnsTheTokens(t *testing.T) {
 	f := newFixture(t)
 	auth := upstream(t, func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, `{"access_token":"new"}`) })
-	id := f.store(fmt.Sprintf(`{"value":"s","label":"c","origins":[%q]}`, auth))
+	id := f.store(fmt.Sprintf(`{"value":"s","label":"c","exchange":[%q]}`, auth))
 	if _, text := f.do("POST", "/v1/forward", "session", map[string]string{headerTarget: auth, headerExchange: "1"}, "client_secret="+id); text != `{"access_token":"new"}` {
 		t.Fatalf("answer %s", text)
 	}

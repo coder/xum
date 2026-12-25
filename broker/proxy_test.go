@@ -76,7 +76,7 @@ func (f *fixture) do(method, path, token string, header map[string]string, body 
 func (f *fixture) create(origin string) string {
 	f.t.Helper()
 	res, text := f.do("POST", "/v1/credentials", "session", nil,
-		fmt.Sprintf(`{"value":%q,"label":"Anthropic key","origins":[%q]}`, secret, origin))
+		fmt.Sprintf(`{"value":%q,"label":"Anthropic key","origins":[%q],"headers":["X-Api-Key","authorization"]}`, secret, origin))
 	var out struct{ ID string }
 	if json.Unmarshal([]byte(text), &out); res.StatusCode != 201 || out.ID == "" {
 		f.t.Fatalf("create: %d %s", res.StatusCode, text)

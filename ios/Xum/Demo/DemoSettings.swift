@@ -57,8 +57,11 @@ extension DemoServer {
 
         case "secrets/get":
             // The server never returns a stored value (withoutSecretValues in secrets.ts).
-            let stored = SecretSettings.parse(.array(state.secrets[body?["projectPath"]?.string ?? ""] ?? []))
-            return .ok(.array(SecretSettings.afterSave(stored).map(\.json)))
+            return .ok(.array((state.secrets[body?["projectPath"]?.string ?? ""] ?? []).map { row in
+                guard case var .object(secret) = row, let key = secret["key"]?.string, secret["value"]?.string != nil else { return row }
+                secret["value"] = .string("xum-saved-secret:" + key)
+                return .object(secret)
+            }))
         case "secrets/update":
             guard let secrets = body?["secrets"]?.array else { return .badRequest }
             state.secrets[body?["projectPath"]?.string ?? ""] = secrets

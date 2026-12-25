@@ -313,13 +313,21 @@ export class ServiceContainer {
   public readonly heartbeatService: HeartbeatService;
   public readonly agentStatusService: AgentStatusService;
   public readonly bashAiProxy: BashAiProxyService;
-  public readonly credentialSealer = new CredentialSealer(() =>
-    sealProviderCredentials({
+  public readonly credentialSealer = new CredentialSealer(async () => {
+    const result = await sealProviderCredentials({
       broker: appCredentialBroker,
       store: this.providersConfigStore,
       leases: this.fileLeaseManager,
-    })
-  );
+    });
+    if (result.status.state !== "protected") return result;
+    const mcp = await this.mcpOauthService.sealCredentials(appCredentialBroker);
+    const kept = mcp.kept.map(({ serverUrl, reason }) => ({
+      provider: serverUrl,
+      field: "MCP sign-in",
+      reason,
+    }));
+    return { ...result, sealed: result.sealed + mcp.sealed, kept: [...result.kept, ...kept] };
+  });
   public readonly workspaceCli: WorkspaceCliHost;
   public readonly xumToolBridge: XumToolBridgeService;
   // Shared between initializeCore() and runStartupHousekeeping() so the completion log still
@@ -505,6 +513,7 @@ export class ServiceContainer {
       name: "credentialSealer.run",
       run: () => {
         this.providerService.onConfigChanged(() => void this.credentialSealer.run());
+        this.mcpOauthService.onCredentialsSaved = () => void this.credentialSealer.run();
         return this.credentialSealer.run();
       },
       bestEffort: true,

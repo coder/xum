@@ -30,6 +30,20 @@ export interface BrokerProcess {
   stop: () => void;
 }
 
+/** The only places in a request that the broker puts a credential in (see Record in broker/proxy.go). */
+export interface CredentialUse {
+  /** Servers that get it, in one of `headers`, alone or as a bearer token. */
+  origins?: string[];
+  headers?: string[];
+  /** OAuth endpoints that get it in the body or as the client password. */
+  exchange?: string[];
+  /** Which credential takes each secret field of the answers of those endpoints. */
+  grants?: Record<string, string>;
+}
+
+/** The headers that carry a key in the APIs Xum calls. */
+export const KEY_HEADERS = ["authorization", "x-api-key", "x-goog-api-key", "api-key"];
+
 export type BrokerStatus =
   | { state: "protected" }
   /** Credentials stay in the config files, as before the broker. */
@@ -132,13 +146,7 @@ export class CredentialBroker {
   }
 
   /** Stores a value and returns its placeholder, after the broker confirmed the stored copy. */
-  async store(input: {
-    value: string;
-    label: string;
-    origins: string[];
-    /** For an OAuth credential: which credential takes each secret field of the answers. */
-    grants?: Record<string, string>;
-  }): Promise<string> {
+  async store(input: { value: string; label: string } & CredentialUse): Promise<string> {
     const { id } = z
       .object({ id: z.string().regex(CREDENTIAL_PLACEHOLDER) })
       .parse(await this.admin("POST", "/v1/credentials", input));

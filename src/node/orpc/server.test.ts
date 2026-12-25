@@ -7,6 +7,7 @@ import * as path from "path";
 import * as zlib from "zlib";
 import { WebSocket, WebSocketServer } from "ws";
 import { RPCLink as HTTPRPCLink } from "@orpc/client/fetch";
+import { RPCLink as WebSocketRPCLink } from "@orpc/client/websocket";
 import { createORPCClient } from "@orpc/client";
 import type { RouterClient } from "@orpc/server";
 import { BROWSER_BRIDGE_WS_PATH, createOrpcServer, DESKTOP_WS_PATH, ORPC_WS_PATH } from "./server";
@@ -1636,6 +1637,45 @@ describe("createOrpcServer", () => {
       expect(String(message)).toContain("Multi-project workspaces experiment is disabled");
     } finally {
       await server?.close();
+    }
+  });
+
+  test("accepts the server.lock token over HTTP and WebSocket, for this run only", async () => {
+    const server = await createOrpcServer({
+      host: "127.0.0.1",
+      port: 0,
+      context: orpcContextFromDoubles({
+        serverAuthService: { validateSessionToken: () => Promise.resolve(null) },
+      }),
+      authToken: "user-token",
+      lockToken: "lock-token",
+    });
+    const overWebSocket = async (token: string) => {
+      const ws = new WebSocket(`${server.baseUrl.replace(/^http/, "ws")}/orpc/ws?token=${token}`);
+      try {
+        await waitForWebSocketOpen(ws);
+        const link = new WebSocketRPCLink({ connect: () => ws as never });
+        return await createORPCClient<RouterClient<AppRouter>>(link).general.ping("ws");
+      } finally {
+        ws.close();
+      }
+    };
+    try {
+      for (const token of ["user-token", "lock-token"]) {
+        const client = createHttpClient(server.baseUrl, { Authorization: `Bearer ${token}` });
+        expect(await client.general.ping("http")).toBe("Pong: http");
+        expect(await overWebSocket(token)).toBe("Pong: ws");
+      }
+      const earlier = createHttpClient(server.baseUrl, {
+        Authorization: "Bearer earlier-lock-token",
+      });
+      const refused = await earlier.general.ping("http").then(
+        () => null,
+        (error: unknown) => error
+      );
+      expect(refused).toMatchObject({ code: "UNAUTHORIZED" });
+    } finally {
+      await server.close();
     }
   });
 
