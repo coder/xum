@@ -22,6 +22,7 @@ import { sealProviderCredentials, type SealResult } from "./sealProviderCredenti
 const PLATFORMS: Partial<Record<NodeJS.Platform, CredentialStatus["platform"]>> = {
   darwin: "macos",
   linux: "linux",
+  win32: "windows",
 };
 
 interface CredentialProtectionDeps {

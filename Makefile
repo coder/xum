@@ -502,13 +502,20 @@ build-renderer: node_modules/.installed src/version.ts ## Build renderer process
 # The helper is optional: without Go, Xum keeps credentials in its config files. The CI jobs that
 # ship Xum set REQUIRE_CREDENTIAL_BROKER=1. GOTOOLCHAIN=local, so no build downloads another Go.
 # macOS builds need cgo for the keychain, so only a Mac makes those; the npm package, which Linux
-# builds, gets them signed (scripts/macos-signing/credential-broker-carrier.sh).
+# builds, gets them signed (scripts/macos-signing/credential-broker-carrier.sh). The job that
+# publishes it also builds the Windows helpers, with CREDENTIAL_BROKER_TARGETS.
+CREDENTIAL_BROKER_HOST := $(firstword $(subst _, ,$(shell uname -s)))
 CREDENTIAL_BROKER_TARGETS_Darwin := darwin/arm64/arm64 darwin/amd64/x64
 CREDENTIAL_BROKER_TARGETS_Linux := linux/amd64/x64 linux/arm64/arm64
+CREDENTIAL_BROKER_TARGETS_WINDOWS := windows/amd64/x64 windows/arm64/arm64
+CREDENTIAL_BROKER_TARGETS_MINGW64 := $(CREDENTIAL_BROKER_TARGETS_WINDOWS)
+CREDENTIAL_BROKER_TARGETS_MSYS := $(CREDENTIAL_BROKER_TARGETS_WINDOWS)
+CREDENTIAL_BROKER_TARGETS ?= $(CREDENTIAL_BROKER_TARGETS_$(CREDENTIAL_BROKER_HOST))
 build-credential-broker: ## Build the credential broker helper for this OS (needs Go)
-	@for target in $(CREDENTIAL_BROKER_TARGETS_$(shell uname -s)); do \
+	@for target in $(CREDENTIAL_BROKER_TARGETS); do \
 		os=$${target%%/*} arch=$${target##*/} goarch=$${target#*/}; goarch=$${goarch%/*}; \
 		file="$(CURDIR)/dist/native/xum-credential-broker-$$os-$$arch"; \
+		[ "$$os" != windows ] || file="$(CURDIR)/dist/native/xum-credential-broker-win32-$$arch.exe"; \
 		if mkdir -p dist/native && CGO_ENABLED=$$([ "$$os" = darwin ] && echo 1 || echo 0) GOTOOLCHAIN=local \
 			GOOS=$$os GOARCH=$$goarch go build -C broker -trimpath -ldflags "-s -w" -o "$$file" . && chmod 755 "$$file"; then continue; fi; \
 		[ "$${REQUIRE_CREDENTIAL_BROKER:-}" != 1 ] || exit 1; \

@@ -13,6 +13,8 @@ const PROTECTED_DETAIL: Record<CredentialStatus["platform"], string> = {
     "Provider keys and sign-ins are in the macOS Keychain. Agents and other programs you run cannot read them. When you turn this off, macOS asks you to confirm, and Xum writes them back to its config files. Do that before you go back to an older version of Xum.",
   linux:
     "Provider keys and sign-ins are in a store that only Xum's credential helper can read, not agents or other programs you run. To go back to an older version of Xum, first run “sudo /usr/local/libexec/xum-credential-broker allow-export”, then turn this off. Xum writes the keys back to its config files.",
+  windows:
+    "Provider keys and sign-ins are in a store that only Xum's credential service can read, not agents or other programs you run. To go back to an older version of Xum, first run “xum credentials allow-export”, then turn this off. Xum writes the keys back to its config files.",
   other: "Provider keys and sign-ins are in a protected store.",
 };
 

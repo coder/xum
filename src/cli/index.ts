@@ -201,7 +201,7 @@ function startCli(): void {
     }
     program
       .command("credentials")
-      .description("Protect the provider keys that Xum stores (Linux: one-time setup)");
+      .description("Protect the provider keys that Xum stores (Linux and Windows: one-time setup)");
     program.command("server").description("Start the HTTP/WebSocket ORPC server");
     program.command("acp").description("ACP stdio interface for editor integration");
     program.command("api").description("Interact with the xum API via a running server");

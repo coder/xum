@@ -190,7 +190,9 @@ jobs:
         run: bun scripts/generate-npm-shrinkwrap.ts
 
       - name: Build application
-        run: make build
+        run: |
+          make build
+          make build-credential-broker CREDENTIAL_BROKER_TARGETS="windows/amd64/x64 windows/arm64/arm64"
 
       - name: Download the signed credential broker
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1

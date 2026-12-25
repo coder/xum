@@ -3,7 +3,7 @@ import { ResultSchema } from "./result";
 
 export const CredentialStatusSchema = z.object({
   /** Where the backend runs: each system protects the store in its own way. */
-  platform: z.enum(["macos", "linux", "other"]),
+  platform: z.enum(["macos", "linux", "windows", "other"]),
   /** The setting: "file" keeps credentials in the config files, also where a protected store works. */
   storage: z.enum(["protected", "file"]),
   protection: z.discriminatedUnion("state", [

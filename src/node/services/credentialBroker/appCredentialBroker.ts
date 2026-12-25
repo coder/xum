@@ -6,7 +6,8 @@ import { log } from "@/node/services/log";
 import writeFileAtomic from "@/node/utils/writeFileAtomic";
 import { CredentialBroker, launchBroker } from "./credentialBroker";
 
-const FILE_NAME = `xum-credential-broker-${process.platform}-${process.arch}`;
+const EXTENSION = process.platform === "win32" ? ".exe" : "";
+const FILE_NAME = `xum-credential-broker-${process.platform}-${process.arch}${EXTENSION}`;
 /** Where `xum credentials setup` installs the helper on Linux (see broker/store_linux.go). */
 export const INSTALLED_BROKER = "/usr/local/libexec/xum-credential-broker";
 
@@ -44,9 +45,9 @@ async function shareBroker(shared: string, helper: Buffer): Promise<void> {
 }
 
 /**
- * On macOS, the desktop app and an npm `xum` share the Xum home, and so the references in it. An
- * install without a helper runs the copy that another one left there: the keychain knows the
- * program by its signature, not by its path.
+ * On macOS and Windows, the desktop app and an npm `xum` share the Xum home, and so the references
+ * in it. An install without a helper runs the copy that another one left there: the keychain knows
+ * the program by its signature, not by its path, and the service on Windows serves every program.
  */
 export async function resolveBrokerBinary(
   xumHome: string,

@@ -316,6 +316,7 @@ jobs:
       contents: write # Upload release assets
       id-token: write # GCP workload identity for code signing
     env:
+      REQUIRE_CREDENTIAL_BROKER: "1" # the app ships the helper
       RELEASE_TAG: ${{ inputs.release_tag }}
       VERSION_OVERRIDE: ${{ inputs.version_override }}
     steps:
@@ -326,6 +327,10 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: broker/go.mod
+          cache: false # one small dependency
       - uses: ./.github/actions/setup-xum
         with:
           electron-zip: "true"

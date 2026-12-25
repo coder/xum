@@ -1308,6 +1308,29 @@ jobs:
         working-directory: broker
         run: sudo env "PATH=$PATH" XUM_TEST_INSTALL=1 go test -count=1 -run TestInstalledHelper .
 
+  test-credential-broker-windows:
+    name: Test / Credential broker (Windows)
+    needs: [changes]
+    if: ${{ needs.changes.outputs.src == 'true' || needs.changes.outputs.config == 'true' }}
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: broker/go.mod
+          cache: false # one small dependency
+      # Installs the service on the runner and attacks it as the user whose keys it holds.
+      - name: Test the helper and its service
+        working-directory: broker
+        env:
+          XUM_TEST_INSTALL: "1"
+        run: go test -count=1 ./...
+
   build-credential-broker:
     name: Build / Credential broker (macOS)
     needs: [changes]
@@ -1422,11 +1445,17 @@ jobs:
     permissions:
       contents: read
       id-token: write # GCP workload identity for Windows code signing
+    env:
+      REQUIRE_CREDENTIAL_BROKER: "1" # the app ships the helper
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: broker/go.mod
+          cache: false # one small dependency
       # electron-builder unpacks the checked Electron zip instead of downloading it without retries.
       - uses: ./.github/actions/setup-xum
         with:
@@ -1542,6 +1571,7 @@ jobs:
       - sign-macos
       - package-macos
       - test-credential-broker-linux
+      - test-credential-broker-windows
       - build-credential-broker
       - sign-credential-broker
       - check-credential-broker

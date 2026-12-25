@@ -2,7 +2,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { setup } from "./credentials";
+import { allowExport, setup } from "./credentials";
 
 // Root installs without sudo, into the real folder.
 describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)("setup", () => {
@@ -55,6 +55,26 @@ describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)("setup
     await shipHelper({ isolated: true });
     await script("sudo", "exit 3");
     expect(await setup(paths, "linux")).toBe(3);
+  });
+
+  test("installs the service on Windows after the prompt for an administrator", async () => {
+    expect(await setup(paths, "win32")).toBe(1);
+    await shipHelper({ isolated: true });
+    await script("powershell.exe", `[ "$XUM_HELPER" = '${paths.shipped}' ]`);
+    expect(await setup(paths, "win32")).toBe(0);
+    await script("powershell.exe", "exit 1");
+    expect(await setup(paths, "win32")).toBe(1);
+    expect(String(errors.mock.lastCall)).toContain(paths.shipped);
+  });
+
+  test("allow-export runs the installed helper as an administrator, not the shipped one", async () => {
+    await script("sudo", `[ "$*" = "-- /usr/local/libexec/xum-credential-broker allow-export" ]`);
+    await script(
+      "powershell.exe",
+      `case "$XUM_HELPER$*" in *"Program Files"*xum-credential-broker.exe*allow-export*User.Value*) ;; *) exit 9 ;; esac`
+    );
+    expect(await allowExport("linux")).toBe(0);
+    expect(await allowExport("win32")).toBe(0);
   });
 
   test("installs nothing on other systems", async () => {

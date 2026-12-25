@@ -91,7 +91,10 @@ interface Session {
 
 /** Starts the helper. It ends when this process does, because its stdin closes. */
 export async function launchBroker(binary: string, args: string[]): Promise<BrokerProcess> {
-  const child = spawn(binary, args, { stdio: ["pipe", "pipe", "ignore"] });
+  const child = spawn(binary, args, {
+    stdio: ["pipe", "pipe", "ignore"],
+    windowsHide: true,
+  });
   const exited = new Promise<void>((resolve) => {
     child.once("exit", () => resolve());
     child.once("error", () => resolve());
