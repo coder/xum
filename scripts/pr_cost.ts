@@ -88,21 +88,21 @@ export function totalCost(spans: readonly Span[], costs: readonly WorkspaceCost[
   return costs.reduce((sum, row) => sum + row.cost, 0);
 }
 
-/** The running turn reaches the analytics events only when it ends; until then Xum keeps it here. */
-function runningTurnCost(workspaceId: string): WorkspaceCost[] {
-  const scratchDir = process.env.XUM_SCRATCH_DIR;
-  const dir = scratchDir && path.join(scratchDir, "..", "session-usage.in-flight");
-  if (!dir || !existsSync(dir)) return [];
-  return readdirSync(dir)
-    .filter((name) => name.endsWith(".json"))
-    .map((name) => {
-      const { usage } = JSON.parse(readFileSync(path.join(dir, name), "utf8")) as {
-        usage: Record<string, { cost_usd?: number } | undefined>;
-      };
-      const parts = ["input", "cached", "cacheCreate", "output", "reasoning"];
-      const cost = parts.reduce((sum, part) => sum + (usage[part]?.cost_usd ?? 0), 0);
-      return { workspace_id: workspaceId, cost };
-    });
+/**
+ * The running turn reaches the analytics events only when it ends; until then Xum keeps it here.
+ * In its first step nothing is recorded yet: that is $0 so far, not an unknown cost.
+ */
+export function runningTurnCost(workspaceId: string, sessionDir: string): WorkspaceCost {
+  const dir = path.join(sessionDir, "session-usage.in-flight");
+  const files = existsSync(dir) ? readdirSync(dir).filter((name) => name.endsWith(".json")) : [];
+  const parts = ["input", "cached", "cacheCreate", "output", "reasoning"];
+  const cost = files.reduce((total, name) => {
+    const { usage } = JSON.parse(readFileSync(path.join(dir, name), "utf8")) as {
+      usage: Record<string, { cost_usd?: number } | undefined>;
+    };
+    return parts.reduce((sum, part) => sum + (usage[part]?.cost_usd ?? 0), total);
+  }, 0);
+  return { workspace_id: workspaceId, cost };
 }
 
 function run(command: string, args: string[]): string {
@@ -130,7 +130,9 @@ function main(): void {
   const query = ["api", "analytics", "execute-raw-query", "--sql", buildCostSql(spans)];
   const { rows } = JSON.parse(run("xum", query)) as { rows: WorkspaceCost[] };
   const isOpen = spans.some((span) => span.workspaceId === workspaceId && span.endMs === nowMs);
-  const costs = isOpen ? [...rows, ...runningTurnCost(workspaceId)] : rows;
+  const scratchDir = process.env.XUM_SCRATCH_DIR;
+  const costs =
+    isOpen && scratchDir ? [...rows, runningTurnCost(workspaceId, path.dirname(scratchDir))] : rows;
   console.log(`costs=${totalCost(spans, costs).toFixed(2)}\nwork=${formatWork(spans)}`);
 }
 

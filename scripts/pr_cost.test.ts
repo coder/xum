@@ -2,7 +2,10 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { DuckDBInstance, type DuckDBConnection } from "@duckdb/node-api";
 import { CREATE_EVENTS_TABLE_SQL } from "@/common/analytics/schemaSql";
 import { executeRawQuery } from "@/node/services/analytics/queries";
-import { buildCostSql, formatWork, parseWork, totalCost } from "./pr_cost";
+import { TestTempDir } from "@/node/services/tools/testHelpers";
+import { mkdirSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { buildCostSql, formatWork, parseWork, runningTurnCost, totalCost } from "./pr_cost";
 
 const at = (time: string) => `2026-01-01T${time}:00Z`;
 const NOW_MS = Date.parse(at("20:00"));
@@ -19,16 +22,15 @@ async function longChat(): Promise<DuckDBConnection> {
     instance.closeSync();
   };
   await conn.run(CREATE_EVENTS_TABLE_SQL);
-  const events: [id: string, parent: string | null, start: string, min: number, usd: number][] =
-    [
-      ["chat", null, "08:00", 10, 1000], // earlier, unrelated work
-      ["chat", null, "10:00", 30, 1], // PR A
-      ["child", "chat", "10:05", 10, 2],
-      ["grandchild", "child", "10:06", 5, 4],
-      ["chat", null, "12:00", 30, 8], // PR B
-      ["chat", null, "14:00", 30, 16], // PR A again
-      ["other", null, "10:00", 30, 32], // another chat
-    ];
+  const events: [id: string, parent: string | null, start: string, min: number, usd: number][] = [
+    ["chat", null, "08:00", 10, 1000], // earlier, unrelated work
+    ["chat", null, "10:00", 30, 1], // PR A
+    ["child", "chat", "10:05", 10, 2],
+    ["grandchild", "child", "10:06", 5, 4],
+    ["chat", null, "12:00", 30, 8], // PR B
+    ["chat", null, "14:00", 30, 16], // PR A again
+    ["other", null, "10:00", 30, 32], // another chat
+  ];
   for (const [id, parent, start, minutes, usd] of events) {
     await conn.run(
       `INSERT INTO events (workspace_id, parent_workspace_id, timestamp, duration_ms, total_cost_usd)
@@ -74,6 +76,18 @@ describe("pr_cost", () => {
     const work = `${at("10:00")}..${at("10:30")},removed@${at("10:00")}`;
     const failure = await costOf(conn, work).catch((error: unknown) => error);
     expect(String(failure)).toContain("removed");
+  });
+
+  test("the running turn counts what it has recorded so far, nothing in its first step", () => {
+    using session = new TestTempDir("pr-cost");
+    const spans = parseWork("now", "chat", NOW_MS);
+    expect(totalCost(spans, [runningTurnCost("chat", session.path)])).toBe(0);
+
+    const dir = path.join(session.path, "session-usage.in-flight");
+    mkdirSync(dir);
+    const usage = { input: { cost_usd: 1 }, cached: {}, output: { cost_usd: 2 } };
+    writeFileSync(path.join(dir, "turn.json"), JSON.stringify({ usage }));
+    expect(totalCost(spans, [runningTurnCost("chat", session.path)])).toBe(3);
   });
 
   test("the printed work means the same spans in another chat", () => {
