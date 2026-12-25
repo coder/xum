@@ -498,7 +498,7 @@ build-renderer: node_modules/.installed src/version.ts ## Build renderer process
 	@# #6867: one service worker cache per build (needs the built index.html and the .br files).
 	@bun scripts/stamp-service-worker.ts dist
 
-.PHONY: build-credential-broker
+.PHONY: build-credential-broker test-credential-broker
 # The credential broker needs the keychain, so only macOS has it. Without Go a local build leaves
 # it out and Xum keeps credentials in its config files; a release build must have it.
 build-credential-broker: ## Build the credential broker helper (macOS, needs Go)
@@ -512,6 +512,9 @@ ifeq ($(shell uname -s),Darwin)
 			-o "$(CURDIR)/dist/native/xum-credential-broker-darwin-$${arch##*:}" . || exit 1; \
 	done
 endif
+
+test-credential-broker: ## Test the credential broker helper (needs Go; on macOS with a temporary keychain)
+	@cd broker && test -z "$$(gofmt -l .)" && go vet ./... && go test -race ./...
 
 build-static: ## Copy static assets to dist
 	@echo "Copying static assets..."

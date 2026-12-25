@@ -66,6 +66,7 @@ jobs:
           filters: |
             src:
               - 'src/**'
+              - 'broker/**'
               - 'tests/**'
               - 'vscode/**'
             backend:
@@ -1197,6 +1198,15 @@ jobs:
         with:
           electron-zip: "true"
           electron-zip-targets: darwin-${{ matrix.arch }}
+      # The credential broker helper (broker/) is part of the app.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: broker/go.mod
+          cache: false # it has no dependencies
+
+      - name: Test the credential broker
+        run: make test-credential-broker
+
       - name: Build the unsigned macOS app
         run: make "dist-mac-app-$ARCH"
       - name: Record checksum
