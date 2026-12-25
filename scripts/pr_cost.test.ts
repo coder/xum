@@ -5,7 +5,7 @@ import { executeRawQuery } from "@/node/services/analytics/queries";
 import { TestTempDir } from "@/node/services/tools/testHelpers";
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { buildCostSql, formatWork, parseWork, runningTurnCost, totalCost } from "./pr_cost";
+import { buildCostSql, formatWork, parseWork, readRunningTurns, totalCost } from "./pr_cost";
 
 const at = (time: string) => `2026-01-01T${time}:00Z`;
 const NOW_MS = Date.parse(at("20:00"));
@@ -42,9 +42,13 @@ async function longChat(): Promise<DuckDBConnection> {
 }
 
 /** Runs the query through the gate that `xum api analytics execute-raw-query` applies. */
-async function costOf(conn: DuckDBConnection, work: string): Promise<number> {
+async function costOf(
+  conn: DuckDBConnection,
+  work: string,
+  running: Parameters<typeof buildCostSql>[1] = []
+): Promise<number> {
   const spans = parseWork(work, "chat", NOW_MS);
-  const { rows } = await executeRawQuery(conn, buildCostSql(spans));
+  const { rows } = await executeRawQuery(conn, buildCostSql(spans, running));
   return totalCost(spans, rows as { workspace_id: string; cost: number }[]);
 }
 
@@ -78,16 +82,33 @@ describe("pr_cost", () => {
     expect(String(failure)).toContain("removed");
   });
 
-  test("the running turn counts what it has recorded so far, nothing in its first step", () => {
-    using session = new TestTempDir("pr-cost");
-    const spans = parseWork("now", "chat", NOW_MS);
-    expect(totalCost(spans, [runningTurnCost("chat", session.path)])).toBe(0);
+  test("counts running turns, also of a sub-agent that has not finished one yet", async () => {
+    const conn = await longChat();
+    using root = new TestTempDir("pr-cost");
+    const runs = (id: string, start: string, usd: number) => {
+      const dir = path.join(root.path, "sessions", id, "session-usage.in-flight");
+      mkdirSync(dir, { recursive: true });
+      const usage = { input: { cost_usd: usd }, output: { cost_usd: usd } };
+      const messageId = `assistant-${Date.parse(at(start))}-x`;
+      writeFileSync(path.join(dir, "turn.json"), JSON.stringify({ messageId, usage }));
+    };
+    const workspaces = [{ id: "chat" }, { id: "new-child", parentWorkspaceId: "chat" }];
+    writeFileSync(
+      path.join(root.path, "config.json"),
+      JSON.stringify({ projects: [["/project", { workspaces }]] })
+    );
+    mkdirSync(path.join(root.path, "sessions"));
+    const cost = (work: string) => costOf(conn, work, readRunningTurns(root.path, "chat", NOW_MS));
 
-    const dir = path.join(session.path, "session-usage.in-flight");
-    mkdirSync(dir);
-    const usage = { input: { cost_usd: 1 }, cached: {}, output: { cost_usd: 2 } };
-    writeFileSync(path.join(dir, "turn.json"), JSON.stringify({ usage }));
-    expect(totalCost(spans, [runningTurnCost("chat", session.path)])).toBe(3);
+    // The first step of this turn has recorded nothing yet.
+    expect(await cost("now")).toBe(0);
+    runs("chat", "19:00", 50);
+    runs("new-child", "19:10", 100);
+    runs("other", "19:10", 1000);
+    expect(await cost("now")).toBe(300);
+    expect(await cost(`${at("14:00")}..${at("14:30")},now`)).toBe(316);
+    // Work that was over before these turns started does not include them.
+    expect(await cost(`${at("10:00")}..${at("10:30")}`)).toBe(7);
   });
 
   test("the printed work means the same spans in another chat", () => {

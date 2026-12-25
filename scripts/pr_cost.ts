@@ -23,6 +23,14 @@ interface Span {
   endMs: number;
 }
 
+interface RunningTurn {
+  workspaceId: string;
+  parentId?: string;
+  startMs: number;
+  endMs: number;
+  cost: number;
+}
+
 interface WorkspaceCost {
   workspace_id: string;
   cost: number;
@@ -56,26 +64,38 @@ export function formatWork(spans: readonly Span[]): string {
     .join(",");
 }
 
-/** One row per workspace with finished turns in the spans. An event's timestamp is its start. */
-export function buildCostSql(spans: readonly Span[]): string {
+/**
+ * One row per workspace with turns in the spans: the finished ones from the analytics events,
+ * whose timestamp is their start, and the running ones, which have no event yet.
+ */
+export function buildCostSql(spans: readonly Span[], running: readonly RunningTurn[]): string {
   const values = spans.map((s) => `('${s.workspaceId}', ${s.startMs}, ${s.endMs})`).join(", ");
+  const id = (value: string | undefined) => (value === undefined ? "NULL" : `'${value}'`);
+  const unfinished = running.map(
+    (turn) =>
+      ` UNION ALL SELECT ${id(turn.workspaceId)}, ${id(turn.parentId)}, ${turn.startMs}, ${turn.endMs - turn.startMs}, ${turn.cost}`
+  );
   return `
     WITH RECURSIVE spans(root, start_ms, end_ms) AS (VALUES ${values}),
+    turns(workspace_id, parent_workspace_id, timestamp, duration_ms, total_cost_usd) AS (
+      SELECT workspace_id, parent_workspace_id, timestamp, duration_ms, total_cost_usd FROM events
+      ${unfinished.join("")}
+    ),
     tree(root, id) AS (
       SELECT root, root FROM spans
       UNION
-      SELECT tree.root, events.workspace_id
-      FROM events JOIN tree ON events.parent_workspace_id = tree.id
+      SELECT tree.root, turns.workspace_id
+      FROM turns JOIN tree ON turns.parent_workspace_id = tree.id
     )
-    SELECT events.workspace_id, sum(events.total_cost_usd) AS cost
-    FROM events
+    SELECT turns.workspace_id, sum(turns.total_cost_usd) AS cost
+    FROM turns
     WHERE EXISTS (
       SELECT 1 FROM tree JOIN spans ON spans.root = tree.root
-      WHERE tree.id = events.workspace_id
-        AND events.timestamp <= spans.end_ms
-        AND events.timestamp + coalesce(events.duration_ms, 0) >= spans.start_ms
+      WHERE tree.id = turns.workspace_id
+        AND turns.timestamp <= spans.end_ms
+        AND turns.timestamp + coalesce(turns.duration_ms, 0) >= spans.start_ms
     )
-    GROUP BY events.workspace_id`;
+    GROUP BY turns.workspace_id`;
 }
 
 export function totalCost(spans: readonly Span[], costs: readonly WorkspaceCost[]): number {
@@ -88,21 +108,58 @@ export function totalCost(spans: readonly Span[], costs: readonly WorkspaceCost[
   return costs.reduce((sum, row) => sum + row.cost, 0);
 }
 
-/**
- * The running turn reaches the analytics events only when it ends; until then Xum keeps it here.
- * In its first step nothing is recorded yet: that is $0 so far, not an unknown cost.
- */
-export function runningTurnCost(workspaceId: string, sessionDir: string): WorkspaceCost {
-  const dir = path.join(sessionDir, "session-usage.in-flight");
-  const files = existsSync(dir) ? readdirSync(dir).filter((name) => name.endsWith(".json")) : [];
+const WORKSPACE_ID = /^[\w-]+$/;
+
+/** The parent of each sub-agent: one that has not finished a turn yet is in no event. */
+function readParents(xumRoot: string): Map<string, string> {
+  const config = JSON.parse(readFileSync(path.join(xumRoot, "config.json"), "utf8")) as {
+    projects?: Array<[string, { workspaces?: Array<{ id?: string; parentWorkspaceId?: string }> }]>;
+  };
+  const workspaces = (config.projects ?? []).flatMap(([, project]) => project.workspaces ?? []);
+  return new Map(
+    workspaces.flatMap(({ id, parentWorkspaceId: parent }) =>
+      id && parent && WORKSPACE_ID.test(parent) ? [[id, parent] as const] : []
+    )
+  );
+}
+
+function readRunningTurn(filePath: string, nowMs: number): { startMs: number; cost: number } {
+  const { messageId, usage } = JSON.parse(readFileSync(filePath, "utf8")) as {
+    messageId?: string;
+    usage: Record<string, { cost_usd?: number } | undefined>;
+  };
   const parts = ["input", "cached", "cacheCreate", "output", "reasoning"];
-  const cost = files.reduce((total, name) => {
-    const { usage } = JSON.parse(readFileSync(path.join(dir, name), "utf8")) as {
-      usage: Record<string, { cost_usd?: number } | undefined>;
-    };
-    return parts.reduce((sum, part) => sum + (usage[part]?.cost_usd ?? 0), total);
-  }, 0);
-  return { workspace_id: workspaceId, cost };
+  const cost = parts.reduce((sum, part) => sum + (usage[part]?.cost_usd ?? 0), 0);
+  // The message ID holds the time the turn started.
+  const startMs = Number(/^assistant-(\d{13})-/.exec(messageId ?? "")?.[1] ?? nowMs);
+  return { startMs: Math.min(startMs, nowMs), cost };
+}
+
+/**
+ * The turns of all workspaces that run now. They reach the analytics events only when they end;
+ * until then Xum keeps what each finished step cost in the session directory.
+ */
+export function readRunningTurns(
+  xumRoot: string,
+  workspaceId: string,
+  nowMs: number
+): RunningTurn[] {
+  const parents = readParents(xumRoot);
+  const sessions = path.join(xumRoot, "sessions");
+  const recorded = readdirSync(sessions).flatMap((id) => {
+    const dir = path.join(sessions, id, "session-usage.in-flight");
+    if (!WORKSPACE_ID.test(id) || !existsSync(dir)) return [];
+    return readdirSync(dir)
+      .filter((name) => name.endsWith(".json"))
+      .map((name) => ({
+        workspaceId: id,
+        parentId: parents.get(id),
+        endMs: nowMs,
+        ...readRunningTurn(path.join(dir, name), nowMs),
+      }));
+  });
+  // This script runs in a turn, whose first step has recorded nothing yet: $0 so far, not unknown.
+  return [...recorded, { workspaceId, startMs: nowMs, endMs: nowMs, cost: 0 }];
 }
 
 function run(command: string, args: string[]): string {
@@ -127,12 +184,12 @@ function main(): void {
   if (!workspaceId) throw new Error("XUM_WORKSPACE_ID is not set");
   const nowMs = Date.now();
   const spans = parseWork(process.argv[2] ?? branchCreatedAt(), workspaceId, nowMs);
-  const query = ["api", "analytics", "execute-raw-query", "--sql", buildCostSql(spans)];
-  const { rows } = JSON.parse(run("xum", query)) as { rows: WorkspaceCost[] };
-  const isOpen = spans.some((span) => span.workspaceId === workspaceId && span.endMs === nowMs);
   const scratchDir = process.env.XUM_SCRATCH_DIR;
-  const costs =
-    isOpen && scratchDir ? [...rows, runningTurnCost(workspaceId, path.dirname(scratchDir))] : rows;
+  if (!scratchDir) throw new Error("XUM_SCRATCH_DIR is not set");
+  // <Xum root>/sessions/<workspace ID>/scratch
+  const running = readRunningTurns(path.resolve(scratchDir, "../../.."), workspaceId, nowMs);
+  const query = ["api", "analytics", "execute-raw-query", "--sql", buildCostSql(spans, running)];
+  const { rows: costs } = JSON.parse(run("xum", query)) as { rows: WorkspaceCost[] };
   console.log(`costs=${totalCost(spans, costs).toFixed(2)}\nwork=${formatWork(spans)}`);
 }
 
