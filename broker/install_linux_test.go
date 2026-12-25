@@ -80,15 +80,18 @@ func TestInstalledHelperKeepsKeysFromItsUser(t *testing.T) {
 		}
 	}
 
-	reveal := func() int {
-		status, _ := helper.call("POST", "/v1/credentials/reveal", nil, `{"ids":["`+created.ID+`"]}`)
+	export := func(route string) int {
+		status, _ := helper.call("POST", "/v1/credentials/"+route, nil, `{"ids":["`+created.ID+`"]}`)
 		return status
 	}
-	if status := reveal(); status != 403 {
-		t.Fatalf("export without an administrator: %d", status)
+	if allow, reveal := export("allow-reveal"), export("reveal"); allow != 403 || reveal != 403 {
+		t.Fatalf("export without an administrator: %d, %d", allow, reveal)
 	}
 	admin(installedPath, "allow-export")
-	if first, second := reveal(), reveal(); first != 200 || second != 403 {
-		t.Fatalf("export with an administrator: %d, a second one: %d", first, second)
+	if allow, reveal := export("allow-reveal"), export("reveal"); allow != 204 || reveal != 200 {
+		t.Fatalf("export with an administrator: %d, %d", allow, reveal)
+	}
+	if allow, reveal := export("allow-reveal"), export("reveal"); allow != 403 || reveal != 403 {
+		t.Fatalf("a second export: %d, %d", allow, reveal)
 	}
 }

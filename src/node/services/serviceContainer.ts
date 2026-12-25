@@ -444,6 +444,7 @@ export class ServiceContainer {
       config: this.config,
       store: this.providersConfigStore,
       leases: this.fileLeaseManager,
+      codexOauthService: this.codexOauthService,
       mcpOauthService: this.mcpOauthService,
     });
     this.xumToolBridge = get(XumToolBridge);

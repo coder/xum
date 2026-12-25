@@ -1272,6 +1272,8 @@ export class McpOauthService {
   private readonly documentServeWatchers = new Set<{ url: string; served: boolean }>();
   /** Renewals under way, by server URL and the bearer the server refused (renewGrant). */
   private readonly renewals = new Map<string, Promise<void>>();
+  /** Set while new renewals must wait (withoutRenewals). */
+  private renewalsPaused: Promise<void> | undefined;
   /** Called after a save, which can leave new secrets in the store file. */
   onCredentialsSaved: () => void = () => undefined;
   private readonly telemetryService?: TelemetryService;
@@ -2402,7 +2404,29 @@ export class McpOauthService {
     }
   }
 
+  /**
+   * Runs `fn`, which can replace stored secrets, while no renewal uses the old ones. It does not
+   * wait for one that is under way, because a server can take long to answer.
+   */
+  async withoutRenewals<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.renewals.size > 0) {
+      throw new Error("Xum is renewing an MCP sign-in. Try again in a moment");
+    }
+    const paused = fn();
+    const settled = paused.then(
+      () => undefined,
+      () => undefined
+    );
+    this.renewalsPaused = settled;
+    try {
+      return await paused;
+    } finally {
+      if (this.renewalsPaused === settled) this.renewalsPaused = undefined;
+    }
+  }
+
   private async renewGrantOnce(input: GrantRenewal): Promise<void> {
+    await this.renewalsPaused;
     const grant = await this.readMatchingTokens(input.serverUrl, input.oauth);
     // The refused bearer is no longer the stored one: a renewal that ended before this 401
     // arrived, a sign-in or a sign-out replaced it.

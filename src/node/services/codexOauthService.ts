@@ -562,6 +562,16 @@ export class CodexOauthService {
     this.deviceFlows.clear();
   }
 
+  /** Runs `fn`, which can replace the stored tokens, while no refresh uses the old ones. */
+  async withoutRefreshes<T>(fn: () => Promise<T>): Promise<T> {
+    await using _lock = await this.refreshMutex.acquire();
+    try {
+      return await fn();
+    } finally {
+      this.cachedAuth = null;
+    }
+  }
+
   private readStoredAuth(): CodexOauthAuth | null {
     if (this.cachedAuth) {
       return this.cachedAuth;

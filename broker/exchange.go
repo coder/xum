@@ -162,15 +162,22 @@ func (s *substitution) grants() map[string]string {
 // stored is a lost login.
 func (b *Broker) checkWritable(grants map[string]string) error {
 	for _, id := range grants {
-		record, err := b.store.Get(id)
-		if err == nil {
-			err = b.store.Put(id, record)
-		}
-		if err != nil {
+		if err := b.update(id, func(*Record) {}); err != nil {
 			return unavailable(err)
 		}
 	}
 	return nil
+}
+
+func (b *Broker) update(id string, change func(*Record)) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	record, err := b.store.Get(id)
+	if err != nil {
+		return err
+	}
+	change(&record)
+	return b.store.Put(id, record)
 }
 
 // keepGrants stores the new tokens of an answer in the credentials that hold the old ones, and
@@ -194,12 +201,7 @@ func (b *Broker) keepGrants(res *http.Response, grants map[string]string) error 
 				delete(answer, field)
 				continue
 			}
-			record, err := b.store.Get(id)
-			if err == nil {
-				record.Value = value
-				err = b.store.Put(id, record)
-			}
-			if err != nil {
+			if err := b.update(id, func(record *Record) { record.Value = value }); err != nil {
 				return unavailable(err)
 			}
 			answer[field], _ = json.Marshal(id)

@@ -178,7 +178,7 @@ async function removeUnused(groups: MovedGroup[], broker: CredentialBroker): Pro
 async function applyMoved(moved: MovedGroup[], deps: SealDeps): Promise<MovedGroup[]> {
   let applied: MovedGroup[] = [];
   await deps.leases.withProvidersFileLock(() => {
-    const next: Record<string, BaseProviderConfig> = { ...deps.store.loadProvidersConfig() };
+    const next: Record<string, BaseProviderConfig> = { ...deps.store.readProvidersConfig() };
     const matching = moved.filter(({ provider, secrets }) => {
       const now = listSecretSlots(next[provider]);
       return secrets.every(({ slot }) => now.some((entry) => isDeepStrictEqual(entry, slot)));
@@ -211,7 +211,7 @@ export async function sealProviderCredentials(deps: SealDeps): Promise<SealResul
   const status = await deps.broker.status();
   const result: SealResult = { status, sealed: 0, kept: [] };
   if (status.state !== "protected") return result;
-  const groups = planGroups(deps.store.loadProvidersConfig() ?? {});
+  const groups = planGroups(deps.store.readProvidersConfig() ?? {});
   if (groups.length === 0) return result;
   const seal = () => sealGroups(result, deps);
   // A Coder refresh saves its new tokens only while the file still holds the one it used.
@@ -224,7 +224,7 @@ async function sealGroups(result: SealResult, deps: SealDeps): Promise<SealResul
   const { broker, store } = deps;
 
   const moved: MovedGroup[] = [];
-  for (const group of planGroups(store.loadProvidersConfig() ?? {})) {
+  for (const group of planGroups(store.readProvidersConfig() ?? {})) {
     try {
       moved.push(await storeGroup(group, broker));
     } catch (error) {

@@ -170,9 +170,14 @@ export class CredentialBroker {
     await this.admin("DELETE", `/v1/credentials/${id}`);
   }
 
-  /** The values of `ids`, for going back to files. The helper asks the user on the Mac first. */
+  /** Asks the user, outside Xum, whether the values of `ids` can leave the broker. */
+  async allowReveal(ids: string[]): Promise<void> {
+    await this.admin("POST", "/v1/credentials/allow-reveal", { ids }, REVEAL_TIMEOUT_MS);
+  }
+
+  /** The values of `ids`, for going back to files. Works once, soon after allowReveal. */
   async reveal(ids: string[]): Promise<Record<string, string>> {
-    const answer = await this.admin("POST", "/v1/credentials/reveal", { ids }, REVEAL_TIMEOUT_MS);
+    const answer = await this.admin("POST", "/v1/credentials/reveal", { ids });
     return z.object({ values: z.record(z.string(), z.string()) }).parse(answer).values;
   }
 

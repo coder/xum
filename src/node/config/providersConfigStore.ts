@@ -53,6 +53,22 @@ export class ProvidersConfigStore {
   }
 
   /**
+   * loadProvidersConfig for a caller that gives up or overwrites what the file does not name: a
+   * file that is unreadable or damaged throws. Null means that there is no file.
+   */
+  readProvidersConfig(): ProvidersConfig | null {
+    if (!fs.existsSync(this.providersFile)) return null;
+    const errors: jsonc.ParseError[] = [];
+    const config: unknown = jsonc.parse(fs.readFileSync(this.providersFile, "utf-8"), errors, {
+      allowTrailingComma: true,
+    });
+    if (errors.length > 0 || typeof config !== "object" || config === null) {
+      throw new Error("providers.jsonc is not valid JSON");
+    }
+    return hydrateCredentialRefs(config as ProvidersConfig);
+  }
+
+  /**
    * Return a content fingerprint (sha256) of providers.jsonc, or null if
    * the file doesn't exist or can't be read. Used by callers to
    * distinguish between watcher events triggered by their own saves

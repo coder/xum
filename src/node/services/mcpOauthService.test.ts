@@ -1,6 +1,6 @@
 import { CredentialBroker } from "@/node/services/credentialBroker/credentialBroker";
 import { FakeBroker } from "@/node/services/credentialBroker/fakeBroker.testHarness";
-import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { createServer, Server, type ServerResponse } from "http";
 import * as fs from "fs/promises";
 import * as os from "os";
@@ -867,9 +867,35 @@ describe("McpOauthService OAuth flows", () => {
         const sent = send();
         await held.arrived;
         expect((await service.sealCredentials(broker)).sealed).toBe(0);
+        const replace = mock(() => Promise.resolve());
+        const refused = await service.withoutRenewals(replace).catch(String);
+        expect(refused).toContain("renewing an MCP sign-in");
+        expect(replace).not.toHaveBeenCalled();
         held.release();
         await sent;
         // The renewed pair is stored: the import did not make the renewal drop it.
+        expect(await storeFile()).toContain("rt-2");
+      });
+    });
+
+    test("a renewal waits while the stored secrets are replaced", async () => {
+      await withRotatingAuthServer(async (server) => {
+        const tokens = { ...server.issue(), token_type: "Bearer" };
+        const stored = entry(server.serverUrl, { ...tokens, token_endpoint: undefined });
+        await writeStore({ ...stored, clientInformation: { client_id: "client" } });
+        const send = await connect(service, server.serverUrl);
+        server.expireAccessTokens();
+        const refused = server.hold("/mcp");
+        let sent: Promise<unknown> | undefined;
+        await service.withoutRenewals(async () => {
+          sent = send();
+          await refused.arrived;
+          refused.release();
+          // Long enough for a renewal that does not wait to reach the server.
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          expect(server.tokenRequests).toHaveLength(0);
+        });
+        await sent;
         expect(await storeFile()).toContain("rt-2");
       });
     });

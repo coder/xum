@@ -14,6 +14,16 @@ let broker: CredentialBroker;
 let protection: CredentialProtection;
 /** The secrets of the MCP store. */
 let mcp: string[];
+/** How many login services hold back their refreshes now. */
+let holding = 0;
+async function paused<T>(run: () => Promise<T>): Promise<T> {
+  holding++;
+  try {
+    return await run();
+  } finally {
+    holding--;
+  }
+}
 
 beforeEach(async () => {
   root = await fs.mkdtemp(path.join(os.tmpdir(), "xum-protection-"));
@@ -26,7 +36,9 @@ beforeEach(async () => {
     config: stores.config,
     store: stores.providersConfigStore,
     leases: stores.fileLeaseManager,
+    codexOauthService: { withoutRefreshes: (run) => paused(run) },
     mcpOauthService: {
+      withoutRenewals: (run) => paused(run),
       sealCredentials: async () => {
         const next: string[] = [];
         for (const value of mcp) {
@@ -80,6 +92,33 @@ test("going back to files restores every credential and stays off until it is tu
     data: { storage: "protected", protection: { state: "protected" } },
   });
   expect(await providersFile()).not.toContain("SYNTH");
+});
+
+test("a token that is refreshed while the user confirms reaches the file", async () => {
+  await protection.start();
+  const held: Record<string, number> = {};
+  fake.onAdmin = (route) => {
+    held[route] = holding;
+    if (!route.endsWith("/allow-reveal")) return;
+    for (const stored of fake.values.values()) stored.value += "-refreshed";
+  };
+  expect(await protection.setStorage("file")).toMatchObject({ success: true });
+  expect(await providersFile()).toContain('"apiKey": "SYNTH-key-refreshed"');
+  expect(mcp).toEqual(["SYNTH-mcp-refreshed"]);
+  // Refreshes stop only for the moment that the values take to reach the files.
+  expect(held["POST /v1/credentials/allow-reveal"]).toBe(0);
+  expect(held["POST /v1/credentials/reveal"]).toBe(2);
+});
+
+test("a providers.jsonc that cannot be parsed is left alone, and so are its credentials", async () => {
+  await protection.start();
+  fake.pruned.length = 0;
+  const damaged = `${(await providersFile()).slice(0, -3)}, "openai": { "apiKey": "SYNTH-2" }`;
+  await fs.writeFile(path.join(root, "providers.jsonc"), damaged);
+  await protection.start();
+  expect(fake.pruned).toEqual([]);
+  expect(await protection.setStorage("file")).toMatchObject({ success: false });
+  expect(await providersFile()).toBe(damaged);
 });
 
 test("a refused confirmation changes nothing", async () => {

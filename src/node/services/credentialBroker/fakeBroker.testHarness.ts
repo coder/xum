@@ -15,6 +15,7 @@ export class FakeBroker {
   /** Runs before each admin request; an Error answer fails the request. */
   onAdmin: (route: string) => Error | void | Promise<void> = () => undefined;
   corrupt = false;
+  private allowed = false;
   readonly pruned: unknown[] = [];
   private servers: Array<{ server: http.Server; dir: string; exit: () => void }> = [];
 
@@ -66,8 +67,14 @@ export class FakeBroker {
       this.pruned.push(input);
       return { status: 200, body: { removed: 0 } };
     }
+    if (req.url === "/v1/credentials/allow-reveal") {
+      this.allowed = true;
+      return { status: 204 };
+    }
     if (req.url === "/v1/credentials/reveal") {
       const { ids } = JSON.parse(text) as { ids: string[] };
+      if (!this.allowed) return { status: 403, body: { error: { message: "not confirmed" } } };
+      this.allowed = false;
       const values = Object.fromEntries(ids.map((id) => [id, this.values.get(id)?.value]));
       return { status: 200, body: { values } };
     }

@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -45,8 +46,9 @@ type Record struct {
 	// cannot have a new token bound to a server of its choice.
 	Grants map[string]string `json:"grants,omitempty"`
 	// Owner is the Xum home that refers to the credential.
-	Owner   string    `json:"owner,omitempty"`
-	Created time.Time `json:"created"`
+	Owner string `json:"owner,omitempty"`
+	// UnusedSince is when a cleanup first found no reference to it.
+	UnusedSince time.Time `json:"unusedSince,omitzero"`
 }
 
 type Store interface {
@@ -70,8 +72,14 @@ type Broker struct {
 	audit *Audit
 	proxy *httputil.ReverseProxy
 	// Tests replace these.
-	confirm      func(reason string) bool
-	now, created func() time.Time
+	confirm func(reason string) bool
+	now     func() time.Time
+
+	// mu guards the changes of a stored record and the fields below.
+	mu sync.Mutex
+	// The credentials that the user allowed to leave, for one reveal.
+	allowed      []string
+	allowedUntil time.Time
 }
 
 func newTransport() *http.Transport {
@@ -93,7 +101,7 @@ func newTransport() *http.Transport {
 }
 
 func NewBroker(store Store, token string, audit *Audit, transport http.RoundTripper) *Broker {
-	b := &Broker{store: store, token: token, audit: audit, confirm: confirmUser, now: time.Now, created: time.Now}
+	b := &Broker{store: store, token: token, audit: audit, confirm: confirmUser, now: time.Now}
 	b.proxy = &httputil.ReverseProxy{
 		Transport:     transport,
 		FlushInterval: -1,
@@ -140,6 +148,8 @@ func (b *Broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		b.create(w, r)
 	case r.URL.Path == "/v1/credentials/verify" && r.Method == http.MethodPost:
 		b.verify(w, r)
+	case r.URL.Path == "/v1/credentials/allow-reveal" && r.Method == http.MethodPost:
+		b.allowReveal(w, r)
 	case r.URL.Path == "/v1/credentials/reveal" && r.Method == http.MethodPost:
 		b.reveal(w, r)
 	case r.URL.Path == "/v1/credentials/prune" && r.Method == http.MethodPost:
@@ -203,7 +213,6 @@ func (b *Broker) create(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	record.Created = b.created().UTC()
 	id := "xumcred_" + randomHex(16)
 	for field, grantee := range record.Grants {
 		if grantee == "self" {
