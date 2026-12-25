@@ -45,6 +45,7 @@ beforeEach(async () => {
   fake = new FakeBroker();
   // As the real helper does: the token replaces its reference on the way out.
   fake.onForward = async (req, text) => {
+    expect(req.headers["x-xum-broker-target"]).toBe(url);
     const headers = new Headers({
       "content-type": "application/json",
       accept: "application/json, text/event-stream",
@@ -53,7 +54,7 @@ beforeEach(async () => {
       "authorization",
       (req.headers.authorization ?? "").replace(REFERENCE, "real-token")
     );
-    const answer = await fetch(String(req.headers["x-xum-broker-target"]), {
+    const answer = await fetch(url, {
       method: req.method,
       headers,
       ...(text === "" ? {} : { body: text }),
