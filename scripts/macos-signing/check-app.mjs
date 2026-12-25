@@ -14,7 +14,7 @@
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { listMachO, runsWithoutEntitlements } from "./machO.mjs";
+import { CREDENTIAL_BROKER_IDENTIFIER, listMachO, runsWithoutEntitlements } from "./machO.mjs";
 
 // `xcrun stapler` exit code when Apple's ticket service gives no answer: no ticket yet, or a
 // failed request. Only this code goes away by waiting (see #6901).
@@ -79,6 +79,13 @@ for (const machO of machOs) {
   const flags = /^CodeDirectory .*\bflags=0x[0-9a-f]+\(([^)]*)\)/m.exec(info.output)?.[1] ?? "";
   if (!flags.split(",").includes("runtime")) {
     failures.push(`${machO.path}: no hardened runtime (flags: ${flags || "none"})`);
+  }
+
+  if (
+    runsWithoutEntitlements(machO) &&
+    !info.output.split("\n").includes(`Identifier=${CREDENTIAL_BROKER_IDENTIFIER}`)
+  ) {
+    failures.push(`${machO.path}: the identifier is not ${CREDENTIAL_BROKER_IDENTIFIER}`);
   }
 
   const shown = run("codesign", ["-d", "--entitlements", "-", "--xml", file]);

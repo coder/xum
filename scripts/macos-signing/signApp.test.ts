@@ -157,8 +157,12 @@ describe("sign-app.mjs", () => {
       "sign",
       "--code-signature-flags",
       `${helper}@[cpu_type=arm64]:runtime`,
+      "--binary-identifier",
+      `${helper}@[cpu_type=arm64]:com.coder.xum.credential-broker`,
       "--code-signature-flags",
       `${helper}@[cpu_type=x86_64]:runtime`,
+      "--binary-identifier",
+      `${helper}@[cpu_type=x86_64]:com.coder.xum.credential-broker`,
       app,
     ]);
   });

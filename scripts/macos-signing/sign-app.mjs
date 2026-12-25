@@ -16,7 +16,7 @@
 // A scope ends with an architecture, because rcodesign reads the last `@` of a scope as the
 // start of one, and the folders of scoped npm packages (`@img/...`) hold Mach-O files.
 import { spawnSync } from "node:child_process";
-import { listMachO, runsWithoutEntitlements } from "./machO.mjs";
+import { CREDENTIAL_BROKER_IDENTIFIER, listMachO, runsWithoutEntitlements } from "./machO.mjs";
 
 const CPU_TYPES = ["arm64", "x86_64"];
 
@@ -43,7 +43,9 @@ for (const machO of machOs) {
   for (const cpuType of CPU_TYPES) {
     const scope = `${machO.path}@[cpu_type=${cpuType}]`;
     scoped.push("--code-signature-flags", `${scope}:runtime`);
-    if (machO.executable && !runsWithoutEntitlements(machO)) {
+    if (runsWithoutEntitlements(machO)) {
+      scoped.push("--binary-identifier", `${scope}:${CREDENTIAL_BROKER_IDENTIFIER}`);
+    } else if (machO.executable) {
       scoped.push("--entitlements-xml-file", `${scope}:${entitlements}`);
     }
   }

@@ -58,6 +58,10 @@ export function runsWithoutEntitlements(machO) {
   return path.basename(machO.path).startsWith("xum-credential-broker-");
 }
 
+// The keychain gives an item to the signing identifier and team that stored it. The default is the
+// file name, which differs between the architectures, and a user can move to a Mac of the other one.
+export const CREDENTIAL_BROKER_IDENTIFIER = "com.coder.xum.credential-broker";
+
 // Every Mach-O under `root`, as `{ path, executable }` with `path` relative to `root`, in a
 // stable order. Symbolic links are skipped: a framework reaches each of its files a second time
 // through `Versions/Current`, and a signature belongs to the file, not to a link.
