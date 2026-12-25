@@ -4,15 +4,12 @@ package main
 
 import (
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
@@ -65,19 +62,11 @@ func useHTTPProxyForHTTPS() {
 }
 
 func run() error {
-	if handled, err := adminCommand(os.Args[1:]); handled {
+	if handled, err := platformCommand(os.Args[1:]); handled {
 		return err
 	}
-	if kept := cleanEnv(os.Environ()); len(kept) != len(os.Environ()) {
-		if slices.Contains(kept, cleanedMark) {
-			return errors.New("could not clean the environment")
-		}
-		self, err := os.Executable()
-		if err != nil {
-			return err
-		}
-		// The Go runtime reads GODEBUG before main, so only a new process image drops it.
-		return syscall.Exec(self, os.Args, append(kept, cleanedMark))
+	if err := dropCallerEnv(); err != nil {
+		return err
 	}
 	useHTTPProxyForHTTPS()
 	if err := disableCoreDumps(); err != nil {
@@ -93,11 +82,7 @@ func run() error {
 	}
 	var audit *Audit
 	if *auditPath != "" {
-		var file *os.File
-		err := asCaller(func() (err error) {
-			file, err = os.OpenFile(*auditPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-			return err
-		})
+		file, err := openAudit(*auditPath)
 		if err != nil {
 			return err
 		}
@@ -105,18 +90,8 @@ func run() error {
 		audit = &Audit{out: file}
 	}
 
-	// MkdirTemp creates the folder with mode 0700, so only the caller reaches the socket.
-	var dir, socket string
-	var listener net.Listener
-	err = asCaller(func() (err error) {
-		if dir, err = os.MkdirTemp("", "xum-broker-"); err != nil {
-			return err
-		}
-		socket = filepath.Join(dir, "s")
-		listener, err = net.Listen("unix", socket)
-		return err
-	})
-	defer asCaller(func() error { return os.RemoveAll(dir) })
+	listener, socket, cleanup, err := listenForCaller()
+	defer cleanup()
 	if err != nil {
 		return err
 	}

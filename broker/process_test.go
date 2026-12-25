@@ -41,8 +41,8 @@ func startCommand(t *testing.T, cmd *exec.Cmd) *process {
 	if err := json.Unmarshal(line, &p.hello); err != nil {
 		t.Fatalf("hello %q: %v", line, err)
 	}
-	p.client = &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "unix", p.hello.Socket)
+	p.client = &http.Client{Transport: &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+		return dialHelper(p.hello.Socket)
 	}}}
 	return p
 }

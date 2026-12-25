@@ -12,8 +12,8 @@ import (
 	"syscall"
 )
 
-// adminCommand runs the commands that need root. It returns false when args hold none.
-func adminCommand(args []string) (bool, error) {
+// platformCommand runs the commands that need root. It returns false when args hold none.
+func platformCommand(args []string) (bool, error) {
 	if len(args) == 0 {
 		return false, nil
 	}

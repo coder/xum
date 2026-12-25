@@ -1,8 +1,8 @@
-//go:build !linux
+//go:build !linux && !windows
 
 package main
 
-func adminCommand([]string) (bool, error) { return false, nil }
+func platformCommand([]string) (bool, error) { return false, nil }
 
 func asCaller(f func() error) error { return f() }
 
