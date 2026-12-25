@@ -1,0 +1,257 @@
+import { spawn } from "node:child_process";
+import * as net from "node:net";
+import * as readline from "node:readline";
+// Real undici under Bun too (the bare specifier is Bun's shim), so the tests run this code.
+import { Agent, request, type buildConnector, type Dispatcher } from "undici/index.js";
+import { z } from "zod";
+import { CREDENTIAL_PLACEHOLDER } from "@/node/config/credentialRefs";
+import { getErrorMessage } from "@/common/utils/errors";
+
+const PROTOCOL = 1;
+const HELLO_TIMEOUT_MS = 10_000;
+const ADMIN_TIMEOUT_MS = 10_000;
+const TOKEN_HEADER = "x-xum-broker-token";
+const TARGET_HEADER = "x-xum-broker-target";
+
+const HelloSchema = z.object({
+  protocol: z.literal(PROTOCOL),
+  socket: z.string().min(1),
+  token: z.string().min(1),
+  isolated: z.boolean(),
+  reason: z.string().optional(),
+});
+
+export type BrokerHello = z.infer<typeof HelloSchema>;
+
+export interface BrokerProcess {
+  hello: BrokerHello;
+  exited: Promise<void>;
+  stop: () => void;
+}
+
+export type BrokerStatus =
+  | { state: "protected" }
+  /** Credentials stay in the config files, as before the broker. */
+  | { state: "unprotected"; reason: string };
+
+// src/common/types/undici.d.ts narrows Agent's declared type to a stub (see pinnedHttpsFetch.ts).
+const SocketAgent = Agent as unknown as new (options: {
+  connect: buildConnector.connector;
+  bodyTimeout: number;
+  headersTimeout: number;
+}) => Dispatcher;
+
+function connectTo(socketPath: string): buildConnector.connector {
+  return (_options, callback) => {
+    const socket = net.connect(socketPath);
+    // undici sets the IP type of service where the runtime can, and a Unix socket refuses it.
+    Object.assign(socket, { setTypeOfService: undefined });
+    socket.once("connect", () => {
+      socket.off("error", fail);
+      callback(null, socket);
+    });
+    const fail = (error: Error) => callback(error, null);
+    socket.once("error", fail);
+  };
+}
+
+interface Session {
+  hello: BrokerHello;
+  agent: Dispatcher;
+  stop: () => void;
+}
+
+/** Starts the helper. It ends when this process does, because its stdin closes. */
+export async function launchBroker(binary: string, args: string[]): Promise<BrokerProcess> {
+  const child = spawn(binary, args, { stdio: ["pipe", "pipe", "ignore"] });
+  const exited = new Promise<void>((resolve) => {
+    child.once("exit", () => resolve());
+    child.once("error", () => resolve());
+  });
+  const stop = () => child.kill();
+  try {
+    const line = await new Promise<string>((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(new Error("the credential broker did not start in time")),
+        HELLO_TIMEOUT_MS
+      );
+      const settle = (done: () => void) => {
+        clearTimeout(timer);
+        done();
+      };
+      child.once("error", (error) => settle(() => reject(error)));
+      child.once("exit", (code) =>
+        settle(() => reject(new Error(`the credential broker exited with code ${code}`)))
+      );
+      readline
+        .createInterface({ input: child.stdout })
+        .once("line", (text) => settle(() => resolve(text)));
+    });
+    const hello = HelloSchema.parse(JSON.parse(line));
+    // `xum run` must be able to end while the helper still runs.
+    child.unref();
+    for (const pipe of [child.stdin, child.stdout]) (pipe as Partial<net.Socket>).unref?.();
+    return { hello, exited, stop };
+  } catch (error) {
+    stop();
+    throw error;
+  }
+}
+
+/**
+ * The Xum side of the credential broker (`broker/`): stores credentials in it, and routes requests
+ * that carry a placeholder through it. Xum never reads a stored value back.
+ */
+export class CredentialBroker {
+  private session: Promise<Session> | undefined;
+
+  /** `launch` is undefined where this build has no helper. */
+  constructor(private readonly launch: (() => Promise<BrokerProcess>) | undefined) {}
+
+  /** Never throws: a broker that cannot start leaves credentials where they are. */
+  async status(): Promise<BrokerStatus> {
+    try {
+      const { hello } = await this.connect();
+      return hello.isolated
+        ? { state: "protected" }
+        : { state: "unprotected", reason: hello.reason ?? "the broker is not isolated" };
+    } catch (error) {
+      return { state: "unprotected", reason: getErrorMessage(error) };
+    }
+  }
+
+  /** Stores a value and returns its placeholder, after the broker confirmed the stored copy. */
+  async store(input: { value: string; label: string; origins: string[] }): Promise<string> {
+    const { id } = z
+      .object({ id: z.string().regex(CREDENTIAL_PLACEHOLDER) })
+      .parse(await this.admin("POST", "/v1/credentials", input));
+    const { match } = z
+      .object({ match: z.boolean() })
+      .parse(await this.admin("POST", "/v1/credentials/verify", { id, value: input.value }));
+    if (!match) {
+      await this.remove(id);
+      throw new Error("the stored credential does not match");
+    }
+    return id;
+  }
+
+  async remove(id: string): Promise<void> {
+    await this.admin("DELETE", `/v1/credentials/${id}`);
+  }
+
+  /** Sends requests with a placeholder in a header through the broker, and the others as before. */
+  readonly interceptor: Dispatcher.DispatcherComposeInterceptor =
+    (dispatch) => (options, handler) => {
+      const headers = headerPairs(options.headers);
+      if (!headers.some(([, value]) => CREDENTIAL_PLACEHOLDER.test(value))) {
+        return dispatch(options, handler);
+      }
+      this.connect().then(
+        ({ hello, agent }) => {
+          const target = new URL(options.path, options.origin).href;
+          agent.dispatch(
+            {
+              ...options,
+              origin: "http://broker",
+              path: "/v1/forward",
+              headers: [
+                ...headers.filter(([name]) => name.toLowerCase() !== "host"),
+                [TOKEN_HEADER, hello.token],
+                [TARGET_HEADER, target],
+              ].flat(),
+            },
+            handler
+          );
+        },
+        (error: unknown) =>
+          handler.onResponseError?.(
+            // undici has no controller for a request that never started.
+            null as unknown as Dispatcher.DispatchController,
+            new Error(`Credential broker: ${getErrorMessage(error)}`)
+          )
+      );
+      return true;
+    };
+
+  dispose(): void {
+    const session = this.session;
+    this.session = undefined;
+    session?.then(
+      ({ agent, stop }) => {
+        stop();
+        void agent.destroy();
+      },
+      () => undefined
+    );
+  }
+
+  private connect(): Promise<Session> {
+    if (this.session) return this.session;
+    const { launch } = this;
+    const session = (async (): Promise<Session> => {
+      if (!launch) throw new Error("this build of Xum has no credential broker");
+      const { hello, exited, stop } = await launch();
+      const agent = new SocketAgent({
+        connect: connectTo(hello.socket),
+        // A model can pause for a long time; the caller cancels through its signal.
+        bodyTimeout: 0,
+        headersTimeout: 0,
+      });
+      // The next request starts a new helper.
+      void exited.then(() => {
+        if (this.session === session) this.session = undefined;
+      });
+      return { hello, agent, stop };
+    })();
+    this.session = session;
+    session.catch(() => {
+      if (this.session === session) this.session = undefined;
+    });
+    return session;
+  }
+
+  private async admin(
+    method: "POST" | "DELETE",
+    path: string,
+    body?: unknown
+  ): Promise<unknown> {
+    const { hello, agent } = await this.connect();
+    const response = await request(`http://broker${path}`, {
+      method,
+      dispatcher: agent,
+      headers: { [TOKEN_HEADER]: hello.token, "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(ADMIN_TIMEOUT_MS),
+    });
+    const text = await response.body.text();
+    if (response.statusCode >= 300) {
+      const parsed = z
+        .object({ error: z.object({ message: z.string() }) })
+        .safeParse(text === "" ? undefined : JSON.parse(text));
+      throw new Error(
+        parsed.success ? parsed.data.error.message : `broker status ${response.statusCode}`
+      );
+    }
+    return text === "" ? undefined : JSON.parse(text);
+  }
+}
+
+function headerPairs(headers: Dispatcher.DispatchOptions["headers"]): Array<[string, string]> {
+  if (headers == null) return [];
+  if (Array.isArray(headers)) {
+    const pairs: Array<[string, string]> = [];
+    for (let i = 0; i + 1 < headers.length; i += 2) {
+      pairs.push([String(headers[i]), String(headers[i + 1])]);
+    }
+    return pairs;
+  }
+  const entries =
+    Symbol.iterator in headers
+      ? [...(headers as Iterable<[string, string | string[] | undefined]>)]
+      : Object.entries(headers);
+  return entries.flatMap(([name, value]) =>
+    value === undefined
+      ? []
+      : (Array.isArray(value) ? value : [value]).map((v): [string, string] => [name, String(v)])
+  );
+}

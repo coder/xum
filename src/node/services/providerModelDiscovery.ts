@@ -1,4 +1,5 @@
 // Use the installed transport: Bun's built-in undici shim lacks dispatcher cleanup.
+import { appCredentialBroker } from "@/node/services/credentialBroker/appCredentialBroker";
 import { EnvHttpProxyAgent, request as httpRequest } from "undici/index.js";
 import { z } from "zod";
 import assert from "node:assert";
@@ -169,7 +170,7 @@ export async function discoverProviderModels(
         method: "GET",
         headers: Object.fromEntries(headers),
         signal: combined,
-        dispatcher: agent,
+        dispatcher: agent.compose(appCredentialBroker.interceptor),
       });
       if (request.conditional && page === 0 && [404, 405].includes(response.statusCode)) {
         // Fence like the success path: teardown can yield to edits or cancellation.

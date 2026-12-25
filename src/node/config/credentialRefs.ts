@@ -12,7 +12,7 @@ const WHOLE_PLACEHOLDER = /^xumcred_[0-9a-f]{32}$/;
 const CREDENTIAL_REFS_KEY = "credentialRefs";
 
 const SECRET_FIELDS = ["apiKey", "bearerToken"] as const;
-export const SECRET_HEADER_NAME = /(authorization|api[-_]?key|token|secret|password|cookie)/i;
+const SECRET_HEADER_NAME = /(authorization|api[-_]?key|token|secret|password|cookie)/i;
 
 type Section = Record<string, unknown>;
 
@@ -23,30 +23,29 @@ export interface SecretSlot {
   value: string;
 }
 
-export function isCredentialPlaceholder(value: unknown): value is string {
-  return typeof value === "string" && WHOLE_PLACEHOLDER.test(value);
+export function isCredentialPlaceholder(value: string): boolean {
+  return WHOLE_PLACEHOLDER.test(value);
 }
 
 function isRecord(value: unknown): value is Section {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function isPresent(value: unknown): value is string {
+  return typeof value === "string" && value.trim() !== "";
+}
+
 /** The secrets of a section, as plaintext or placeholder. Blank values are not secrets. */
 export function listSecretSlots(section: unknown): SecretSlot[] {
   if (!isRecord(section)) return [];
-  const slots: SecretSlot[] = [];
-  for (const field of SECRET_FIELDS) {
-    const value = section[field];
-    if (typeof value === "string" && value.trim() !== "") slots.push({ field, value });
-  }
-  if (isRecord(section.headers)) {
-    for (const [header, value] of Object.entries(section.headers)) {
-      if (typeof value === "string" && value.trim() !== "" && SECRET_HEADER_NAME.test(header)) {
-        slots.push({ field: "headers", header, value });
-      }
-    }
-  }
-  return slots;
+  const headers = Object.entries(isRecord(section.headers) ? section.headers : {});
+  const candidates: Array<Omit<SecretSlot, "value"> & { value: unknown }> = [
+    ...SECRET_FIELDS.map((field) => ({ field, value: section[field] })),
+    ...headers
+      .filter(([header]) => SECRET_HEADER_NAME.test(header))
+      .map(([header, value]) => ({ field: "headers", header, value })),
+  ];
+  return candidates.flatMap(({ value, ...slot }) => (isPresent(value) ? [{ ...slot, value }] : []));
 }
 
 /** A copy of `section` with `value` in the slot, or without the slot when `value` is undefined. */
@@ -65,19 +64,9 @@ export function withSecretSlot(
 }
 
 function readRefs(section: Section): SecretSlot[] {
-  const refs = section[CREDENTIAL_REFS_KEY];
-  if (!isRecord(refs)) return [];
-  const slots: SecretSlot[] = [];
-  for (const field of SECRET_FIELDS) {
-    const value = refs[field];
-    if (isCredentialPlaceholder(value)) slots.push({ field, value });
-  }
-  if (isRecord(refs.headers)) {
-    for (const [header, value] of Object.entries(refs.headers)) {
-      if (isCredentialPlaceholder(value)) slots.push({ field: "headers", header, value });
-    }
-  }
-  return slots;
+  return listSecretSlots(section[CREDENTIAL_REFS_KEY]).filter((slot) =>
+    isCredentialPlaceholder(slot.value)
+  );
 }
 
 function mapSections<T>(config: T, map: (section: Section) => Section): T {
