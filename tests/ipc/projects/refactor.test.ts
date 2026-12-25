@@ -1,3 +1,4 @@
+import { createConfigStores } from "@/node/config";
 import * as fs from "fs/promises";
 import * as path from "path";
 import * as os from "os";
@@ -86,10 +87,15 @@ describeIntegration("ProjectService IPC Handlers", () => {
     const updateResult = await client.projects.secrets.update({ projectPath, secrets });
     expect(updateResult.success).toBe(true);
 
-    // Get secrets
+    // The API names the secrets and never returns a saved value.
     const fetchedSecrets = await client.projects.secrets.get({ projectPath });
-    expect(fetchedSecrets).toHaveLength(2);
-    expect(fetchedSecrets).toEqual(expect.arrayContaining(secrets));
+    expect(fetchedSecrets.map(({ key }) => key)).toEqual(["API_KEY", "DB_URL"]);
+    expect(JSON.stringify(fetchedSecrets)).not.toContain("12345");
+
+    // What it returns keeps the saved values when a client sends it back.
+    await client.projects.secrets.update({ projectPath, secrets: fetchedSecrets });
+    const { secretsStore } = createConfigStores(env.config.rootDir);
+    expect(secretsStore.getProjectSecrets(projectPath)).toEqual(secrets);
 
     await cleanupTestEnvironment(env);
     await fs.rm(tempDir, { recursive: true, force: true });
