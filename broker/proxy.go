@@ -146,8 +146,6 @@ func (b *Broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		b.forward(w, r)
 	case r.URL.Path == "/v1/credentials" && r.Method == http.MethodPost:
 		b.create(w, r)
-	case r.URL.Path == "/v1/credentials/verify" && r.Method == http.MethodPost:
-		b.verify(w, r)
 	case r.URL.Path == "/v1/credentials/allow-reveal" && r.Method == http.MethodPost:
 		b.allowReveal(w, r)
 	case r.URL.Path == "/v1/credentials/reveal" && r.Method == http.MethodPost:
@@ -167,6 +165,10 @@ func (b *Broker) forward(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	if r.Method == http.MethodTrace {
+		fail(w, &refusal{http.StatusMethodNotAllowed, "trace_refused", "the answer to TRACE repeats the credential"})
+		return
+	}
 	origin := originOf(target)
 	exchange := r.Header.Get(headerExchange) != ""
 	out := r.Clone(r.Context())
@@ -174,9 +176,13 @@ func (b *Broker) forward(w http.ResponseWriter, r *http.Request) {
 		out.Header.Del(name)
 	}
 	sub := &substitution{store: b.store, origin: origin, endpoint: endpointOf(target), records: map[string]Record{}}
+	call := forwardCall{target: target}
 	err = sub.header(out.Header)
 	if err == nil && exchange {
 		err = sub.body(out)
+	}
+	if err == nil && exchange {
+		call.grants, err = sub.grants()
 	}
 	entry := AuditEntry{Credentials: sub.used, Origin: origin, Method: r.Method, Path: target.Path}
 	if err != nil {
@@ -185,13 +191,9 @@ func (b *Broker) forward(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	call := forwardCall{target: target}
-	if exchange {
-		call.grants = sub.grants()
-		if err := b.checkWritable(call.grants); err != nil {
-			fail(w, err)
-			return
-		}
+	if err := b.checkWritable(call.grants); err != nil {
+		fail(w, err)
+		return
 	}
 	recorder := &statusRecorder{ResponseWriter: w}
 	b.proxy.ServeHTTP(recorder, out.WithContext(context.WithValue(r.Context(), callKey{}, call)))
@@ -226,23 +228,14 @@ func (b *Broker) create(w http.ResponseWriter, r *http.Request) {
 		fail(w, &refusal{http.StatusServiceUnavailable, "store_unavailable", err.Error()})
 		return
 	}
+	// The caller deletes its own copy after this answer. No route compares a value for the caller:
+	// any program of the user could guess a weak one with it.
+	if stored, err := b.store.Get(id); err != nil || stored.Value != record.Value {
+		b.store.Delete(id)
+		fail(w, &refusal{http.StatusServiceUnavailable, "store_unavailable", "the stored credential does not match"})
+		return
+	}
 	writeJSON(w, http.StatusCreated, map[string]string{"id": id})
-}
-
-// verify lets a caller that still holds the value check the stored copy before it deletes its own.
-func (b *Broker) verify(w http.ResponseWriter, r *http.Request) {
-	var input struct{ ID, Value string }
-	if err := readJSON(w, r, &input); err != nil {
-		fail(w, err)
-		return
-	}
-	record, err := b.store.Get(input.ID)
-	if err != nil && !errors.Is(err, errNotFound) {
-		fail(w, &refusal{http.StatusServiceUnavailable, "store_unavailable", err.Error()})
-		return
-	}
-	match := err == nil && subtle.ConstantTimeCompare([]byte(record.Value), []byte(input.Value)) == 1
-	writeJSON(w, http.StatusOK, map[string]bool{"match": match})
 }
 
 func (b *Broker) remove(w http.ResponseWriter, id string) {

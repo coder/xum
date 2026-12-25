@@ -20,7 +20,6 @@ export class FakeBroker {
     text: string
   ): Promise<{ status: number; body?: unknown }> =>
     Promise.resolve({ status: 200, body: { method: req.method, headers: req.headers, text } });
-  corrupt = false;
   private allowed = false;
   readonly pruned: unknown[] = [];
   private servers: Array<{ server: http.Server; dir: string; exit: () => void }> = [];
@@ -68,7 +67,7 @@ export class FakeBroker {
       this.values.delete(path.basename(req.url ?? ""));
       return { status: 204 };
     }
-    const input = JSON.parse(text) as StoredCredential & { id: string; owner?: string };
+    const input = JSON.parse(text) as StoredCredential & { owner?: string };
     if (req.url === "/v1/credentials/prune") {
       this.pruned.push(input);
       return { status: 200, body: { removed: 0 } };
@@ -83,10 +82,6 @@ export class FakeBroker {
       this.allowed = false;
       const values = Object.fromEntries(ids.map((id) => [id, this.values.get(id)?.value]));
       return { status: 200, body: { values } };
-    }
-    if (req.url === "/v1/credentials/verify") {
-      const match = !this.corrupt && this.values.get(input.id)?.value === input.value;
-      return { status: 200, body: { match } };
     }
     const id = `xumcred_${(this.nextId++).toString(16).padStart(32, "0")}`;
     const { owner: _owner, ...stored } = input;
