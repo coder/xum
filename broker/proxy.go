@@ -41,7 +41,9 @@ type Record struct {
 	// Routes limit Origins to these requests: a method and a path as it is sent, where "/*" at the
 	// end stands for everything below. A key can do more than Xum needs, such as delete files or
 	// make a new token that a program could keep.
-	Routes  []string `json:"routes,omitempty"`
+	Routes []string `json:"routes,omitempty"`
+	// Follow adds the routes that the server itself names (see follow.go).
+	Follow  bool     `json:"follow,omitempty"`
 	Headers []string `json:"headers,omitempty"`
 	// Exchange lists the exact OAuth endpoints that get the value in a request body or as a client
 	// password. Any other place in a request can come back to the caller: a model repeats its
@@ -86,6 +88,8 @@ type Broker struct {
 	// The credentials that the user allowed to leave, for one reveal.
 	allowed      []string
 	allowedUntil time.Time
+	// The routes that servers named, by credential.
+	named map[string][]string
 }
 
 func newTransport() *http.Transport {
@@ -107,7 +111,7 @@ func newTransport() *http.Transport {
 }
 
 func NewBroker(store Store, token string, audit *Audit, transport http.RoundTripper) *Broker {
-	b := &Broker{store: store, token: token, audit: audit, confirm: confirmUser, now: time.Now}
+	b := &Broker{store: store, token: token, audit: audit, confirm: confirmUser, now: time.Now, named: map[string][]string{}}
 	b.proxy = &httputil.ReverseProxy{
 		Transport:     transport,
 		FlushInterval: -1,
@@ -117,11 +121,12 @@ func NewBroker(store Store, token string, audit *Audit, transport http.RoundTrip
 			p.Out.Host = target.Host
 		},
 		ModifyResponse: func(res *http.Response) error {
-			grants := res.Request.Context().Value(callKey{}).(forwardCall).grants
-			if grants == nil || res.StatusCode < 200 || res.StatusCode > 299 {
-				return nil
+			call := res.Request.Context().Value(callKey{}).(forwardCall)
+			if call.exchange {
+				return b.cleanExchange(res, call)
 			}
-			return b.keepGrants(res, grants)
+			b.follow(res, call)
+			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
 			var known *refusal
@@ -138,8 +143,11 @@ type callKey struct{}
 
 type forwardCall struct {
 	target *url.URL
-	// grants is nil unless the request is an OAuth exchange.
-	grants map[string]string
+	// exchange marks an OAuth request, whose answer can hold secrets.
+	exchange bool
+	grants   map[string]string
+	// records are the credentials in the request.
+	records map[string]Record
 }
 
 func (b *Broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -181,8 +189,8 @@ func (b *Broker) forward(w http.ResponseWriter, r *http.Request) {
 	for _, name := range []string{headerToken, headerTarget, headerExchange} {
 		out.Header.Del(name)
 	}
-	sub := &substitution{store: b.store, origin: origin, method: r.Method, path: target.EscapedPath(), endpoint: endpointOf(target), records: map[string]Record{}}
-	call := forwardCall{target: target}
+	sub := &substitution{store: b.store, origin: origin, method: r.Method, exchange: exchange, named: b.routesNamed, path: target.EscapedPath(), endpoint: endpointOf(target), records: map[string]Record{}}
+	call := forwardCall{target: target, exchange: exchange, records: sub.records}
 	err = sub.header(out.Header)
 	if err == nil && exchange {
 		err = sub.body(out)

@@ -832,7 +832,19 @@ describe("McpOauthService OAuth flows", () => {
       expect(stored.map(({ value, use }) => ({ value, use }))).toEqual([
         {
           value: "SYNTH-access",
-          use: { origins: ["https://mcp.test"], headers: ["authorization"] },
+          use: {
+            origins: ["https://mcp.test"],
+            routes: [
+              "GET /mcp/",
+              "GET /mcp",
+              "POST /mcp/",
+              "POST /mcp",
+              "DELETE /mcp/",
+              "DELETE /mcp",
+            ],
+            follow: true,
+            headers: ["authorization"],
+          },
         },
         {
           value: "SYNTH-refresh",

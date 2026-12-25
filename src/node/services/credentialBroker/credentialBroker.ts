@@ -39,6 +39,8 @@ export interface CredentialUse {
   headers?: string[];
   /** The only requests to `origins` that get it, as "METHOD /path" or "METHOD /path/*". */
   routes?: string[];
+  /** Also the routes that the server names: the message endpoint of an SSE stream, and redirects. */
+  follow?: boolean;
   /** OAuth endpoints that get it in the body or as the client password. */
   exchange?: string[];
   /** Which credential takes each secret field of the answers of those endpoints. */

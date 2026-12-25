@@ -43,6 +43,13 @@ function exchangeAt(endpoint: string | undefined): string[] {
   return [endpoint];
 }
 
+/** What the HTTP and SSE transports send to the address of a server. */
+function mcpRoutes(serverUrl: string): string[] {
+  // The store holds the address without a slash at the end, and a request can have one.
+  const path = new URL(serverUrl).pathname.replace(/\/$/, "");
+  return ["GET", "POST", "DELETE"].flatMap((method) => [`${method} ${path}/`, `${method} ${path}`]);
+}
+
 /** Stores the secrets of one MCP sign-in in the broker: all of them, or it throws and none. */
 export async function sealMcpCredentials(
   credentials: MCPOAuthStoredCredentials,
@@ -56,6 +63,8 @@ export async function sealMcpCredentials(
     if (tokens) {
       const access = await sealValue(batch, "access token", tokens.access_token, () => ({
         origins: [new URL(serverUrl).origin],
+        routes: mcpRoutes(serverUrl),
+        follow: true,
         headers: ["authorization"],
       }));
       const refresh = await sealValue(batch, "refresh token", tokens.refresh_token, () => ({
