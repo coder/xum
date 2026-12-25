@@ -170,9 +170,10 @@ func TestRoutesLimitWhereACredentialGoes(t *testing.T) {
 	f := newFixture(t)
 	reached := ""
 	up := upstream(t, func(_ http.ResponseWriter, r *http.Request) { reached = r.Method + " " + r.RequestURI })
-	id := f.store(fmt.Sprintf(`{"value":%q,"label":"key","origins":[%q],"routes":["POST /v1/responses","GET /v1/models","POST /ai/*","POST /my%%20proxy/v1/messages"],"headers":["authorization"]}`, secret, up))
+	id := f.store(fmt.Sprintf(`{"value":%q,"label":"key","origins":[%q],"routes":["POST /v1/responses","GET /v1/models","POST /ai/*","POST /my%%20proxy/v1/messages","POST /my%%20proxy/models/*"],"headers":["authorization"]}`, secret, up))
 	for request, want := range map[string]int{
 		"POST /v1/responses": 200, "POST /v1/responses?x=/files": 200, "GET /v1/models?limit=9": 200, "POST /my%20proxy/v1/messages": 200,
+		"POST /my%20proxy/models/gemini-3:generateContent": 200, "POST /my%20proxy/models/%2e%2e/files": 403, "POST /my%20proxy/models/../files": 403, "POST /my%20proxy/models/": 403,
 		"POST /ai/openai/v1/responses": 200, "POST /ai/models/gemini-3:streamGenerateContent?alt=sse": 200,
 		"GET /v1/responses": 403, "DELETE /v1/models": 403, "DELETE /v1/models/ft-1": 403, "GET /v1/responses/r1": 403, "GET /v1/files": 403,
 		"POST /v1/responses/": 403, "POST /v1//responses": 403, "POST /v1/%72esponses": 403, "POST /v1/files/../responses": 403,
