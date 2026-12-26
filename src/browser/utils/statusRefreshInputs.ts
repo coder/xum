@@ -36,6 +36,8 @@ function getStatusRefreshInputs(metadata: FrontendWorkspaceMetadata): unknown[] 
     metadata.transcriptOnly,
     metadata.archivedAt,
     metadata.unarchivedAt,
+    // A pull request the agent just linked needs its status.
+    metadata.pullRequestUrls,
   ];
 }
 

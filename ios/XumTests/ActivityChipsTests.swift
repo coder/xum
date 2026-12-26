@@ -390,26 +390,33 @@ struct ActivityLineLayoutTests {
     @Test func theLineIsAsTallAsItsChips() {
         let pr = PRBadgeEntry(url: "https://github.com/coder/xum/pull/123456", owner: "coder", repo: "xum",
                               number: 123456, status: nil, loading: false, error: nil)
+        var other = pr
+        other.url = "https://github.com/coder/xum/pull/123457"
+        other.number = 123457
         var state = ActivityLineState(todos: [], tray: SubAgentTray(workspaces: [], parentId: "P", activity: [:]),
                                       bashes: [], watchers: [], instructions: nil)
         let width: CGFloat = 351
-        func size(_ entry: PRBadgeEntry?, type: DynamicTypeSize = .large) -> CGSize {
-            let line = ActivityLine(state: state, open: .constant(nil), pr: entry)
+        func size(_ prs: [PRBadgeEntry], type: DynamicTypeSize = .large) -> CGSize {
+            let line = ActivityLine(state: state, open: .constant(nil), prs: prs)
                 .environment(\.dynamicTypeSize, type)
                 .environment(\.horizontalSizeClass, .compact)
             return UIHostingController(rootView: line).sizeThatFits(in: CGSize(width: width, height: .infinity))
         }
-        #expect(size(nil).height == 0)
-        #expect(size(pr).height == ComposerMetrics.chipHeight)
+        #expect(size([]).height == 0)
+        #expect(size([pr]).height == ComposerMetrics.chipHeight)
+        #expect(size([pr, other]).height == ComposerMetrics.chipHeight)
         state.todos = [TodoItem(content: String(repeating: "A long step ", count: 20), status: "in_progress")]
         state.tray = SubAgentTray(workspaces: [ws("A", parent: "P", ["taskStatus": "running"])], parentId: "P", activity: [:])
         state.bashes = [proc("p1")]
         state.watchers = [watcher("ci")]
         state.instructions = ChatInstructions(content: "Keep it brief", enabled: true)
-        #expect(size(nil).height == ComposerMetrics.chipHeight)
-        #expect(size(pr).height == ComposerMetrics.chipHeight)
-        #expect(size(pr).width <= width)
-        #expect(size(pr, type: .accessibility5).width <= width)
+        #expect(size([]).height == ComposerMetrics.chipHeight)
+        #expect(size([pr]).height == ComposerMetrics.chipHeight)
+        #expect(size([pr, other]).height == ComposerMetrics.chipHeight)
+        for prs in [[pr], [pr, other]] {
+            #expect(size(prs).width <= width)
+            #expect(size(prs, type: .accessibility5).width <= width)
+        }
     }
 
     /// IPAD-06: on regular width the TODO chip hugs its text instead of stretching into the pane;

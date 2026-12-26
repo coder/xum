@@ -5336,6 +5336,7 @@ export class Config {
               archivedAt: workspace.archivedAt,
               unarchivedAt: workspace.unarchivedAt,
               pinnedAt: workspace.pinnedAt,
+              pullRequestUrls: workspace.pullRequestUrls,
               projects: workspaceProjects,
               subProjectPath: workspace.subProjectPath,
               cleanupStatus: workspace.cleanupStatus,
@@ -5650,6 +5651,7 @@ export class Config {
               archivedAt: workspace.archivedAt,
               unarchivedAt: workspace.unarchivedAt,
               pinnedAt: workspace.pinnedAt,
+              pullRequestUrls: workspace.pullRequestUrls,
               projects: workspaceProjects,
               subProjectPath: workspace.subProjectPath,
               cleanupStatus: workspace.cleanupStatus,
@@ -5963,6 +5965,7 @@ export class Config {
         archivedAt: metadata.archivedAt,
         unarchivedAt: metadata.unarchivedAt,
         pinnedAt: metadata.pinnedAt,
+        pullRequestUrls: metadata.pullRequestUrls,
         projects: metadata.projects,
         subProjectPath: metadata.subProjectPath,
       };

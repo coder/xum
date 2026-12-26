@@ -28,11 +28,11 @@ struct ActivityLineState {
 struct ActivityLine: View {
     let state: ActivityLineState
     @Binding var open: ActivityChipKind?
-    let pr: PRBadgeEntry?
+    let prs: [PRBadgeEntry]
 
     var body: some View {
         let chips = state.chips
-        if !chips.isEmpty || pr != nil {
+        if !chips.isEmpty || !prs.isEmpty {
             HStack(spacing: ComposerMetrics.spacing) {
                 if chips.isEmpty {
                     Spacer(minLength: 0)
@@ -44,12 +44,14 @@ struct ActivityLine: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                if let pr {
-                    PRBadgeView(entry: pr).fixedSize()
+                if prs.count == 1 {
+                    PRBadgeView(entry: prs[0]).fixedSize()
+                } else if !prs.isEmpty {
+                    PRListBadgeView(entries: prs).fixedSize()
                 }
             }
             // At accessibility sizes even TODO, +N and the PR can exceed a phone's width.
-            .dynamicTypeSize(...(pr == nil ? DynamicTypeSize.accessibility5 : .xxxLarge))
+            .dynamicTypeSize(...(prs.isEmpty ? DynamicTypeSize.accessibility5 : .xxxLarge))
         }
     }
 

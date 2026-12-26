@@ -61,7 +61,7 @@ export function getStatusColorClass(prLink: GitHubPRLinkWithStatus): string {
  * Get status icon based on PR state.
  * When refreshing with cached status, we show the cached status icon (not a spinner).
  */
-function StatusIcon({ prLink }: { prLink: GitHubPRLinkWithStatus }) {
+export function StatusIcon({ prLink }: { prLink: GitHubPRLinkWithStatus }) {
   // Only show spinner when loading without any cached status
   if (prLink.loading && !prLink.status) {
     return <Loader2 className="h-3 w-3 animate-spin" />;
@@ -115,66 +115,43 @@ function StatusIcon({ prLink }: { prLink: GitHubPRLinkWithStatus }) {
   return <GitPullRequest className="h-3 w-3" />;
 }
 
+/** The pull request's state in words; null before its first status. */
+export function getStatusLabel(prLink: GitHubPRLinkWithStatus): string | null {
+  if (prLink.error) return `Error: ${prLink.error}`;
+  if (!prLink.status) return null;
+
+  const { state, mergeable, mergeStateStatus, isDraft, mergeQueueEntry } = prLink.status;
+  if (isDraft) return "Draft PR";
+  if (mergeQueueEntry != null) {
+    return mergeQueueEntry.position != null
+      ? `In merge queue (position ${mergeQueueEntry.position + 1})`
+      : "In merge queue";
+  }
+  if (state === "MERGED") return "Merged";
+  if (state === "CLOSED") return "Closed";
+  if (mergeable === "CONFLICTING" || mergeStateStatus === "DIRTY") return "Has merge conflicts";
+  if (mergeStateStatus === "BEHIND") return "Behind base branch";
+  if (mergeStateStatus === "CLEAN") return "Ready to merge";
+  if (prLink.status.hasFailedChecks) return "Checks failing";
+  if (prLink.status.hasPendingChecks) return "Checks pending";
+  // GitHub marks UNSTABLE for non-passing states (including pending), so only fall back here.
+  if (mergeStateStatus === "UNSTABLE") return "Checks failing";
+  if (mergeStateStatus === "BLOCKED" || mergeStateStatus === "HAS_HOOKS") return "Merge blocked";
+  return "Open";
+}
+
 /**
  * Format PR tooltip content
  */
 export function getTooltipContent(prLink: GitHubPRLinkWithStatus): string {
   // When refreshing with cached status, don't show "Loading..." - show the cached status
   if (prLink.loading && !prLink.status) return "Loading PR status...";
-  if (prLink.error) return `Error: ${prLink.error}`;
+  const label = getStatusLabel(prLink);
+  if (prLink.error && label) return label;
   if (!prLink.status) return `PR #${prLink.number}`;
 
-  const {
-    title,
-    state,
-    mergeable,
-    mergeStateStatus,
-    isDraft,
-    mergeQueueEntry,
-    hasFailedChecks,
-    hasPendingChecks,
-    headRefName,
-    baseRefName,
-  } = prLink.status;
-
-  const lines = [title || `PR #${prLink.number}`];
-
-  if (isDraft) {
-    lines.push("Draft PR");
-  } else if (mergeQueueEntry != null) {
-    lines.push(
-      mergeQueueEntry.position != null
-        ? `In merge queue (position ${mergeQueueEntry.position + 1})`
-        : "In merge queue"
-    );
-  } else if (state === "MERGED") {
-    lines.push("Merged");
-  } else if (state === "CLOSED") {
-    lines.push("Closed");
-  } else {
-    if (mergeable === "CONFLICTING" || mergeStateStatus === "DIRTY") {
-      lines.push("Has merge conflicts");
-    } else if (mergeStateStatus === "BEHIND") {
-      lines.push("Behind base branch");
-    } else if (mergeStateStatus === "CLEAN") {
-      lines.push("Ready to merge");
-    } else if (hasFailedChecks) {
-      lines.push("Checks failing");
-    } else if (hasPendingChecks) {
-      lines.push("Checks pending");
-    } else if (mergeStateStatus === "UNSTABLE") {
-      // GitHub marks UNSTABLE for non-passing states (including pending), so only fall back here.
-      lines.push("Checks failing");
-    } else if (mergeStateStatus === "BLOCKED" || mergeStateStatus === "HAS_HOOKS") {
-      lines.push("Merge blocked");
-    } else {
-      lines.push("Open");
-    }
-  }
-
-  lines.push(`${headRefName} → ${baseRefName}`);
-
-  return lines.join("\n");
+  const { title, headRefName, baseRefName } = prLink.status;
+  return [title || `PR #${prLink.number}`, label, `${headRefName} → ${baseRefName}`].join("\n");
 }
 
 export function PRLinkBadge({ prLink, className }: PRLinkBadgeProps) {

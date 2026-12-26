@@ -31,6 +31,57 @@ struct PRBadgeView: View {
     }
 }
 
+/// A chat's pull requests when it has more than one (PRListBadge.tsx).
+struct PRListBadgeView: View {
+    let entries: [PRBadgeEntry]
+
+    var body: some View {
+        Menu {
+            PRListMenuRows(entries: entries)
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "arrow.triangle.pull")
+                    .font(.system(size: 13))
+                Text("\(entries.count) PRs")
+                    .textStyle(.meta, size: 12)
+                    .fontWeight(.medium)
+                    .monospacedDigit()
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 9))
+                    .opacity(0.5)
+            }
+            .foregroundStyle(XumColor.contentSecondary)
+            .composerChip(floating: true)
+        }
+        // The menu opens upward, which would otherwise reverse the rows.
+        .menuOrder(.fixed)
+        .buttonStyle(.plain)
+        .accessibilityLabel("View \(entries.count) pull requests")
+    }
+}
+
+/// One row per pull request, shared by the badge's menu and the ⋯ menu.
+struct PRListMenuRows: View {
+    @Environment(\.openURL) private var openURL
+    let entries: [PRBadgeEntry]
+
+    var body: some View {
+        ForEach(entries, id: \.url) { entry in
+            let look = PRBadge.appearance(for: entry)
+            let state = entry.error == nil ? entry.status.map(PRBadge.statusLabel) : look.description
+            let title = entry.status?.title ?? ""
+            Button {
+                if let url = URL(string: entry.url) { openURL(url) }
+            } label: {
+                Text(verbatim: title.isEmpty ? "PR #\(entry.number)" : title)
+                Text(verbatim: ["\(entry.repo) #\(entry.number)", state].compactMap(\.self).joined(separator: " · "))
+                Image(systemName: look.glyph)
+            }
+            .tint(PRBadgeViews.color(look.color))
+        }
+    }
+}
+
 /// The stack badge (PRStackBadge.tsx): layers, the branch count and a chevron opening the stack
 /// menu with one row per branch (the web shows them trunk-last, so reversed here) and the trunk.
 struct PRStackBadgeView: View {

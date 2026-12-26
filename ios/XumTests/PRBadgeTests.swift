@@ -802,6 +802,55 @@ struct PRBadgeStoreTests {
         #expect(calls.runtimeProbes == 3)
         #expect(calls.scripts.count == 5)
     }
+
+    // MARK: - Pull requests the agent linked
+
+    private let linkA = "https://github.com/coder/xum/pull/1"
+    private let linkB = "https://github.com/coder/xum/pull/2"
+
+    @Test func aLinkShowsWithItsStatusWhenTheBranchHasNoPR() async {
+        let calls = Calls()
+        calls.answers = [#"{"no_pr":true}"#, #"{"data":{"p0":{"pullRequest":{"title":"One","state":"MERGED"}},"p1":{"pullRequest":null}}}"#,
+                         #"{"no_stack":true}"#]
+        let s = store(calls)
+        s.setLinked([linkA, "https://example.com/not-a-pr", linkB])
+        // Listed at once, before gh answers.
+        #expect(s.all.map(\.number) == [1, 2])
+
+        await s.refresh()
+        #expect(s.all[0].status?.state == .merged)
+        #expect(s.all[0].status?.title == "One")
+        // One gh cannot read fails alone.
+        #expect(s.all[0].error == nil)
+        #expect(s.all[1].error != nil)
+    }
+
+    @Test func aFailedRefreshKeepsTheLinkedStatus() async {
+        var t = Date(timeIntervalSince1970: 0)
+        let calls = Calls()
+        calls.answers = [#"{"no_pr":true}"#, #"{"data":{"p0":{"pullRequest":{"title":"One","state":"OPEN"}}}}"#,
+                         #"{"no_stack":true}"#, #"{"no_pr":true}"#, ""]
+        let s = store(calls) { t }
+        s.setLinked([linkA])
+        await s.refresh()
+        t = t.addingTimeInterval(6)
+        await s.refresh()
+        #expect(s.all.first?.status?.title == "One")
+        #expect(s.all.first?.error != nil)
+    }
+
+    @Test func theBranchPRComesFirstAndOnce() async {
+        let calls = Calls()
+        calls.answers = [prJSON, queueJSON, #"{"data":{}}"#, #"{"no_stack":true}"#]
+        let s = store(calls)
+        s.setLinked([linkA])
+        await s.refresh()
+        #expect(s.all.map(\.number) == [8605, 1])
+        s.setLinked([linkA, "https://github.com/Coder/xum/pull/8605"])
+        #expect(s.all.map(\.number) == [1, 8605])
+        s.setLinked([])
+        #expect(s.all.map(\.number) == [8605])
+    }
 }
 
 struct PRBadgeFoldTests {

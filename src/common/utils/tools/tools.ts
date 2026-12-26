@@ -39,6 +39,7 @@ import { createNotifyTool } from "@/node/services/tools/notify";
 import { createArtifactListTool } from "@/node/services/tools/artifact_list";
 import { createArtifactTool } from "@/node/services/tools/artifact";
 import { createArtifactReadTool } from "@/node/services/tools/artifact_read";
+import { createPullRequestTool } from "@/node/services/tools/pull_request";
 import { createTimelineEventTool } from "@/node/services/tools/timeline_event";
 import {
   createStatusUpdateTools,
@@ -138,6 +139,15 @@ import type { ProjectRef, WorkspaceMetadata } from "@/common/types/workspace";
 
 export type WorkspaceHeartbeatSettings = NonNullable<WorkspaceMetadata["heartbeat"]>;
 export type WorkspaceHeartbeatSettingsUpdate = Partial<WorkspaceHeartbeatSettings>;
+
+export interface WorkspacePullRequestToolService {
+  getPullRequests(workspaceId: string): string[];
+  updatePullRequests(
+    workspaceId: string,
+    action: "add" | "remove",
+    url: string
+  ): Promise<Result<string[], string>>;
+}
 
 export interface WorkspaceHeartbeatToolService {
   getHeartbeatSettings(workspaceId: string): WorkspaceHeartbeatSettings | null;
@@ -344,6 +354,8 @@ export interface ToolConfiguration {
   };
   /** Workspace heartbeat settings service for model-facing heartbeat configuration. */
   workspaceHeartbeatService?: WorkspaceHeartbeatToolService;
+  /** Saves the pull requests an agent links to its chat. */
+  workspacePullRequestService?: WorkspacePullRequestToolService;
   /** Workspace goal lifecycle service for model-facing goal tools. */
   goalService?: WorkspaceGoalService;
   /** Effective goal defaults for model-created goals in this workspace. */
@@ -1164,6 +1176,11 @@ function isNewContextOffered(config: ToolConfiguration): boolean {
   return experiments?.tokenBudget === true && experiments.continuousCompaction !== true;
 }
 
+/** Bash-only: there a tool costs no schema in the request, while flat mode sends every one. */
+function isPullRequestToolEnabled(config: ToolConfiguration): boolean {
+  return config.bashVariant === "bashOnly" && config.workspacePullRequestService != null;
+}
+
 function toolAllowlistOptions(
   config: ToolConfiguration
 ): NonNullable<Parameters<typeof getAvailableTools>[1]> {
@@ -1175,6 +1192,7 @@ function toolAllowlistOptions(
     enableNewContext: config.experiments?.tokenBudget === true,
     enableMemory: Boolean(config.memoryService && config.experiments?.memory),
     enableTimelineEvent: Boolean(config.timelineService),
+    enablePullRequests: isPullRequestToolEnabled(config),
     enableArtifacts:
       config.experiments?.artifacts === true && config.xumEnv?.XUM_SCRATCH_DIR != null,
     enableStatusUpdate: isStatusUpdateEnabled(config),
@@ -1268,6 +1286,7 @@ export async function getToolsForModel(
     ...(config.toolSearchRuntime ? { tool_catalog_search: createToolSearchTool(config) } : {}),
     ...(config.mcpPromptRuntime ? { mcp_prompt_get: createMcpPromptGetTool(config) } : {}),
     ...(config.timelineService ? { timeline_event: createTimelineEventTool(config) } : {}),
+    ...(isPullRequestToolEnabled(config) ? { pull_request: createPullRequestTool(config) } : {}),
     ...createStatusUpdateTools(config, modelString),
     // Only where $XUM_SCRATCH_DIR exists: without it the description's
     // "$XUM_SCRATCH_DIR/artifacts/" would expand to "/artifacts/".

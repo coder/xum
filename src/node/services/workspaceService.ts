@@ -59,8 +59,13 @@ import {
   appendPinnedTimestamp,
   reassignPinnedTimestamps,
 } from "@/common/utils/pin";
+import {
+  canonicalGitHubPRUrl,
+  isSameGitHubPR,
+  parseGitHubPRUrl,
+} from "@/common/utils/pullRequestUrl";
 import { SCRATCH_PROJECT_CONFIG_KEY } from "@/common/constants/scratch";
-import { STOP_UNRECORDED_MESSAGE } from "@/common/constants/workspace";
+import { MAX_CHAT_PULL_REQUESTS, STOP_UNRECORDED_MESSAGE } from "@/common/constants/workspace";
 import { HELD_REPORT_TURN_NOTE } from "@/common/utils/machineTurnPrompts";
 import { MULTI_PROJECT_CONFIG_KEY } from "@/common/constants/multiProject";
 import type { CompactionCompletionMetadata } from "@/common/types/compaction";
@@ -11573,6 +11578,69 @@ export class WorkspaceService
       return Err(result.error);
     }
     return Ok(undefined);
+  }
+
+  getPullRequests(workspaceId: string): string[] {
+    const workspace = this.config.findWorkspace(workspaceId);
+    if (!workspace) return [];
+    const entry = this.config
+      .loadConfigOrDefault()
+      .projects.get(workspace.projectPath)
+      ?.workspaces.find((candidate) => candidate.id === workspaceId);
+    return entry?.pullRequestUrls ?? [];
+  }
+
+  /** Links a GitHub pull request to a chat, or unlinks it. Both are idempotent. */
+  async updatePullRequests(
+    workspaceId: string,
+    action: "add" | "remove",
+    url: string
+  ): Promise<Result<string[]>> {
+    const ref = parseGitHubPRUrl(url);
+    if (!ref) {
+      return Err("Not a GitHub pull request URL (https://github.com/<owner>/<repo>/pull/<number>)");
+    }
+    try {
+      const workspace = this.config.findWorkspace(workspaceId);
+      if (!workspace) {
+        return Err(this.workspaceNotFoundError());
+      }
+
+      let urls: string[] = [];
+      let updated = false;
+      let validationError: string | undefined;
+      await this.config.editConfig((config) => {
+        const entry = config.projects
+          .get(workspace.projectPath)
+          ?.workspaces.find((candidate) => candidate.id === workspaceId);
+        if (!entry) {
+          validationError = "Workspace not found";
+          return config;
+        }
+        urls = entry.pullRequestUrls ?? [];
+        const others = urls.filter((existing) => {
+          const existingRef = parseGitHubPRUrl(existing);
+          return existingRef != null && !isSameGitHubPR(existingRef, ref);
+        });
+        const linked = others.length < urls.length;
+        if (linked === (action === "add")) return config;
+        if (action === "add" && urls.length >= MAX_CHAT_PULL_REQUESTS) {
+          validationError = `A chat can link at most ${MAX_CHAT_PULL_REQUESTS} pull requests; remove one first`;
+          return config;
+        }
+        urls = action === "add" ? [...urls, canonicalGitHubPRUrl(ref)] : others;
+        if (urls.length > 0) entry.pullRequestUrls = urls;
+        else delete entry.pullRequestUrls;
+        updated = true;
+        return config;
+      });
+
+      if (validationError) return Err(validationError);
+      if (updated) await this.emitCurrentWorkspaceMetadata(workspaceId);
+      return Ok(urls);
+    } catch (error) {
+      return Err(`Failed to update pull requests: ${getErrorMessage(error)}`);
+    }
   }
 
   /**

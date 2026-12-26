@@ -34,6 +34,7 @@ test("bash-only exposes the flat tools and their input contracts, directly or th
     goalService: {},
     workBudget: {},
     workspaceHeartbeatService: {},
+    workspacePullRequestService: {},
     timelineService: {},
     analyticsService: {},
     statusPageAgent: {},
@@ -73,6 +74,8 @@ test("bash-only exposes the flat tools and their input contracts, directly or th
     "file_edit_replace_lines",
     "propose_name",
     "propose_status",
+    // Bash-only on purpose: there a tool costs no schema in the request.
+    "pull_request",
     "tool_catalog_search",
   ]);
   // Plan agents run flat. Workspace operations use the shared CLI rather than xum tool.
@@ -90,7 +93,7 @@ test("bash-only exposes the flat tools and their input contracts, directly or th
   );
   expect(
     [...new Set([...Object.keys(modelTools), ...commands.map(bridgedToolKey)])].sort()
-  ).toEqual(expected.sort());
+  ).toEqual([...expected, "pull_request"].sort());
 
   for (const name of expected) {
     const reference = await modelSchema(name, flat[name]);

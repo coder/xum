@@ -129,6 +129,9 @@ struct Workspace: Identifiable, Hashable, Sendable {
         iso.flatMap(XumTimestamp.parse).map { $0.timeIntervalSince1970 * 1000 } ?? 0
     }
 
+    /// The pull requests the agent linked to this chat (`xum tool pull_request`).
+    var pullRequestUrls: [String] { raw["pullRequestUrls"]?.array?.compactMap(\.string) ?? [] }
+
     /// The metadata fields the PR/stack badge's checkout depends on, the web's
     /// statusRefreshInputs.ts: the backend resolves the checkout (and its cwd) from name, paths
     /// and runtime, and the lifecycle states decide whether a probe can run at all. A change to
@@ -148,6 +151,7 @@ struct Workspace: Identifiable, Hashable, Sendable {
             raw["transcriptOnly"],
             raw["archivedAt"],
             raw["unarchivedAt"],
+            raw["pullRequestUrls"],
         ]
     }
 }
