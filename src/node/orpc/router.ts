@@ -1,3 +1,4 @@
+import { withoutSecretValues } from "@/common/types/secrets";
 import { EXPERIMENT_IDS } from "@/common/constants/experiments";
 import { toStagedDownloadEvents } from "@/node/utils/attachments/stageWorkspaceAttachment";
 /**
@@ -1222,9 +1223,11 @@ export const router = (authToken?: string) => {
               ? input.projectPath
               : undefined;
 
-          return projectPath
-            ? context.secretsStore.getProjectSecrets(projectPath)
-            : context.secretsStore.getGlobalSecrets();
+          return withoutSecretValues(
+            projectPath
+              ? context.secretsStore.getProjectSecrets(projectPath)
+              : context.secretsStore.getGlobalSecrets()
+          );
         }),
       getInjectedGlobals: t
         .input(schemas.secrets.getInjectedGlobals.input)
@@ -1622,7 +1625,9 @@ export const router = (authToken?: string) => {
         get: t
           .input(schemas.projects.secrets.get.input)
           .output(schemas.projects.secrets.get.output)
-          .handler(({ context, input }) => context.projectService.getSecrets(input.projectPath)),
+          .handler(({ context, input }) =>
+            withoutSecretValues(context.projectService.getSecrets(input.projectPath))
+          ),
         update: t
           .input(schemas.projects.secrets.update.input)
           .output(schemas.projects.secrets.update.output)
@@ -3026,6 +3031,16 @@ export const router = (authToken?: string) => {
         .input(schemas.perf.pushRendererFlightRecorderBatch.input)
         .output(schemas.perf.pushRendererFlightRecorderBatch.output)
         .handler(({ context, input }) => context.perfFlightRecorder.ingestRendererBatch(input)),
+    },
+    credentials: {
+      status: t
+        .input(schemas.credentials.status.input)
+        .output(schemas.credentials.status.output)
+        .handler(({ context }) => context.credentialProtection.status()),
+      setStorage: t
+        .input(schemas.credentials.setStorage.input)
+        .output(schemas.credentials.setStorage.output)
+        .handler(({ context, input }) => context.credentialProtection.setStorage(input.storage)),
     },
     agentResourceLimits: {
       get: t

@@ -26,6 +26,7 @@ import {
 } from "@/node/services/evaluation/evaluationService";
 import {
   buildAIProviderRequestHeaders,
+  defaultFetchWithUnlimitedTimeout,
   normalizeAnthropicBaseURL,
   normalizeOpenAICompatibleBaseURL,
   withAnthropicEvaluationEffort,
@@ -157,7 +158,9 @@ export function createEvaluationModel(
     }
     const target = resolveEvaluationModelTarget(modelString, deps);
     if (!target.success) return target;
-    const { provider, modelId, settings, organization } = target.data;
+    const { provider, modelId, organization } = target.data;
+    // The key can be a reference that only the provider dispatcher turns into the key.
+    const settings = { ...target.data.settings, fetch: defaultFetchWithUnlimitedTimeout };
     switch (provider) {
       case TYPESAFE_PROVIDER_KEY:
         return Ok(withTypeSafeScoreLevelLabels(createTypeSafeAi(settings).decisionModel(modelId)));

@@ -20,6 +20,8 @@ enum SecretSettings {
         var key: String
         var value: Value
         var injectAll = false
+        /// The marker of the stored value (savedSecretMarker in secrets.ts), which an emptied field returns to.
+        var saved: String?
         /// The plaintext typed before switching to a global reference, restored on switching back.
         var stashedLiteral: String?
 
@@ -31,7 +33,10 @@ enum SecretSettings {
 
         init?(_ v: JSONValue) {
             guard let key = v["key"]?.string else { return nil }
-            if let s = v["value"]?.string { value = .literal(s) } else if let r = v["value"]?["secret"]?.string { value = .reference(r) } else { return nil }
+            if let s = v["value"]?.string {
+                value = .literal(s)
+                saved = SecretSettings.isSavedMarker(s) ? s : nil
+            } else if let r = v["value"]?["secret"]?.string { value = .reference(r) } else { return nil }
             self.key = key
             injectAll = v["injectAll"]?.bool == true
         }
@@ -46,8 +51,29 @@ enum SecretSettings {
             return .object(o)
         }
 
+        /// The text of the value field: a stored value shows as empty, because the server never returns it.
+        var typed: String {
+            get { if case let .literal(s) = value, !SecretSettings.isSavedMarker(s) { s } else { "" } }
+            set { value = .literal(newValue.isEmpty ? saved ?? "" : newValue) }
+        }
+
+        var isSaved: Bool { if case let .literal(s) = value { SecretSettings.isSavedMarker(s) } else { false } }
+
         /// secretsEqual compares key, value and injectAll only.
         func sameContent(_ other: Secret) -> Bool { key == other.key && value == other.value && injectAll == other.injectAll }
+    }
+
+    private static let savedPrefix = "xum-saved-secret:"
+    static func isSavedMarker(_ s: String) -> Bool { s.hasPrefix(savedPrefix) }
+
+    /// The rows after a save: the typed values are stored now, so only their markers stay.
+    static func afterSave(_ secrets: [Secret]) -> [Secret] {
+        secrets.map { s in
+            guard case .literal = s.value else { return s }
+            var next = Secret(key: s.key, value: .literal(savedPrefix + s.key), injectAll: s.injectAll)
+            next.saved = savedPrefix + s.key
+            return next
+        }
     }
 
     static func parse(_ v: JSONValue?) -> [Secret] { (v?.array ?? []).compactMap(Secret.init) }

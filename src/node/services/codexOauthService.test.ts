@@ -225,6 +225,27 @@ describe("CodexOauthService", () => {
       }
     });
 
+    it("reads the stored login again after another writer replaced it", async () => {
+      const before = expiredAuth();
+      deps.providersConfig = { openai: { codexOauth: before } };
+      const presented: string[] = [];
+      mockFetch((_input: unknown, init?: RequestInit) => {
+        presented.push(new URLSearchParams(init?.body as URLSearchParams).get("refresh_token")!);
+        return Promise.resolve(
+          mockRefreshResponse({ access_token: fakeJwt({}), refresh_token: "rt_2", expires_in: 1 })
+        );
+      });
+
+      let refreshed: Promise<unknown> | undefined;
+      await service.withoutRefreshes(async () => {
+        refreshed = service.getValidAuth();
+        await Promise.resolve();
+        deps.providersConfig = { openai: { codexOauth: { ...before, refresh: "rt_replaced" } } };
+      });
+      await refreshed;
+      expect(presented).toEqual(["rt_replaced"]);
+    });
+
     it("after refresh, all callers get the updated token", async () => {
       const expired = expiredAuth();
       deps.providersConfig = { openai: { codexOauth: expired } };

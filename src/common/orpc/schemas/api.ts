@@ -300,6 +300,7 @@ export { perfCaptures } from "./perfCaptures";
 
 // Re-export agent resource limit schemas
 export { agentResourceLimits } from "./agentResourceLimits";
+export { credentials } from "./credentials";
 
 // Re-export macOS agent sandbox schemas
 export { agentSandbox } from "./agentSandbox";

@@ -24,6 +24,7 @@ process.umask(0o077);
  * process.defaultApp is true in dev mode and undefined in packaged apps.
  */
 import "@/node/compat/installLegacyMuxEnvironment";
+import { ignoreInspectorSignal } from "@/node/utils/ignoreInspectorSignal";
 import { Command } from "commander";
 import { VERSION } from "../version";
 import {
@@ -44,6 +45,24 @@ import { warnIfUnsupportedNode } from "./nodeVersion";
 import { cleanupObsoleteXumBinArtifacts } from "@/common/constants/paths";
 import { initializeXumHomeTransition } from "@/node/compat/xumTransition";
 
+ignoreInspectorSignal();
+
+interface CliModule {
+  main: () => Promise<number>;
+}
+
+/** Commands that parse the arguments after their name themselves. Each loads only when it runs. */
+const SELF_CONTAINED_COMMANDS = new Map<string | undefined, () => void>([
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  ["credentials", () => runMain(require("./credentials") as CliModule)],
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  ["tool", () => runMain(require("./tool") as CliModule)],
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  ["server", () => void require("./server")],
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  ["acp", () => void require("./acp")],
+]);
+
 void bootstrapCli();
 
 async function bootstrapCli(): Promise<void> {
@@ -59,10 +78,6 @@ async function bootstrapCli(): Promise<void> {
     // Startup-time compatibility work must never stop the CLI or corrupt command output.
   }
   startCli();
-}
-
-interface CliModule {
-  main: () => Promise<number>;
 }
 
 /** Runs a subcommand module's main() and exits with its code. */
@@ -90,6 +105,7 @@ function prepareHeadlessCommand(command: "run" | "workflow" | "trust", env: CliE
 function startCli(): void {
   const env = detectCliEnvironment();
   const subcommand = getSubcommand(process.argv, env);
+  const startSelfContained = SELF_CONTAINED_COMMANDS.get(subcommand);
 
   function launchDesktop(): void {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -114,18 +130,9 @@ function startCli(): void {
     prepareHeadlessCommand("trust", env);
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     runMain(require("./trust") as CliModule);
-  } else if (subcommand === "tool") {
+  } else if (startSelfContained) {
     process.argv.splice(env.firstArgIndex, 1);
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    runMain(require("./tool") as CliModule);
-  } else if (subcommand === "server") {
-    process.argv.splice(env.firstArgIndex, 1);
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    require("./server");
-  } else if (subcommand === "acp") {
-    process.argv.splice(env.firstArgIndex, 1);
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    require("./acp");
+    startSelfContained();
   } else if (subcommand === "api") {
     process.argv.splice(env.firstArgIndex, 1);
     // Must use native import() to load ESM module - trpc-cli requires ESM with top-level await.
@@ -192,6 +199,9 @@ function startCli(): void {
     if (isCommandAvailable("trust", env)) {
       program.command("trust").description("Trust a project so repo-controlled automation can run");
     }
+    program
+      .command("credentials")
+      .description("Protect the provider keys that Xum stores (Linux: one-time setup)");
     program.command("server").description("Start the HTTP/WebSocket ORPC server");
     program.command("acp").description("ACP stdio interface for editor integration");
     program.command("api").description("Interact with the xum API via a running server");

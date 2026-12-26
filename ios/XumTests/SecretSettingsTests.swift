@@ -19,6 +19,23 @@ struct SecretSettingsTests {
         #expect(SecretCalls.get(nil) == SettingsCall("secrets/get", [:]))
     }
 
+    @Test func aStoredValueIsKeptUntilItIsReplaced() throws {
+        let marker = "xum-saved-secret:A"
+        var secret = try #require(SecretSettings.parse([["key": "A", "value": .string(marker)]]).first)
+        #expect(secret.isSaved && secret.typed.isEmpty)
+        // Typing and emptying the field again must not remove the secret.
+        secret.typed = "x"
+        #expect(!secret.isSaved && secret.value == .literal("x"))
+        secret.typed = ""
+        #expect(secret.value == .literal(marker))
+        // A renamed row still names the key that holds the value.
+        secret.key = "B"
+        #expect(SecretSettings.valid([secret]).map(\.json) == [["key": "B", "value": .string(marker)]])
+        // After a save the server has the typed value, so the row forgets it.
+        secret.typed = "new"
+        #expect(SecretSettings.afterSave([secret]).map(\.value) == [.literal("xum-saved-secret:B")])
+    }
+
     @Test func dirtinessIgnoresRowIdentityAndTheStash() {
         var edited = SecretSettings.Secret(key: "A", value: .literal("x"))
         edited.stashedLiteral = "old"

@@ -1,3 +1,4 @@
+import { credentialFetch } from "@/node/services/credentialBroker/brokeredInit";
 import { MCP_TOOL_ORIGIN } from "@/node/services/agentPlugins/codexToolNames";
 import { cloneToolPreservingDescriptors } from "@/common/utils/tools/cloneToolPreservingDescriptors";
 import { isPluginMcpServerAllowed, type PluginMcpPolicy } from "./agentPlugins/registry";
@@ -882,7 +883,7 @@ function createWwwAuthenticateCaptureFetch() {
   // own probes) may rely on static helpers like
   // preconnect), so wrap the call path while preserving the original function shape.
   const fetchWithCapture = Object.assign(async (...args: Parameters<typeof fetch>) => {
-    const response = await fetch(...args);
+    const response = await credentialFetch(...args);
     if (!capturedHeader && (response.status === 401 || response.status === 403)) {
       capturedHeader = extractHeaderValue(response.headers, "www-authenticate");
     }

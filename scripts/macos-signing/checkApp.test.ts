@@ -29,6 +29,7 @@ let app: string;
 interface Signature {
   flags?: string;
   entitlements?: string;
+  identifier?: string;
   // The stub's per-file `codesign --verify` fails, as for a corrupt signature.
   invalid?: boolean;
 }
@@ -49,7 +50,7 @@ async function put(relative: string, fileType: number, signature: Signature): Pr
     `${file}.info`,
     [
       `Executable=${file}`,
-      "Identifier=com.example.test",
+      `Identifier=${signature.identifier ?? "com.example.test"}`,
       `CodeDirectory v=20500 size=759 flags=${signature.flags ?? "0x10000(runtime)"} hashes=13+7 location=embedded`,
       "",
     ].join("\n")
@@ -171,6 +172,25 @@ test("fails a library that has entitlements", async () => {
 
   expect(result.exitCode).toBe(1);
   expect(result.stderr).toContain("libextra.dylib: entitlements are");
+});
+
+test("the credential broker must have its own identifier and no entitlements", async () => {
+  await putGoodApp();
+  const helper =
+    "Contents/Resources/app.asar.unpacked/dist/native/xum-credential-broker-darwin-arm64";
+  const identifier = "com.coder.xum.credential-broker";
+
+  await put(helper, 2, { identifier });
+  expect((await check()).exitCode).toBe(0);
+
+  await put(helper, 2, { identifier, entitlements: await signedEntitlements() });
+  expect((await check()).stderr).toContain(`${helper}: entitlements are`);
+
+  // The keychain would refuse this build the credentials that another one stored.
+  await put(helper, 2, { identifier: "xum-credential-broker-darwin-arm64" });
+  const renamed = await check();
+  expect(renamed.exitCode).toBe(1);
+  expect(renamed.stderr).toContain(`${helper}: the identifier is not ${identifier}`);
 });
 
 test("fails a Mach-O whose signature does not verify, in Contents/Resources too", async () => {

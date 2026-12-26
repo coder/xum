@@ -1,4 +1,6 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { CredentialBroker } from "@/node/services/credentialBroker/credentialBroker";
+import { FakeBroker } from "@/node/services/credentialBroker/fakeBroker.testHarness";
+import { afterAll, afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { createServer, Server, type ServerResponse } from "http";
 import * as fs from "fs/promises";
 import * as os from "os";
@@ -586,7 +588,11 @@ interface RotatingAuthServer {
  */
 async function withRotatingAuthServer(
   run: (fixture: RotatingAuthServer) => Promise<void>,
-  options: { metadata?: boolean } = {}
+  options: {
+    metadata?: boolean;
+    /** Every grant has the same tokens, as the credential broker's references look to Xum. */
+    references?: boolean;
+  } = {}
 ): Promise<void> {
   interface Grant {
     current: string;
@@ -600,7 +606,7 @@ async function withRotatingAuthServer(
   let minted = 0;
   let refusal: string | undefined;
   const mint = (grant: Grant, presented?: string) => {
-    minted += 1;
+    if (options.references !== true || minted === 0) minted += 1;
     const tokens = { access_token: `at-${minted}`, refresh_token: `rt-${minted}` };
     grant.previous = presented;
     grant.current = tokens.refresh_token;
@@ -647,6 +653,8 @@ async function withRotatingAuthServer(
       let body = "";
       for await (const chunk of req) body += String(chunk);
       const pathname = (req.url ?? "/").split("?")[0];
+      const bearer = req.headers.authorization?.replace(/^Bearer /, "") ?? "";
+      const accepted = liveAccessTokens.has(bearer);
       const held = holds.get(pathname)?.shift();
       if (held !== undefined) {
         held.arrived();
@@ -658,8 +666,7 @@ async function withRotatingAuthServer(
       };
       const issuer = `http://${req.headers.host ?? ""}`;
       if (pathname === "/mcp") {
-        const bearer = req.headers.authorization?.replace(/^Bearer /, "") ?? "";
-        res.statusCode = liveAccessTokens.has(bearer) ? 202 : 401;
+        res.statusCode = accepted ? 202 : 401;
         res.end();
       } else if (
         pathname === "/.well-known/oauth-authorization-server" &&
@@ -772,6 +779,159 @@ describe("McpOauthService OAuth flows", () => {
     await service.dispose();
     await fs.rm(xumHome, { recursive: true, force: true });
     await fs.rm(projectPath, { recursive: true, force: true });
+  });
+
+  describe("sealCredentials", () => {
+    const fake = new FakeBroker();
+    const broker = new CredentialBroker(fake.launch);
+    const storeFile = () => fs.readFile(path.join(xumHome, "mcp-oauth.json"), "utf-8");
+    const entry = (serverUrl: string, binding: object = {}) => ({
+      serverUrl,
+      updatedAtMs: 1,
+      clientInformation: { client_id: "client", client_secret: "SYNTH-secret", ...binding },
+      tokens: {
+        access_token: "SYNTH-access",
+        refresh_token: "SYNTH-refresh",
+        id_token: "SYNTH-id",
+        token_type: "Bearer",
+        ...binding,
+      },
+    });
+    const writeStore = (
+      ...entries: Array<
+        Omit<ReturnType<typeof entry>, "clientInformation"> & { clientInformation: object }
+      >
+    ) =>
+      fs.writeFile(
+        path.join(xumHome, "mcp-oauth.json"),
+        JSON.stringify({
+          version: 2,
+          entries: Object.fromEntries(entries.map((value) => [value.serverUrl, value])),
+        })
+      );
+    const binding = {
+      authorization_server: "https://auth.test",
+      token_endpoint: "https://auth.test/token",
+    };
+
+    afterAll(async () => {
+      broker.dispose();
+      await fake.crash();
+    });
+    beforeEach(() => fake.values.clear());
+
+    test("moves a sign-in as a whole and binds each secret to its place", async () => {
+      await writeStore(entry("https://mcp.test/mcp", binding));
+      expect(await service.sealCredentials(broker)).toEqual({ sealed: 3, kept: [] });
+      expect(await storeFile()).not.toContain("SYNTH");
+      const stored = [...fake.values].map(([id, { value, label: _label, ...use }]) => ({
+        id,
+        value,
+        use,
+      }));
+      expect(stored.map(({ value, use }) => ({ value, use }))).toEqual([
+        {
+          value: "SYNTH-access",
+          use: {
+            origins: ["https://mcp.test"],
+            routes: [
+              "GET /mcp/",
+              "GET /mcp",
+              "POST /mcp/",
+              "POST /mcp",
+              "DELETE /mcp/",
+              "DELETE /mcp",
+            ],
+            follow: true,
+            headers: ["authorization"],
+          },
+        },
+        {
+          value: "SYNTH-refresh",
+          use: {
+            exchange: ["https://auth.test/token"],
+            grants: { access_token: stored[0].id, refresh_token: "self" },
+          },
+        },
+        { value: "SYNTH-secret", use: { exchange: ["https://auth.test/token"] } },
+      ]);
+      expect(await service.getAuthStatus({ serverUrl: "https://mcp.test/mcp" })).toMatchObject({
+        isLoggedIn: true,
+        hasRefreshToken: true,
+      });
+      expect(await service.sealCredentials(broker)).toEqual({ sealed: 0, kept: [] });
+    });
+
+    test("keeps a sign-in whose token endpoint is unknown, and moves the others", async () => {
+      await writeStore(entry("https://old.test/mcp"), entry("https://mcp.test/mcp", binding));
+      expect(await service.sealCredentials(broker)).toMatchObject({
+        sealed: 3,
+        kept: [{ serverUrl: "https://old.test/mcp" }],
+      });
+      const { entries } = JSON.parse(await storeFile()) as { entries: Record<string, unknown> };
+      expect(entries["https://old.test/mcp"]).toEqual(entry("https://old.test/mcp"));
+      expect(fake.values.size).toBe(3);
+    });
+
+    test("mapSecrets puts every secret back, and does not save when nothing changes", async () => {
+      const before = entry("https://mcp.test/mcp", binding);
+      await writeStore(before);
+      await service.sealCredentials(broker);
+      await service.mapSecrets((value) => fake.values.get(value)?.value ?? value);
+      const { entries } = JSON.parse(await storeFile()) as { entries: Record<string, unknown> };
+      // The ID token has no use, so the import dropped it.
+      const { id_token: _dropped, ...tokens } = before.tokens;
+      expect(entries["https://mcp.test/mcp"]).toMatchObject({ ...before, tokens });
+
+      const { mtimeMs, ino } = await fs.stat(path.join(xumHome, "mcp-oauth.json"));
+      await service.mapSecrets((value) => value);
+      const after = await fs.stat(path.join(xumHome, "mcp-oauth.json"));
+      expect([after.mtimeMs, after.ino]).toEqual([mtimeMs, ino]);
+    });
+
+    test("leaves a sign-in that is being renewed until the renewal is saved", async () => {
+      await withRotatingAuthServer(async (server) => {
+        const tokens = { ...server.issue(), token_type: "Bearer" };
+        const stored = entry(server.serverUrl, { ...tokens, token_endpoint: undefined });
+        await writeStore({ ...stored, clientInformation: { client_id: "client" } });
+        const send = await connect(service, server.serverUrl);
+        server.expireAccessTokens();
+        const held = server.hold("/token");
+        const sent = send();
+        await held.arrived;
+        expect((await service.sealCredentials(broker)).sealed).toBe(0);
+        const replace = mock(() => Promise.resolve());
+        const refused = await service.withoutRenewals(replace).catch(String);
+        expect(refused).toContain("renewing an MCP sign-in");
+        expect(replace).not.toHaveBeenCalled();
+        held.release();
+        await sent;
+        // The renewed pair is stored: the import did not make the renewal drop it.
+        expect(await storeFile()).toContain("rt-2");
+      });
+    });
+
+    test("a renewal waits while the stored secrets are replaced", async () => {
+      await withRotatingAuthServer(async (server) => {
+        const tokens = { ...server.issue(), token_type: "Bearer" };
+        const stored = entry(server.serverUrl, { ...tokens, token_endpoint: undefined });
+        await writeStore({ ...stored, clientInformation: { client_id: "client" } });
+        const send = await connect(service, server.serverUrl);
+        server.expireAccessTokens();
+        const refused = server.hold("/mcp");
+        let sent: Promise<unknown> | undefined;
+        await service.withoutRenewals(async () => {
+          sent = send();
+          await refused.arrived;
+          refused.release();
+          // Long enough for a renewal that does not wait to reach the server.
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          expect(server.tokenRequests).toHaveLength(0);
+        });
+        await sent;
+        expect(await storeFile()).toContain("rt-2");
+      });
+    });
   });
 
   test("API helpers default global scope and derive callback origins", async () => {
@@ -1843,22 +2003,52 @@ describe("McpOauthService OAuth flows", () => {
       }
     );
 
-    test("a connection refused with a bearer that another connection already renewed sends no refresh", async () => {
+    test("a connection refused while the SDK stamps the grant with its issuer joins the renewal", async () => {
       await withRotatingAuthServer(async (fixture) => {
+        // From before the upgrade: without an issuer, so the SDK saves the grant before it renews it.
         const grant = fixture.issue();
         await seed(fixture.serverUrl, client, grant);
         fixture.expireAccessTokens();
-        // The server is slow to refuse one connection's request...
+        const exchange = fixture.hold("/token");
+        const first = request(fixture.serverUrl);
+        await exchange.arrived;
         const refusal = fixture.hold("/mcp");
-        const slow = request(fixture.serverUrl);
+        const second = request(fixture.serverUrl);
         await refusal.arrived;
-        // ...and meanwhile another connection is refused and renews the grant.
-        await request(fixture.serverUrl);
         refusal.release();
-        await slow;
+        // Long enough for a second renewal to reach the server.
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        exchange.release();
+        await Promise.all([first, second]);
         expect(refreshed(fixture)).toEqual([grant.refresh_token]);
       });
     });
+
+    test.each([
+      ["replaced", false],
+      ["renewed behind the same reference", true],
+    ])(
+      "a connection refused with a bearer that another connection already %s sends no refresh",
+      async (_how, references) => {
+        await withRotatingAuthServer(
+          async (fixture) => {
+            const grant = fixture.issue();
+            await seed(fixture.serverUrl, client, grant);
+            fixture.expireAccessTokens();
+            // The server is slow to refuse one connection's request...
+            const refusal = fixture.hold("/mcp");
+            const slow = request(fixture.serverUrl);
+            await refusal.arrived;
+            // ...and meanwhile another connection is refused and renews the grant.
+            await request(fixture.serverUrl);
+            refusal.release();
+            await slow;
+            expect(refreshed(fixture)).toEqual([grant.refresh_token]);
+          },
+          { references }
+        );
+      }
+    );
 
     test.each([
       ["new tokens", undefined],

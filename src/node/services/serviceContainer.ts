@@ -70,6 +70,8 @@ import type { McpOauthService } from "@/node/services/mcpOauthService";
 import type { HeartbeatService } from "@/node/services/heartbeatService";
 import type { AgentStatusService } from "@/node/services/agentStatusService";
 import type { BashAiProxyService } from "@/node/services/bashAiProxy/bashAiProxyService";
+import { appCredentialBroker } from "@/node/services/credentialBroker/appCredentialBroker";
+import { CredentialProtection } from "@/node/services/credentialBroker/credentialProtection";
 import type { XumToolBridgeService } from "@/node/services/xumToolBridge/xumToolBridgeService";
 import type {
   IdleCompactionService,
@@ -310,6 +312,7 @@ export class ServiceContainer {
   public readonly heartbeatService: HeartbeatService;
   public readonly agentStatusService: AgentStatusService;
   public readonly bashAiProxy: BashAiProxyService;
+  public readonly credentialProtection: CredentialProtection;
   public readonly workspaceCli: WorkspaceCliHost;
   public readonly xumToolBridge: XumToolBridgeService;
   // Shared between initializeCore() and runStartupHousekeeping() so the completion log still
@@ -436,6 +439,14 @@ export class ServiceContainer {
     this.heartbeatService = get(Heartbeat);
     this.agentStatusService = get(AgentStatus);
     this.bashAiProxy = get(BashAiProxy);
+    this.credentialProtection = new CredentialProtection({
+      broker: appCredentialBroker,
+      config: this.config,
+      store: this.providersConfigStore,
+      leases: this.fileLeaseManager,
+      codexOauthService: this.codexOauthService,
+      mcpOauthService: this.mcpOauthService,
+    });
     this.xumToolBridge = get(XumToolBridge);
     this.workspaceCli = new WorkspaceCliHost(
       {
@@ -487,6 +498,17 @@ export class ServiceContainer {
     {
       name: "coderOauthService.separateDiscoveredModels",
       run: () => this.coderOauthService.separateDiscoveredModelsOnce(),
+      bestEffort: true,
+    },
+    // After the coder migration, which rewrites the same file. The subscription covers a key that
+    // the user enters later, and one that a hand edit or an older Xum puts in the file.
+    {
+      name: "credentialProtection.start",
+      run: () => {
+        this.providerService.onConfigChanged(() => void this.credentialProtection.protect());
+        this.mcpOauthService.onCredentialsSaved = () => void this.credentialProtection.protect();
+        return this.credentialProtection.start();
+      },
       bestEffort: true,
     },
     {
@@ -846,6 +868,7 @@ export class ServiceContainer {
       perfFlightRecorder: this.perfFlightRecorder,
       perfCaptures: this.perfCaptures,
       agentResourceLimits: this.agentResourceLimits,
+      credentialProtection: this.credentialProtection,
       agentSandbox: this.agentSandbox,
       perfReports: this.perfReports,
       sessionTapes: this.sessionTapes,
@@ -1103,6 +1126,7 @@ export class ServiceContainer {
     shutdownStep("copilotOauthService.dispose", () => this.copilotOauthService.dispose());
     shutdownStep("serverAuthService.dispose", () => this.serverAuthService.dispose());
     shutdownStep("providerService.dispose", () => this.providerService.dispose());
+    shutdownStep("credentialBroker.dispose", () => appCredentialBroker.dispose());
     await shutdownStep("backgroundProcessManager.terminateAll", () =>
       this.backgroundProcessManager.terminateAll()
     );

@@ -399,7 +399,8 @@ struct DemoBreadthTests {
 
         let secret: JSONValue = ["key": "REGISTRY_TOKEN", "value": "placeholder"]
         try await client.call("secrets/update", ["projectPath": .string(project), "secrets": [secret]])
-        #expect(try await perform(SecretCalls.get(project)) == [secret])
+        // As on a server, a stored value never comes back.
+        #expect(try await perform(SecretCalls.get(project)) == [["key": "REGISTRY_TOKEN", "value": "xum-saved-secret:REGISTRY_TOKEN"]])
         #expect(try await perform(SecretCalls.get(nil)) == [])
 
         let idle = IdleCompactionStore(projectPath: project) { try await perform($0) }

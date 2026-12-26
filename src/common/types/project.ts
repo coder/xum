@@ -106,6 +106,8 @@ export interface ProjectsConfig {
    * `claude -p` bill the Xum API key instead of a subscription login.
    */
   bashAiProxyEnabled?: boolean;
+  /** "file" keeps provider credentials in the config files. Absent = in the keychain. */
+  credentialStorage?: "file";
   /**
    * Expose the `heartbeat` tool so agents can schedule their own recurring (paid) turns.
    * Absent = off; users opt in from Settings.

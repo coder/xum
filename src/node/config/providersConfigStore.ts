@@ -11,6 +11,7 @@ import type {
 } from "@/common/config/schemas/providersConfig";
 import { log } from "@/node/services/log";
 import { ensurePrivateDirSync } from "@/node/utils/fs";
+import { dehydrateCredentialRefs, hydrateCredentialRefs } from "./credentialRefs";
 
 export type ProvidersConfig = CanonicalProvidersConfig | Record<string, ProviderConfig>;
 
@@ -36,7 +37,7 @@ export class ProvidersConfigStore {
       try: (): ProvidersConfig | null => {
         if (fs.existsSync(this.providersFile)) {
           const data = fs.readFileSync(this.providersFile, "utf-8");
-          return jsonc.parse(data) as ProvidersConfig;
+          return hydrateCredentialRefs(jsonc.parse(data) as ProvidersConfig);
         }
         return null;
       },
@@ -49,6 +50,22 @@ export class ProvidersConfigStore {
         })
       )
     );
+  }
+
+  /**
+   * loadProvidersConfig for a caller that gives up or overwrites what the file does not name: a
+   * file that is unreadable or damaged throws. Null means that there is no file.
+   */
+  readProvidersConfig(): ProvidersConfig | null {
+    if (!fs.existsSync(this.providersFile)) return null;
+    const errors: jsonc.ParseError[] = [];
+    const config: unknown = jsonc.parse(fs.readFileSync(this.providersFile, "utf-8"), errors, {
+      allowTrailingComma: true,
+    });
+    if (errors.length > 0 || typeof config !== "object" || config === null) {
+      throw new Error("providers.jsonc is not valid JSON");
+    }
+    return hydrateCredentialRefs(config as ProvidersConfig);
   }
 
   /**
@@ -179,7 +196,7 @@ export class ProvidersConfigStore {
           ensurePrivateDirSync(this.rootDir);
         }
 
-        const jsonString = JSON.stringify(config, null, 2);
+        const jsonString = JSON.stringify(dehydrateCredentialRefs(config), null, 2);
 
         const contentWithComments = `// Providers configuration for xum
 // Configure your AI providers here

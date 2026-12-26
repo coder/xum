@@ -102,6 +102,8 @@ export interface OrpcServerOptions {
   onOrpcError?: (error: unknown, options: unknown) => void;
   /** Optional bearer token for HTTP auth (used if router not provided) */
   authToken?: string;
+  /** The token in server.lock: works like authToken, and only for this run of the server. */
+  lockToken?: string;
   /** Optional pre-created router (if not provided, creates router(authToken)) */
   router?: AppRouter;
   /** Desktop bridge upgrade/shutdown hooks for /desktop/ws */
@@ -169,6 +171,27 @@ function extractBearerToken(header: string | undefined): string | null {
   if (!header?.toLowerCase().startsWith("bearer ")) return null;
   const token = header.slice(7).trim();
   return token.length ? token : null;
+}
+
+type ServerTokens = Pick<OrpcServerOptions, "authToken" | "lockToken">;
+
+/** Turns the lock token into authToken, the only one that the token checks know. */
+function acceptLockToken(
+  headers: http.IncomingHttpHeaders,
+  { authToken, lockToken }: ServerTokens
+): http.IncomingHttpHeaders {
+  const presented = extractBearerToken(headers.authorization);
+  if (authToken && lockToken && presented && safeEq(presented, lockToken)) {
+    headers.authorization = `Bearer ${authToken.trim()}`;
+  }
+  return headers;
+}
+
+function acceptLockTokenMiddleware(tokens: ServerTokens): express.RequestHandler {
+  return (req, _res, next) => {
+    acceptLockToken(req.headers, tokens);
+    next();
+  };
 }
 function escapeHtmlAttribute(value: string): string {
   return value
@@ -986,6 +1009,7 @@ export async function createOrpcServer({
   host = "127.0.0.1",
   port = 0,
   authToken,
+  lockToken,
   context,
   serveStatic = false,
   allowHttpOrigin = false,
@@ -1015,6 +1039,9 @@ export async function createOrpcServer({
 }: OrpcServerOptions): Promise<OrpcServer> {
   // Express app setup
   const app = express();
+  const tokens = { authToken, lockToken };
+  app.use(acceptLockTokenMiddleware(tokens));
+
   app.use((req, res, next) => {
     const requestPath = splitRequestUrlPathAndQuery(req.url);
     if (requestPath && isValidUrlPathname(requestPath.pathname)) {
@@ -1908,7 +1935,7 @@ export async function createOrpcServer({
       socket.isAlive = true;
     });
 
-    const headers = extractWsHeaders(req);
+    const headers = acceptLockToken(extractWsHeaders(req), tokens);
     // Use Object.defineProperties to copy all property descriptors from
     // the base context as own-properties (required by oRPC's internal
     // property enumeration) while preserving any lazily-resolving getters.

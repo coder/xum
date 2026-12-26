@@ -14,6 +14,7 @@
  * contract (a cancelled flow must never commit a replacement login) is
  * preserved structurally rather than re-derived.
  */
+import { brokeredInit } from "@/node/services/credentialBroker/brokeredInit";
 import * as crypto from "crypto";
 import type http from "node:http";
 import { Duration, Effect, Fiber, Schema } from "effect";
@@ -110,6 +111,35 @@ interface CoderOauthClient {
 }
 
 /** Token endpoint result; invalidGrant distinguishes dead refresh tokens from transient errors. */
+type CoderTokenRequest = {
+  deploymentUrl: string;
+  sessionId: string;
+  client: CoderOauthClient;
+} & (
+  | { kind: "exchange"; code: string; redirectUri: string; codeVerifier: string }
+  | { kind: "refresh"; refreshToken: string }
+);
+
+/** The form of a token request, with the stored credentials in it (see brokeredInit). */
+function buildCoderTokenRequest(input: CoderTokenRequest): {
+  body: URLSearchParams;
+  secrets: string[];
+} {
+  const { clientId, clientSecret } = input.client;
+  if (input.kind === "refresh") {
+    const { refreshToken } = input;
+    return {
+      body: buildCoderRefreshBody({ clientId, clientSecret, refreshToken }),
+      secrets: [clientSecret, refreshToken],
+    };
+  }
+  const { code, redirectUri, codeVerifier } = input;
+  return {
+    body: buildCoderTokenExchangeBody({ clientId, clientSecret, code, redirectUri, codeVerifier }),
+    secrets: [clientSecret],
+  };
+}
+
 type CoderTokenRequestResult =
   | { success: true; auth: CoderOauthAuth }
   | { success: false; error: string; invalidGrant: boolean };
@@ -1414,19 +1444,25 @@ export class CoderOauthService {
       const response = yield* Effect.tryPromise({
         // async thunk: mirrors the old `await fetch(...)` coercion (see above).
         try: async () =>
-          fetch(registrationClientUri, {
-            method: "PUT",
-            headers: {
-              "Content-Type": "application/json",
-              Accept: "application/json",
-              Authorization: `Bearer ${registrationAccessToken}`,
-            },
-            body: JSON.stringify({
-              ...buildCoderClientMetadata(redirectUri),
-              client_id: stored.clientId,
-            }),
-            signal: AbortSignal.timeout(CLIENT_UPDATE_TIMEOUT_MS),
-          }),
+          fetch(
+            registrationClientUri,
+            brokeredInit(
+              {
+                method: "PUT",
+                headers: {
+                  "Content-Type": "application/json",
+                  Accept: "application/json",
+                  Authorization: `Bearer ${registrationAccessToken}`,
+                },
+                body: JSON.stringify({
+                  ...buildCoderClientMetadata(redirectUri),
+                  client_id: stored.clientId,
+                }),
+                signal: AbortSignal.timeout(CLIENT_UPDATE_TIMEOUT_MS),
+              },
+              [registrationAccessToken]
+            )
+          ),
         catch: (error) => {
           // Thrown before any response arrived (timeout / connection error): the
           // deployment may have received the request and could still commit it.
@@ -1914,7 +1950,7 @@ export class CoderOauthService {
         // yet the exchange already consumed the stored refresh token. Like the
         // CAS-lost path below, revoke the orphaned rotation (best-effort) so a
         // full-privilege token no tracking references cannot stay alive.
-        yield* self.revokeTokensEffect(result.auth.deploymentUrl, result.auth);
+        yield* self.revokeReplacementEffect(result.auth, current);
         return yield* Effect.fail(new CoderOauthError({ reason: persistResult.error }));
       }
 
@@ -1974,23 +2010,7 @@ export class CoderOauthService {
    */
   private requestTokensEffect(
     tokenEndpoint: string,
-    input:
-      | {
-          kind: "exchange";
-          deploymentUrl: string;
-          sessionId: string;
-          client: CoderOauthClient;
-          code: string;
-          redirectUri: string;
-          codeVerifier: string;
-        }
-      | {
-          kind: "refresh";
-          deploymentUrl: string;
-          sessionId: string;
-          client: CoderOauthClient;
-          refreshToken: string;
-        },
+    input: CoderTokenRequest,
     // Always time-bounded; exchanges additionally pass the flow's abort
     // signal so Cancel/flow-timeout kills the in-flight round-trip.
     signal?: AbortSignal
@@ -2003,28 +2023,21 @@ export class CoderOauthService {
         // inside the pre-Effect try/catch, so sync throws must take the same
         // caught path (and mock fetches may return non-Promises).
         try: async () => {
-          const body =
-            input.kind === "exchange"
-              ? buildCoderTokenExchangeBody({
-                  clientId: input.client.clientId,
-                  clientSecret: input.client.clientSecret,
-                  code: input.code,
-                  redirectUri: input.redirectUri,
-                  codeVerifier: input.codeVerifier,
-                })
-              : buildCoderRefreshBody({
-                  clientId: input.client.clientId,
-                  clientSecret: input.client.clientSecret,
-                  refreshToken: input.refreshToken,
-                });
-
+          const { body, secrets } = buildCoderTokenRequest(input);
           const timeoutSignal = AbortSignal.timeout(TOKEN_REQUEST_TIMEOUT_MS);
-          return await fetch(tokenEndpoint, {
-            method: "POST",
-            headers: { "Content-Type": "application/x-www-form-urlencoded" },
-            body,
-            signal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal,
-          });
+          return await fetch(
+            tokenEndpoint,
+            brokeredInit(
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/x-www-form-urlencoded" },
+                body,
+                signal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal,
+              },
+              secrets,
+              { exchange: true }
+            )
+          );
         },
         catch: (error) =>
           new CoderOauthError({
@@ -2097,6 +2110,19 @@ export class CoderOauthService {
     );
   }
 
+  /**
+   * Revokes the tokens that `replacement` got, while `stored` stays the saved login. The credential
+   * broker replaces a token in place: the saved reference then names the new one, so it must live.
+   */
+  private revokeReplacementEffect(
+    replacement: CoderOauthAuth,
+    stored: CoderOauthAuth
+  ): Effect.Effect<void> {
+    return replacement.refresh === stored.refresh
+      ? Effect.void
+      : this.revokeTokensEffect(replacement.deploymentUrl, replacement);
+  }
+
   /** Best-effort RFC 7009 revocation; failures are logged, never surfaced. */
   private revokeTokensEffect(
     deploymentUrl: string,
@@ -2110,12 +2136,19 @@ export class CoderOauthService {
         body.set("token", auth.refresh);
         body.set("client_id", auth.clientId);
         body.set("client_secret", auth.clientSecret);
-        await fetch(`${deploymentUrl}/oauth2/revoke`, {
-          method: "POST",
-          headers: { "Content-Type": "application/x-www-form-urlencoded" },
-          body,
-          signal: AbortSignal.timeout(REVOKE_TIMEOUT_MS),
-        });
+        await fetch(
+          `${deploymentUrl}/oauth2/revoke`,
+          brokeredInit(
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/x-www-form-urlencoded" },
+              body,
+              signal: AbortSignal.timeout(REVOKE_TIMEOUT_MS),
+            },
+            [auth.refresh, auth.clientSecret],
+            { exchange: true }
+          )
+        );
       },
       catch: getErrorMessage,
     }).pipe(
@@ -2149,13 +2182,22 @@ export class CoderOauthService {
         // async thunk: mirrors the old `await fetch(...)` coercion (see above).
         // Interruption (dispose(), #5762) aborts the request too.
         try: async (interrupted) =>
-          fetch(`${auth.deploymentUrl}${CODER_AI_PROVIDERS_PATH}`, {
-            headers: {
-              Authorization: `Bearer ${auth.access}`,
-              Accept: "application/json",
-            },
-            signal: AbortSignal.any([interrupted, AbortSignal.timeout(CATALOG_FETCH_TIMEOUT_MS)]),
-          }),
+          fetch(
+            `${auth.deploymentUrl}${CODER_AI_PROVIDERS_PATH}`,
+            brokeredInit(
+              {
+                headers: {
+                  Authorization: `Bearer ${auth.access}`,
+                  Accept: "application/json",
+                },
+                signal: AbortSignal.any([
+                  interrupted,
+                  AbortSignal.timeout(CATALOG_FETCH_TIMEOUT_MS),
+                ]),
+              },
+              [auth.access]
+            )
+          ),
         catch: getErrorMessage,
       });
       if (!response.ok) {
@@ -2235,10 +2277,16 @@ export class CoderOauthService {
           if (coderGatewayWireProtocol(provider.type) === "anthropic") {
             headers["anthropic-version"] = "2023-06-01";
           }
-          return await fetch(`${coderAibridgeBaseUrl(auth.deploymentUrl, providerName)}/models`, {
-            headers,
-            signal: AbortSignal.timeout(CATALOG_FETCH_TIMEOUT_MS),
-          });
+          return await fetch(
+            `${coderAibridgeBaseUrl(auth.deploymentUrl, providerName)}/models`,
+            brokeredInit(
+              {
+                headers,
+                signal: AbortSignal.timeout(CATALOG_FETCH_TIMEOUT_MS),
+              },
+              [auth.access]
+            )
+          );
         },
         catch: getErrorMessage,
       });

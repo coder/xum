@@ -9,6 +9,31 @@ export type Secret = z.infer<typeof SecretSchema>;
  */
 export type SecretsConfig = Record<string, Secret[]>;
 
+const SAVED_SECRET_PREFIX = "xum-saved-secret:";
+
+/**
+ * What the API returns in place of a secret's value: clients never get a stored value back. It is
+ * a plain string because older clients drop a row whose value they cannot read, and their next save
+ * would delete the secret. Sent back in an update, it keeps the value stored under `key`, also when
+ * the row has a new key.
+ */
+export function savedSecretMarker(key: string): string {
+  return `${SAVED_SECRET_PREFIX}${key}`;
+}
+
+/** The key whose stored value `value` stands for, or undefined for any other value. */
+export function savedSecretKey(value: unknown): string | undefined {
+  return typeof value === "string" && value.startsWith(SAVED_SECRET_PREFIX)
+    ? value.slice(SAVED_SECRET_PREFIX.length)
+    : undefined;
+}
+
+export function withoutSecretValues(secrets: Secret[]): Secret[] {
+  return secrets.map((secret) =>
+    typeof secret.value === "string" ? { ...secret, value: savedSecretMarker(secret.key) } : secret
+  );
+}
+
 export function isSecretReferenceValue(value: unknown): value is { secret: string } {
   return (
     typeof value === "object" &&

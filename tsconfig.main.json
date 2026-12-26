@@ -19,6 +19,7 @@
     "src/cli/server.ts",
     "src/cli/acp.ts",
     "src/cli/tool.ts",
+    "src/cli/credentials.ts",
     "src/desktop/**/*",
     "src/node/**/*",
     "src/common/**/*"

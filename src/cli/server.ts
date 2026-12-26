@@ -18,6 +18,7 @@ import { SERVICE_TEARDOWN_BUDGET_MS } from "@/constants/terminationTimeouts";
 import type { BrowserWindow } from "electron";
 import { Command } from "commander";
 import { validateProjectPath } from "@/node/utils/pathUtils";
+import { ignoreInspectorSignal } from "@/node/utils/ignoreInspectorSignal";
 import { VERSION } from "@/version";
 import { getParseOptions } from "./argv";
 import { resolveServerAuthToken } from "./serverAuthToken";
@@ -31,6 +32,9 @@ import {
   createRowTreeClient,
   defaultRowTreeWorkerPath,
 } from "@/node/orpc/staticWorkspaceView/rowTreeClient";
+
+// The Docker image starts here, not in cli/index.ts.
+ignoreInspectorSignal();
 
 // Server-mode crashes can terminate the process before the async logger flushes,
 // so these top-level hooks mirror fatal details into mux.log synchronously.

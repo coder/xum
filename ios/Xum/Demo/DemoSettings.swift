@@ -55,7 +55,13 @@ extension DemoServer {
             guard let url = body?["serverUrl"] else { return .badRequest }
             return .ok(["serverUrl": url, "isLoggedIn": false, "hasRefreshToken": false])
 
-        case "secrets/get": return .ok(.array(state.secrets[body?["projectPath"]?.string ?? ""] ?? []))
+        case "secrets/get":
+            // The server never returns a stored value (withoutSecretValues in secrets.ts).
+            return .ok(.array((state.secrets[body?["projectPath"]?.string ?? ""] ?? []).map { row in
+                guard case var .object(secret) = row, let key = secret["key"]?.string, secret["value"]?.string != nil else { return row }
+                secret["value"] = .string("xum-saved-secret:" + key)
+                return .object(secret)
+            }))
         case "secrets/update":
             guard let secrets = body?["secrets"]?.array else { return .badRequest }
             state.secrets[body?["projectPath"]?.string ?? ""] = secrets

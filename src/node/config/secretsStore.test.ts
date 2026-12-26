@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { secretsToRecord } from "@/common/types/secrets";
+import { secretsToRecord, withoutSecretValues } from "@/common/types/secrets";
 import { SecretsStore } from "./secretsStore";
 
 describe("SecretsStore", () => {
@@ -303,6 +303,46 @@ describe("SecretsStore", () => {
       expect(await secretsToRecord(secretsStore.getEffectiveSecrets(projectPath))).toEqual({
         TOKEN: "abc",
       });
+    });
+
+    it("keeps stored values for the markers that a client sends back", async () => {
+      const secretsFile = path.join(tempDir, "secrets.json");
+      const onDisk = () =>
+        (JSON.parse(fs.readFileSync(secretsFile, "utf-8")) as Record<string, unknown>).__global__;
+      await secretsStore.updateGlobalSecrets([
+        { key: "KEEP", value: "keep-value" },
+        { key: "RENAME", value: "rename-value", injectAll: true },
+        { key: "REPLACE", value: "old-value" },
+      ]);
+
+      const [keep, rename, replace] = withoutSecretValues(secretsStore.getGlobalSecrets());
+      expect(JSON.stringify([keep, rename, replace])).not.toContain("-value");
+      await secretsStore.updateGlobalSecrets([
+        keep,
+        { ...rename, key: "RENAMED" },
+        { ...replace, value: "new-value" },
+      ]);
+      const saved = [
+        { key: "KEEP", value: "keep-value" },
+        { key: "RENAMED", value: "rename-value", injectAll: true },
+        { key: "REPLACE", value: "new-value" },
+      ];
+      expect(onDisk()).toEqual(saved);
+
+      // A marker for a secret that another client removed must not be stored as the value.
+      const update = secretsStore.updateGlobalSecrets([keep, rename]);
+      expect(update).rejects.toThrow("The saved value of RENAME is gone");
+      await update.catch(() => undefined);
+      expect(onDisk()).toEqual(saved);
+    });
+
+    it("does not resolve a marker with the value of another scope", async () => {
+      await secretsStore.updateGlobalSecrets([{ key: "TOKEN", value: "global-value" }]);
+      const marker = withoutSecretValues(secretsStore.getGlobalSecrets());
+      const update = secretsStore.updateProjectSecrets("/repo", marker);
+      expect(update).rejects.toThrow("is gone");
+      await update.catch(() => undefined);
+      expect(secretsStore.getProjectSecrets("/repo")).toEqual([]);
     });
   });
 });

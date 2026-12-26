@@ -206,6 +206,8 @@ export const AppConfigOnDiskSchema = z
     toolSearchEnabled: z.boolean().optional(),
     /** Route AI calls from bash tool commands through Xum's cost-tracking proxy. Absent = off. */
     bashAiProxyEnabled: z.boolean().optional(),
+    /** "file" keeps provider credentials in the config files. Absent = in the keychain. */
+    credentialStorage: z.literal("file").optional().catch(undefined),
     /** Expose the `heartbeat` tool so agents can schedule their own recurring turns. Absent = off. */
     agentHeartbeatsEnabled: z.boolean().optional(),
     heartbeatDefaultPrompt: z.string().optional(),

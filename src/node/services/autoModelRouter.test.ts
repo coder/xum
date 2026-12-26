@@ -25,6 +25,7 @@ import {
   DEFAULT_AUTO_MODEL_ROUTING_EVALUATION_MODEL,
   TYPESAFE_PROVIDER_KEY,
 } from "@/constants/autoModelRouting";
+import { providerDispatcher } from "@/node/utils/network/providerDispatcher";
 
 const TIERS = DEFAULT_AUTO_MODEL_ROUTING_TIERS.map((tier) => ({ ...tier }));
 const EVALUATION_MODEL = DEFAULT_AUTO_MODEL_ROUTING_EVALUATION_MODEL;
@@ -473,9 +474,11 @@ describe("evaluation model factory", () => {
     async (evaluationModel, expectedPath, reply) => {
       // A configured base URL keeps the SDKs from reading the host's *_BASE_URL env.
       const paths: string[] = [];
+      const dispatchers: unknown[] = [];
       spyOn(globalThis, "fetch").mockImplementation(
         Object.assign(
-          (input: Parameters<typeof fetch>[0]) => {
+          (input: Parameters<typeof fetch>[0], init?: { dispatcher?: unknown }) => {
+            dispatchers.push(init?.dispatcher);
             paths.push(new URL(input instanceof Request ? input.url : String(input)).pathname);
             return Promise.resolve(
               new Response(JSON.stringify(reply), {
@@ -491,6 +494,8 @@ describe("evaluation model factory", () => {
       const router = new AutoModelRouter(deps({ [provider]: { apiKey: "sk-test", baseUrl } }));
       const result = await router.classify({ prompt: "x", tiers: TIERS, evaluationModel });
       expect(paths).toEqual([expectedPath]);
+      // It adds a key that the credential broker holds.
+      expect(dispatchers).toEqual([providerDispatcher]);
       expect(result).toMatchObject({ success: true, data: { tierId: "hard" } });
     }
   );

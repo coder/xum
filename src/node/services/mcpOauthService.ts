@@ -1,3 +1,9 @@
+import { credentialFetch } from "@/node/services/credentialBroker/brokeredInit";
+import type { CredentialBroker } from "@/node/services/credentialBroker/credentialBroker";
+import {
+  hasPlainMcpSecret,
+  sealMcpCredentials,
+} from "@/node/services/credentialBroker/sealMcpCredentials";
 import * as crypto from "crypto";
 import assert from "@/common/utils/assert";
 import { getOwn } from "@/common/utils/getOwn";
@@ -295,7 +301,7 @@ async function pluginFlowDiscoveryState(
 /** `fetch` whose requests also end when `signal` aborts. */
 function abortableFetch(signal: AbortSignal): FetchLike {
   return (url, init) =>
-    fetch(url, {
+    credentialFetch(url, {
       ...init,
       signal: init?.signal ? AbortSignal.any([init.signal, signal]) : signal,
     });
@@ -630,7 +636,7 @@ function sameGrant(a: MCPOAuthTokens | undefined, b: MCPOAuthTokens): boolean {
 interface GrantRenewal {
   serverUrl: string;
   oauth: MCPServerOAuthConfig | undefined;
-  /** The bearer the connection presented; undefined when it had none. */
+  /** The bearer the connection presented (McpOauthService.bearerOf); undefined when it had none. */
   refused: string | undefined;
   /** The SDK's context of the 401: the response, and the connection's URL and fetch. */
   unauthorized: Parameters<NonNullable<AuthProvider["onUnauthorized"]>>[0];
@@ -1266,6 +1272,12 @@ export class McpOauthService {
   private readonly documentServeWatchers = new Set<{ url: string; served: boolean }>();
   /** Renewals under way, by server URL and the bearer the server refused (renewGrant). */
   private readonly renewals = new Map<string, Promise<void>>();
+  /** How often this process renewed the grant of each server (bearerOf). */
+  private readonly renewed = new Map<string, number>();
+  /** Set while new renewals must wait (withoutRenewals). */
+  private renewalsPaused: Promise<void> | undefined;
+  /** Called after a save, which can leave new secrets in the store file. */
+  onCredentialsSaved: () => void = () => undefined;
   private readonly telemetryService?: TelemetryService;
   /** Sends the client document probe (probeClientDocument). */
   private readonly probeStatus: PinnedHttpsStatusProbe;
@@ -1596,8 +1608,9 @@ export class McpOauthService {
     let presented: string | undefined;
     return {
       token: async () => {
-        presented = (await this.readMatchingTokens(normalizedServerUrl, input.oauth))?.access_token;
-        return presented;
+        const tokens = await this.readMatchingTokens(normalizedServerUrl, input.oauth);
+        presented = this.bearerOf(normalizedServerUrl, tokens);
+        return tokens?.access_token;
       },
       onUnauthorized: (unauthorized) =>
         this.renewGrant({
@@ -2369,6 +2382,14 @@ export class McpOauthService {
   }
 
   /**
+   * Names the stored bearer of a server. The credential broker keeps the reference in the store
+   * when a renewal replaces the token behind it, so the number of renewals is part of the name.
+   */
+  private bearerOf(serverUrl: string, tokens: MCPOAuthTokens | undefined): string | undefined {
+    return tokens && JSON.stringify([tokens.access_token, this.renewed.get(serverUrl) ?? 0]);
+  }
+
+  /**
    * Renews the stored grant of a server that refused a connection's bearer (401), then asks for
    * a sign-in when nothing is stored that the connection can present.
    *
@@ -2394,11 +2415,33 @@ export class McpOauthService {
     }
   }
 
+  /**
+   * Runs `fn`, which can replace stored secrets, while no renewal uses the old ones. It does not
+   * wait for one that is under way, because a server can take long to answer.
+   */
+  async withoutRenewals<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.renewals.size > 0) {
+      throw new Error("Xum is renewing an MCP sign-in. Try again in a moment");
+    }
+    const paused = fn();
+    const settled = paused.then(
+      () => undefined,
+      () => undefined
+    );
+    this.renewalsPaused = settled;
+    try {
+      return await paused;
+    } finally {
+      if (this.renewalsPaused === settled) this.renewalsPaused = undefined;
+    }
+  }
+
   private async renewGrantOnce(input: GrantRenewal): Promise<void> {
+    await this.renewalsPaused;
     const grant = await this.readMatchingTokens(input.serverUrl, input.oauth);
     // The refused bearer is no longer the stored one: a renewal that ended before this 401
     // arrived, a sign-in or a sign-out replaced it.
-    if (grant === undefined || grant.access_token !== input.refused) return;
+    if (grant === undefined || this.bearerOf(input.serverUrl, grant) !== input.refused) return;
 
     const { resourceMetadataUrl, scope } = extractWWWAuthenticateParams(
       input.unauthorized.response
@@ -2412,14 +2455,17 @@ export class McpOauthService {
         fetchFn: input.unauthorized.fetchFn,
       }
     );
-    // The grant cannot be renewed: the server needs an interactive sign-in.
-    if (result !== "AUTHORIZED") {
-      await this.invalidateStoredCredentials({
-        serverUrl: input.serverUrl,
-        scope: "tokens",
-        refreshedFrom: grant,
-      });
+    if (result === "AUTHORIZED") {
+      // Not with each save of the tokens: the SDK also saves the old ones, to add their issuer.
+      this.renewed.set(input.serverUrl, (this.renewed.get(input.serverUrl) ?? 0) + 1);
+      return;
     }
+    // The grant cannot be renewed: the server needs an interactive sign-in.
+    await this.invalidateStoredCredentials({
+      serverUrl: input.serverUrl,
+      scope: "tokens",
+      refreshedFrom: grant,
+    });
   }
 
   /**
@@ -2580,6 +2626,8 @@ export class McpOauthService {
       const result = await auth(provider, {
         serverUrl: flow.serverUrlForDiscovery,
         authorizationCode: input.code,
+        // The exchange can present a client secret that the credential broker holds.
+        fetchFn: credentialFetch,
         // RFC 9207 mix-up defense: the SDK compares `iss` to the discovered
         // issuer and requires it when the issuer advertises support. Forward it
         // unmodified; null -> undefined because the SDK treats only undefined as absent.
@@ -2797,6 +2845,7 @@ export class McpOauthService {
     });
     rejectDroppedFlowSave(saved, input.flowGeneration);
     this.endInsufficientScopePrompt(saved, input);
+    if (saved) this.onCredentialsSaved();
   }
 
   /** A stale flow's write, or a refresh's back-stamp of a client another sign-in replaced. */
@@ -2942,6 +2991,63 @@ export class McpOauthService {
       await this.persistStoreBestEffortLocked(reset);
       return reset;
     }
+  }
+
+  /**
+   * Moves the secrets of the store into the credential broker. A sign-in moves as a whole, and one
+   * that is being renewed waits for the next save: the renewal looks for the grant it started from.
+   */
+  async sealCredentials(
+    broker: CredentialBroker
+  ): Promise<{ sealed: number; kept: Array<{ serverUrl: string; reason: string }> }> {
+    const kept: Array<{ serverUrl: string; reason: string }> = [];
+    const ids: string[] = [];
+    const renewing = (serverUrl: string) =>
+      [...this.renewals.keys()].some((key) => (JSON.parse(key) as unknown[])[0] === serverUrl);
+    await this.storeLock.withLock(this.storeFilePath, async () => {
+      const store = await this.ensureStoreLoadedLocked();
+      for (const [serverUrl, credentials] of Object.entries(store.entries)) {
+        if (!hasPlainMcpSecret(credentials) || renewing(serverUrl)) continue;
+        try {
+          const sealed = await sealMcpCredentials(credentials, broker);
+          if (renewing(serverUrl)) {
+            await Promise.allSettled(sealed.ids.map((id) => broker.remove(id)));
+            continue;
+          }
+          store.entries[serverUrl] = sealed.credentials;
+          ids.push(...sealed.ids);
+        } catch (error) {
+          kept.push({ serverUrl, reason: getErrorMessage(error) });
+        }
+      }
+      if (ids.length === 0) return;
+      try {
+        await this.persistStoreLocked(store);
+      } catch (error) {
+        await Promise.allSettled(ids.splice(0).map((id) => broker.remove(id)));
+        throw error;
+      }
+    });
+    return { sealed: ids.length, kept };
+  }
+
+  /** Replaces each secret of the store by `map` of it, and saves the store if one changed. */
+  async mapSecrets(map: (value: string) => string): Promise<void> {
+    await this.storeLock.withLock(this.storeFilePath, async () => {
+      const store = await this.ensureStoreLoadedLocked();
+      let changed = false;
+      const apply = (value: string) => {
+        const next = map(value);
+        changed ||= next !== value;
+        return next;
+      };
+      for (const { tokens, clientInformation: client } of Object.values(store.entries)) {
+        if (tokens) tokens.access_token = apply(tokens.access_token);
+        if (tokens?.refresh_token) tokens.refresh_token = apply(tokens.refresh_token);
+        if (client?.client_secret) client.client_secret = apply(client.client_secret);
+      }
+      if (changed) await this.persistStoreLocked(store);
+    });
   }
 
   private async persistStoreBestEffortLocked(store: McpOauthStoreFile): Promise<void> {

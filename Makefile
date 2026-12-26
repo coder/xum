@@ -418,7 +418,7 @@ SERVICE_WORKER_STAMP_CHECK = grep -Eq '^const BUILD_ID = "[0-9a-f]{12}";$$' dist
 	{ echo "dist/service-worker.js has no build id (scripts/stamp-service-worker.ts did not run)"; exit 1; }
 
 ## Build targets (can run in parallel)
-build: node_modules/.installed src/version.ts build-renderer build-main build-preload build-icons build-static ## Build all targets
+build: node_modules/.installed src/version.ts build-renderer build-main build-preload build-icons build-static build-credential-broker ## Build all targets
 	@$(SERVICE_WORKER_STAMP_CHECK)
 
 .PHONY: update-models
@@ -497,6 +497,26 @@ build-renderer: node_modules/.installed src/version.ts ## Build renderer process
 	@bun scripts/precompress-static.ts dist
 	@# #6867: one service worker cache per build (needs the built index.html and the .br files).
 	@bun scripts/stamp-service-worker.ts dist
+
+.PHONY: build-credential-broker test-credential-broker
+# The helper is optional: without Go, Xum keeps credentials in its config files. The CI jobs that
+# ship Xum set REQUIRE_CREDENTIAL_BROKER=1. GOTOOLCHAIN=local, so no build downloads another Go.
+# macOS builds need cgo for the keychain, so only a Mac makes those; the npm package, which Linux
+# builds, gets them signed (scripts/macos-signing/credential-broker-carrier.sh).
+CREDENTIAL_BROKER_TARGETS_Darwin := darwin/arm64/arm64 darwin/amd64/x64
+CREDENTIAL_BROKER_TARGETS_Linux := linux/amd64/x64 linux/arm64/arm64
+build-credential-broker: ## Build the credential broker helper for this OS (needs Go)
+	@for target in $(CREDENTIAL_BROKER_TARGETS_$(shell uname -s)); do \
+		os=$${target%%/*} arch=$${target##*/} goarch=$${target#*/}; goarch=$${goarch%/*}; \
+		file="$(CURDIR)/dist/native/xum-credential-broker-$$os-$$arch"; \
+		if mkdir -p dist/native && CGO_ENABLED=$$([ "$$os" = darwin ] && echo 1 || echo 0) GOTOOLCHAIN=local \
+			GOOS=$$os GOARCH=$$goarch go build -C broker -trimpath -ldflags "-s -w" -o "$$file" . && chmod 755 "$$file"; then continue; fi; \
+		[ "$${REQUIRE_CREDENTIAL_BROKER:-}" != 1 ] || exit 1; \
+		echo "Skipping the credential broker: it needs the Go version of broker/go.mod"; exit 0; \
+	done
+
+test-credential-broker: ## Test the credential broker helper (needs Go; on macOS with a temporary keychain)
+	@cd broker && test -z "$$(gofmt -l .)" && go vet ./... && go test -race ./...
 
 build-static: ## Copy static assets to dist
 	@echo "Copying static assets..."

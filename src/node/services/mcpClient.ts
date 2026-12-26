@@ -9,6 +9,7 @@ import {
 } from "@modelcontextprotocol/client";
 import { dynamicTool, jsonSchema, type JSONSchema7, type Tool } from "ai";
 import assert from "@/common/utils/assert";
+import { credentialFetch } from "@/node/services/credentialBroker/brokeredInit";
 import {
   advertisedMCPSettingsToolNames,
   parseMCPSettingsCapability,
@@ -351,7 +352,8 @@ function createHttpTransport(config: MCPHttpTransportConfig): Transport {
 
   const options = {
     requestInit,
-    ...(config.fetch !== undefined ? { fetch: config.fetch } : {}),
+    // The stored bearer can be a reference that only the credential broker can turn into a token.
+    fetch: config.fetch ?? credentialFetch,
     ...(config.authProvider !== undefined ? { authProvider: config.authProvider } : {}),
   };
 

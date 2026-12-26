@@ -158,6 +158,7 @@ import {
   type ProviderRequirementError,
 } from "@/node/utils/providerRequirements";
 import type { Dispatcher } from "undici";
+import { isCredentialPlaceholder } from "@/node/config/credentialRefs";
 import { providerDispatcher } from "@/node/utils/network/providerDispatcher";
 import packageJson from "../../../package.json";
 
@@ -246,7 +247,7 @@ export function buildAIProviderRequestHeaders(existingHeaders: HeadersInit | und
  * headersTimeout: 0 to prevent BodyTimeoutError on long-running
  * reasoning models.
  */
-const defaultFetchWithUnlimitedTimeout = (async (
+export const defaultFetchWithUnlimitedTimeout = (async (
   input: RequestInfo | URL,
   init?: RequestInit
 ): Promise<Response> => {
@@ -1955,6 +1956,14 @@ interface CreateModelOptions {
   providersConfig?: ProvidersConfig;
 }
 
+function usesWebSocketTransport(
+  config: Record<string, unknown>,
+  apiKey: string | undefined
+): boolean {
+  // The WebSocket client does not go through the dispatcher that adds a brokered key.
+  return config.webSocketTransportEnabled === true && !isCredentialPlaceholder(apiKey ?? "");
+}
+
 /**
  * Factory responsible for creating AI SDK LanguageModel instances from model strings.
  *
@@ -2687,9 +2696,7 @@ export class ProviderModelFactory {
           const modelTier = openaiGptTier(capabilityModel);
           const baseFetch = getProviderFetch(providerConfig);
           const codexOauthService = self.oauthServices?.codexOauthService;
-          const webSocketTransportEnabled =
-            (providerConfig as { webSocketTransportEnabled?: unknown })
-              .webSocketTransportEnabled === true;
+          const webSocketTransportEnabled = usesWebSocketTransport(providerConfig, resolvedApiKey);
 
           // Wrap fetch so Codex OAuth Responses requests are normalized before
           // they are rerouted from api.openai.com to chatgpt.com's Codex backend.

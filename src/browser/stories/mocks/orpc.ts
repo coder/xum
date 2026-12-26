@@ -8,6 +8,7 @@ import { DEFAULT_GOAL_DEFAULTS, normalizeGoalDefaults, type GoalDefaults } from 
 import type { GoalBoardSnapshot } from "@/common/types/goal";
 import type { MCPSettingValue, MCPSettingsSnapshot } from "@/common/utils/mcpSettings";
 import type { TimelineEvent } from "@/common/orpc/schemas/timeline";
+import type { CredentialStatus } from "@/common/orpc/schemas/credentials";
 import type { AgentResourceLimitsState } from "@/common/orpc/schemas/agentResourceLimits";
 import type { AgentResourceLimits } from "@/common/config/schemas/agentResourceLimits";
 import { patchAgentSandbox, type AgentSandboxPatch } from "@/common/config/schemas/agentSandbox";
@@ -239,6 +240,8 @@ export interface MockORPCClientOptions {
   goalDefaults?: GoalDefaults;
   /** Agent resource limits and their status (Settings → Agents); off when omitted. */
   agentResourceLimits?: AgentResourceLimitsState;
+  /** Settings > Providers > Key storage. */
+  credentialStatus?: CredentialStatus;
   /** Agent sandbox setting and support (Settings → Agents); off and supported when omitted. */
   agentSandbox?: AgentSandboxState;
   /** Initial auto-model-routing tiers for config.getConfig (defaults when omitted). */
@@ -503,6 +506,19 @@ type MockMcpTestResult =
 // (mcpAppViewDomainsStore.ts). Not time-based, since .storybook/preview.tsx freezes Date.
 let mockViewDomainsRevision = 0;
 
+function mockCredentialStatus(storage: CredentialStatus["storage"]): CredentialStatus {
+  return {
+    platform: "macos",
+    storage,
+    protection:
+      storage === "protected"
+        ? { state: "protected" }
+        : { state: "unprotected", reason: "the protection is turned off in Settings" },
+    kept: [],
+    leftovers: [],
+  };
+}
+
 /**
  * Creates a mock ORPC client for Storybook.
  *
@@ -759,6 +775,7 @@ export function createMockORPCClient(options: MockORPCClientOptions = {}): APICl
   let keepScreenAwake = initialKeepScreenAwake;
   let toolSearchEnabled = true;
   let bashAiProxyEnabled = false;
+  let credentialStatus = options.credentialStatus ?? mockCredentialStatus("protected");
   let agentHeartbeatsEnabled = false;
   let runtimeEnablement: Record<string, boolean> = initialRuntimeEnablement ?? {
     local: true,
@@ -2802,6 +2819,13 @@ export function createMockORPCClient(options: MockORPCClientOptions = {}): APICl
             reason: `Unknown tool: ${input.toolName}`,
           },
         }),
+    },
+    credentials: {
+      status: () => Promise.resolve(credentialStatus),
+      setStorage: (input: { storage: "protected" | "file" }) => {
+        credentialStatus = mockCredentialStatus(input.storage);
+        return Promise.resolve({ success: true as const, data: credentialStatus });
+      },
     },
     agentResourceLimits: {
       get: () => Promise.resolve(agentResourceLimitsState),

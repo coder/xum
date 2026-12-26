@@ -33,6 +33,7 @@ import type { McpOauthService } from "@/node/services/mcpOauthService";
 import type { ExperimentsService } from "@/node/services/experimentsService";
 import type { FlightRecorder } from "@/node/services/perf/flightRecorder";
 import type { PerfCaptureService } from "@/node/services/perf/perfCaptureService";
+import type { CredentialProtection } from "@/node/services/credentialBroker/credentialProtection";
 import type { AgentResourceLimitsService } from "@/node/services/agentResourceLimits/agentResourceLimitsService";
 import type { AgentSandboxService } from "@/node/services/agentSandbox/agentSandboxService";
 import type { PerfReportService } from "@/node/services/perf/perfReportService";
@@ -116,6 +117,7 @@ export interface ORPCContext extends WithEffectContext<OrpcEffectServices> {
   perfFlightRecorder: FlightRecorder;
   perfCaptures: PerfCaptureService;
   agentResourceLimits: AgentResourceLimitsService;
+  credentialProtection: CredentialProtection;
   agentSandbox: AgentSandboxService;
   perfReports: PerfReportService;
   sessionTapes: SessionTapeFolderService;

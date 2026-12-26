@@ -149,6 +149,24 @@ describe("sign-app.mjs", () => {
     ]);
   });
 
+  test("gives the credential broker the hardened runtime without entitlements", async () => {
+    const helper = "Contents/Resources/app.asar.unpacked/dist/native/xum-credential-broker-darwin-arm64";
+    await put(helper, thin(MH_EXECUTE));
+
+    expect((await sign([app, entitlements])).rcodesign).toEqual([
+      "sign",
+      "--code-signature-flags",
+      `${helper}@[cpu_type=arm64]:runtime`,
+      "--binary-identifier",
+      `${helper}@[cpu_type=arm64]:com.coder.xum.credential-broker`,
+      "--code-signature-flags",
+      `${helper}@[cpu_type=x86_64]:runtime`,
+      "--binary-identifier",
+      `${helper}@[cpu_type=x86_64]:com.coder.xum.credential-broker`,
+      app,
+    ]);
+  });
+
   test("exits with the status of rcodesign", async () => {
     await put("Contents/MacOS/Test", thin(MH_EXECUTE));
 

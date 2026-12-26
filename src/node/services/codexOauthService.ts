@@ -10,6 +10,7 @@
  * loop is a forked fiber, but its lifecycle is controlled through
  * `finishDeviceFlow`'s abort, not fiber interruption).
  */
+import { brokeredInit } from "@/node/services/credentialBroker/brokeredInit";
 import * as crypto from "crypto";
 import { Duration, Effect, Schema } from "effect";
 import type { Result } from "@/common/types/result";
@@ -561,6 +562,16 @@ export class CodexOauthService {
     this.deviceFlows.clear();
   }
 
+  /** Runs `fn`, which can replace the stored tokens, while no refresh uses the old ones. */
+  async withoutRefreshes<T>(fn: () => Promise<T>): Promise<T> {
+    await using _lock = await this.refreshMutex.acquire();
+    try {
+      return await fn();
+    } finally {
+      this.cachedAuth = null;
+    }
+  }
+
   private readStoredAuth(): CodexOauthAuth | null {
     if (this.cachedAuth) {
       return this.cachedAuth;
@@ -719,11 +730,18 @@ export class CodexOauthService {
         // async thunk: mirrors the old `await fetch(...)`, which coerces
         // non-Promise returns (e.g. a test's synchronous fetch mock).
         try: async () =>
-          fetch(CODEX_OAUTH_TOKEN_URL, {
-            method: "POST",
-            headers: { "Content-Type": "application/x-www-form-urlencoded" },
-            body: buildCodexRefreshBody({ refreshToken: current.refresh }),
-          }),
+          fetch(
+            CODEX_OAUTH_TOKEN_URL,
+            brokeredInit(
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/x-www-form-urlencoded" },
+                body: buildCodexRefreshBody({ refreshToken: current.refresh }),
+              },
+              [current.refresh],
+              { exchange: true }
+            )
+          ),
         catch: (error) =>
           new CodexOauthError({
             reason: `Codex OAuth refresh failed: ${getErrorMessage(error)}`,

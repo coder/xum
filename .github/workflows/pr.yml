@@ -66,6 +66,7 @@ jobs:
           filters: |
             src:
               - 'src/**'
+              - 'broker/**'
               - 'tests/**'
               - 'vscode/**'
             backend:
@@ -1147,11 +1148,17 @@ jobs:
     # Queue only on PR pushes (see test-e2e).
     if: needs.changes.outputs.tests == 'true' && github.event_name != 'pull_request'
     runs-on: ${{ needs.changes.outputs.runner-4 }}
+    env:
+      REQUIRE_CREDENTIAL_BROKER: "1" # the app ships the helper
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: broker/go.mod
+          cache: false # it has no dependencies
       - uses: ./.github/actions/setup-xum
         with:
           electron-zip: "true"
@@ -1184,6 +1191,7 @@ jobs:
       sha256-x64: ${{ steps.checksum.outputs.sha256-x64 }}
       sha256-arm64: ${{ steps.checksum.outputs.sha256-arm64 }}
     env:
+      REQUIRE_CREDENTIAL_BROKER: "1" # the app ships the helper
       NODE_OPTIONS: --max-old-space-size=4096
       ARCH: ${{ matrix.arch }}
     steps:
@@ -1197,6 +1205,15 @@ jobs:
         with:
           electron-zip: "true"
           electron-zip-targets: darwin-${{ matrix.arch }}
+      # The credential broker helper (broker/) is part of the app.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: broker/go.mod
+          cache: false # it has no dependencies
+
+      - name: Test the credential broker
+        run: make test-credential-broker
+
       - name: Build the unsigned macOS app
         run: make "dist-mac-app-$ARCH"
       - name: Record checksum
@@ -1269,6 +1286,128 @@ jobs:
           retention-days: 30
           if-no-files-found: error
           archive: false
+
+  test-credential-broker-linux:
+    name: Test / Credential broker (Linux)
+    needs: [changes]
+    if: ${{ needs.changes.outputs.src == 'true' || needs.changes.outputs.config == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: broker/go.mod
+          cache: false # it has no dependencies
+      - run: make test-credential-broker
+      # Installs the helper on the runner and attacks it as the user whose keys it holds.
+      - name: Test the installed helper
+        working-directory: broker
+        run: sudo env "PATH=$PATH" XUM_TEST_INSTALL=1 go test -count=1 -run TestInstalledHelper .
+
+  build-credential-broker:
+    name: Build / Credential broker (macOS)
+    needs: [changes]
+    if: ${{ needs.changes.outputs.src == 'true' || needs.changes.outputs.config == 'true' }}
+    runs-on: macos-15
+    permissions:
+      contents: read
+    outputs:
+      sha256-x64: ${{ steps.checksum.outputs.sha256-x64 }}
+      sha256-arm64: ${{ steps.checksum.outputs.sha256-arm64 }}
+    env:
+      REQUIRE_CREDENTIAL_BROKER: "1" # the app ships the helper
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: broker/go.mod
+          cache: false # it has no dependencies
+
+      - name: Build the unsigned helpers
+        id: checksum
+        run: |
+          set -euo pipefail
+          make build-credential-broker
+          for arch in x64 arm64; do
+            ./scripts/macos-signing/credential-broker-carrier.sh pack "$arch"
+            echo "sha256-$arch=$(shasum -a 256 "release/credential-broker-unsigned-$arch.tar" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          done
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: credential-broker-unsigned-x64
+          path: release/credential-broker-unsigned-x64.tar
+          retention-days: 3
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: credential-broker-unsigned-arm64
+          path: release/credential-broker-unsigned-arm64.tar
+          retention-days: 3
+          if-no-files-found: error
+          overwrite: true
+
+  # The path of the npm package's helper (_npm-publish.yml), up to an installed package. Always with
+  # a throwaway certificate: publish-npm.yml signs the one that ships.
+  sign-credential-broker:
+    name: Sign / Credential broker
+    needs: [build-credential-broker]
+    permissions:
+      contents: read
+      id-token: write # The called workflow declares it; a throwaway certificate does not use it
+    uses: ./.github/workflows/_sign-macos.yml
+    with:
+      certificate: throwaway
+      artifact: credential-broker
+      sha256-x64: ${{ needs.build-credential-broker.outputs.sha256-x64 }}
+      sha256-arm64: ${{ needs.build-credential-broker.outputs.sha256-arm64 }}
+
+  check-credential-broker:
+    name: Check / Credential broker in the npm package
+    needs: [sign-credential-broker]
+    runs-on: macos-15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-xum
+        with:
+          skip-build-caches: "true"
+      - name: Download the signed credential broker
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: credential-broker-signed-*
+          path: release
+          merge-multiple: true
+
+      - name: Put the signed credential broker in the package
+        env:
+          SHA256_X64: ${{ needs.sign-credential-broker.outputs.sha256-x64 }}
+          SHA256_ARM64: ${{ needs.sign-credential-broker.outputs.sha256-arm64 }}
+        run: |
+          set -euo pipefail
+          for sha256 in "$SHA256_X64" "$SHA256_ARM64"; do
+            [[ "$sha256" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::No checksum from the sign job."; exit 1; }
+          done
+          shasum -a 256 -c <<SUMS
+          $SHA256_X64  release/credential-broker-signed-x64.tar
+          $SHA256_ARM64  release/credential-broker-signed-arm64.tar
+          SUMS
+          for arch in x64 arm64; do ./scripts/macos-signing/credential-broker-carrier.sh unpack "$arch"; done
+
+      - name: Pack, install and check
+        run: |
+          set -euo pipefail
+          tarball="$(./scripts/pack-npm-package.sh | tail -1)"
+          ./scripts/macos-signing/check-npm-helper.sh "$tarball" throwaway
 
   build-windows:
     name: Build / Windows
@@ -1402,6 +1541,10 @@ jobs:
       - build-macos
       - sign-macos
       - package-macos
+      - test-credential-broker-linux
+      - build-credential-broker
+      - sign-credential-broker
+      - check-credential-broker
       - build-windows
       - build-vscode
       - codex-comments

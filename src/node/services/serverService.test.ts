@@ -20,6 +20,9 @@ import {
   unservedBaseUrl,
 } from "./testXumBackend";
 
+// server.lock holds a token of this run of the server, never the configured one.
+const RUN_TOKEN = /^[0-9a-f]{64}$/;
+
 describe("ServerService", () => {
   test("initializes with null path", async () => {
     const service = new ServerService();
@@ -243,7 +246,7 @@ describe("ServerService.startServer", () => {
         expect(info.baseUrl).not.toBe("");
         expect(
           ServerLockDataSchema.parse(JSON.parse(await fs.readFile(lockPath, "utf-8"))).token
-        ).toBe("test-token");
+        ).toMatch(RUN_TOKEN);
       } finally {
         await service.stopServer();
       }
@@ -308,7 +311,7 @@ describe("ServerService.startServer", () => {
     });
     try {
       const lockData = ServerLockDataSchema.parse(JSON.parse(await fs.readFile(lockPath, "utf-8")));
-      expect(lockData.token).toBe("test-token");
+      expect(lockData.token).toMatch(RUN_TOKEN);
       expect(lockData.baseUrl).toBe(info.baseUrl);
     } finally {
       await service.stopServer();
@@ -339,7 +342,7 @@ describe("ServerService.startServer", () => {
       const lockData = ServerLockDataSchema.parse(JSON.parse(await fs.readFile(lockPath, "utf-8")));
       expect(lockData.pid).toBe(process.pid);
       expect(lockData.baseUrl).toBe(info.baseUrl);
-      expect(lockData.token).toBe("test-token");
+      expect(lockData.token).toMatch(RUN_TOKEN);
     } finally {
       await service.stopServer();
     }
@@ -365,7 +368,7 @@ describe("ServerService.startServer", () => {
       const lockContent = await fs.readFile(lockPath, "utf-8");
       const lockData = ServerLockDataSchema.parse(JSON.parse(lockContent));
       expect(lockData.baseUrl).toBe(info.baseUrl);
-      expect(lockData.token).toBe("test-token");
+      expect(lockData.token).toMatch(RUN_TOKEN);
 
       // Verify server is actually listening
       const port = parseInt(info.baseUrl.split(":")[2], 10);

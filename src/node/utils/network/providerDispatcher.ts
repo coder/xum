@@ -1,5 +1,6 @@
 // Real undici under Bun too (the bare specifier is Bun's shim), so the tests run this code.
 import { EnvHttpProxyAgent, type Dispatcher } from "undici/index.js";
+import { appCredentialBroker } from "@/node/services/credentialBroker/appCredentialBroker";
 import { guardAgainstBrotliResponses } from "./brotliResponseGuard";
 
 // How long an idle connection stays in the pool when the server names no limit in a `Keep-Alive`
@@ -22,5 +23,5 @@ export const providerDispatcher: Dispatcher = guardAgainstBrotliResponses(
     bodyTimeout: 0,
     headersTimeout: 0,
     keepAliveTimeout: PROVIDER_KEEP_ALIVE_TIMEOUT_MS,
-  })
+  }).compose(appCredentialBroker.interceptor)
 );

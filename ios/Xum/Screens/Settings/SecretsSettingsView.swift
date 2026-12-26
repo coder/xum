@@ -126,21 +126,22 @@ struct SecretsSettingsView: View {
             }
             if !isReference {
                 let id = secret.wrappedValue.id
-                let literal = Binding(get: { if case let .literal(t) = secret.wrappedValue.value { t } else if case let .reference(r) = secret.wrappedValue.value { r } else { "" } },
-                                      set: { secret.wrappedValue.value = .literal($0) })
                 HStack {
                     Group {
-                        if visible.contains(id) { TextField("secret value", text: literal) } else { SecureField("secret value", text: literal) }
+                        let prompt = secret.wrappedValue.isSaved ? "Saved. Type to replace" : "secret value"
+                        if visible.contains(id) { TextField(prompt, text: secret.typed) } else { SecureField(prompt, text: secret.typed) }
                     }
                     .textStyle(.code, size: 14)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .accessibilityLabel("Secret value")
-                    Button { if visible.contains(id) { visible.remove(id) } else { visible.insert(id) } } label: {
-                        Image(systemName: visible.contains(id) ? "eye.slash" : "eye")
+                    if !secret.wrappedValue.isSaved {
+                        Button { if visible.contains(id) { visible.remove(id) } else { visible.insert(id) } } label: {
+                            Image(systemName: visible.contains(id) ? "eye.slash" : "eye")
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel(visible.contains(id) ? "Hide secret" : "Show secret")
                     }
-                    .buttonStyle(.borderless)
-                    .accessibilityLabel(visible.contains(id) ? "Hide secret" : "Show secret")
                 }
             }
             if !projectScope {
@@ -218,8 +219,8 @@ struct SecretsSettingsView: View {
             return
         }
         guard version == loadVersion else { return }
-        loaded = valid
-        secrets = valid
+        loaded = SecretSettings.afterSave(valid)
+        secrets = loaded
         visible = []
         if let path {
             do {

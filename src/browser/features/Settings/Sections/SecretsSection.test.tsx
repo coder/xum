@@ -14,7 +14,7 @@ import { ProjectProvider } from "@/browser/contexts/ProjectContext";
 import { RouterProvider } from "@/browser/contexts/RouterContext";
 import { SettingsProvider } from "@/browser/contexts/SettingsContext";
 import type { TestApiOverrides } from "@/browser/testUtils";
-import type { Secret } from "@/common/types/secrets";
+import { savedSecretMarker, withoutSecretValues, type Secret } from "@/common/types/secrets";
 import { SecretsSection, useGlobalSecretKeys } from "./SecretsSection";
 
 let harness: ConnectionHarness;
@@ -167,6 +167,58 @@ describe.each([...GAP_MODES])("SecretsSection across a reconnect (%s)", (mode) =
 
     harness.reconnect();
     await waitFor(() => expect(save.disabled).toBe(false));
+  });
+});
+
+describe("SecretsSection with stored values", () => {
+  let cleanupDom: (() => void) | null = null;
+  const updates: Secret[][] = [];
+
+  beforeEach(() => {
+    cleanupDom = installDom();
+    updates.length = 0;
+    serverSecrets = withoutSecretValues([{ key: "TOKEN", value: "never-sent" }]);
+    harness = createConnectionHarness(GAP_MODES[0], () => ({
+      projects: { list: () => Promise.resolve([]) },
+      secrets: {
+        get: () => Promise.resolve(serverSecrets),
+        update: (input: { secrets: Secret[] }) => {
+          updates.push(input.secrets);
+          return Promise.resolve({ success: true as const, data: undefined });
+        },
+      },
+    }));
+  });
+
+  afterEach(() => {
+    cleanup();
+    cleanupDom?.();
+    cleanupDom = null;
+  });
+
+  test("a stored value is kept until it is replaced, and never shown again", async () => {
+    const view = renderSecrets();
+    const field = await waitFor(() => view.getByLabelText("Secret value") as HTMLInputElement);
+    const save = view.getByRole("button", { name: "Save" }) as HTMLButtonElement;
+    expect(field.value).toBe("");
+    expect(view.queryByLabelText("Show secret")).toBeNull();
+
+    // Typing and emptying the field again must not remove the secret.
+    typeInto(field, "x");
+    expect(save.disabled).toBe(false);
+    typeInto(field, "");
+    expect(save.disabled).toBe(true);
+
+    typeInto(field, "replacement");
+    expect(view.queryByLabelText("Show secret")).not.toBeNull();
+    act(() => save.click());
+    await waitFor(() => expect(field.value).toBe(""));
+    expect(updates).toEqual([[{ key: "TOKEN", value: "replacement" }]]);
+
+    typeInto(view.getByDisplayValue("TOKEN"), "RENAMED");
+    act(() => save.click());
+    await waitFor(() => expect(updates).toHaveLength(2));
+    expect(updates[1]).toEqual([{ key: "RENAMED", value: savedSecretMarker("TOKEN") }]);
   });
 });
 
