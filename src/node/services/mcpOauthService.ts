@@ -1590,11 +1590,13 @@ export class McpOauthService {
     try {
       await this.storeLock.withLock(this.storeFilePath, async () => {
         const store = await this.ensureStoreLoadedLocked();
-        if (!store.entries[normalizedServerUrl]) {
+        const { entries, locked = {} } = store;
+        if (!entries[normalizedServerUrl] && !locked[normalizedServerUrl]) {
           return;
         }
 
-        delete store.entries[normalizedServerUrl];
+        delete entries[normalizedServerUrl];
+        delete locked[normalizedServerUrl];
         await this.persistStoreLocked(store);
       });
 

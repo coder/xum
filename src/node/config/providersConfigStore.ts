@@ -53,6 +53,24 @@ function mapSections<T extends ProvidersConfig | null>(
   ) as T;
 }
 
+/** Disk to memory. */
+export function decryptProviders<T extends ProvidersConfig | null>(
+  config: T,
+  credentialKey: CredentialKey
+): T {
+  return mapSections(config, (section) => decryptSection(section, credentialKey));
+}
+
+/** Memory to disk: with encrypted secrets where the Keychain has a key. */
+export function encryptProviders<T extends ProvidersConfig | null>(
+  config: T,
+  credentialKey: CredentialKey
+): T {
+  return mapSections(config, (section) =>
+    encryptSection(section, providerSecretPaths, credentialKey)
+  );
+}
+
 /** Changes only the fields of a section that differ, so comments in the file stay. */
 function editSection(
   content: string,
@@ -96,9 +114,7 @@ export class ProvidersConfigStore {
       try: (): ProvidersConfig | null => {
         if (fs.existsSync(this.providersFile)) {
           const data = fs.readFileSync(this.providersFile, "utf-8");
-          return mapSections(jsonc.parse(data) as ProvidersConfig, (section) =>
-            decryptSection(section, this.credentialKey)
-          );
+          return decryptProviders(jsonc.parse(data) as ProvidersConfig, this.credentialKey);
         }
         return null;
       },
@@ -224,11 +240,9 @@ export class ProvidersConfigStore {
     };
   }
 
-  /** The config as the file holds it: with encrypted secrets where the Keychain has a key. */
+  /** The config as the file holds it. */
   toDisk<T extends ProvidersConfig | null>(config: T): T {
-    return mapSections(config, (section) =>
-      encryptSection(section, providerSecretPaths, this.credentialKey)
-    );
+    return encryptProviders(config, this.credentialKey);
   }
 
   /**

@@ -137,6 +137,11 @@ describe("McpOauthService store", () => {
     locked = false;
     expect(await second.hasAuthTokens({ serverUrl })).toBe(true);
     expect(await newService().hasAuthTokens({ serverUrl })).toBe(true);
+
+    locked = true;
+    await newService().logout({ serverUrl });
+    locked = false;
+    expect(await newService().hasAuthTokens({ serverUrl })).toBe(false);
   });
 
   /**

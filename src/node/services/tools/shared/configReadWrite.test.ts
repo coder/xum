@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import * as hostFs from "node:fs/promises";
 import * as path from "node:path";
 
@@ -49,6 +50,28 @@ describe.each(LAYERS)("configReadWrite on the %s layer", (_name, createHost) => 
   test("a missing file reads as an empty document", async () => {
     using host = createHost();
     expect(await readConfigDocumentUnvalidated(host.xumHome, "providers", host.files)).toEqual({});
+  });
+
+  test("a deleted provider key is gone, also when the file has it encrypted", async () => {
+    using host = createHost();
+    const bytes = randomBytes(32);
+    const key = { read: () => bytes, readForSaving: () => bytes };
+    const read = () =>
+      readConfigDocumentUnvalidated(host.xumHome, "providers", host.files, key) as Promise<
+        Record<string, Record<string, unknown>>
+      >;
+    const document = { anthropic: { apiKey: "sk-secret", baseUrl: "https://a.example.com" } };
+    await writeConfigDocument(host.xumHome, "providers", document, host.files, key);
+    const raw = await host.files.promises.readFile(
+      path.join(host.xumHome, "providers.jsonc"),
+      "utf-8"
+    );
+    expect(raw).not.toContain("sk-secret");
+    const stored = await read();
+    expect(stored).toEqual(document);
+    delete stored.anthropic.apiKey;
+    await writeConfigDocument(host.xumHome, "providers", stored, host.files, key);
+    expect(await read()).toEqual({ anthropic: { baseUrl: "https://a.example.com" } });
   });
 
   test("a written config.json reads back with a fresh write stamp", async () => {

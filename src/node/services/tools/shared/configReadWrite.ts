@@ -5,6 +5,12 @@ import * as jsonc from "jsonc-parser";
 import type { z } from "zod";
 import type { HostFiles } from "@/node/services/hostFiles/hostFiles";
 import { nodeHostFiles } from "@/node/services/hostFiles/nodeHostFiles";
+import { appCredentialKey, type CredentialKey } from "@/node/config/credentialKey";
+import {
+  decryptProviders,
+  encryptProviders,
+  type ProvidersConfig,
+} from "@/node/config/providersConfigStore";
 
 import {
   CONFIG_FILE_REGISTRY,
@@ -13,7 +19,8 @@ import {
 } from "@/common/config/schemaRegistry";
 
 // Tools operate on raw on-disk documents (no Config class normalization), so reads/writes
-// intentionally parse and serialize the exact file formats used on disk.
+// intentionally parse and serialize the exact file formats used on disk. Only the encrypted
+// provider secrets are opened, so an operation on a field such as apiKey finds it.
 const PROVIDERS_JSONC_COMMENT_HEADER = `// Providers configuration for mux
 // Configure your AI providers here
 // Example:
@@ -73,9 +80,13 @@ async function readParsedConfigDocument(
 export async function readConfigDocumentUnvalidated(
   xumHomeDir: string,
   fileKey: ConfigFileKey,
-  files: HostFiles = nodeHostFiles
+  files: HostFiles = nodeHostFiles,
+  credentialKey: CredentialKey = appCredentialKey
 ): Promise<unknown> {
-  return readParsedConfigDocument(xumHomeDir, fileKey, files);
+  const document = await readParsedConfigDocument(xumHomeDir, fileKey, files);
+  return fileKey === "providers"
+    ? decryptProviders(document as ProvidersConfig, credentialKey)
+    : document;
 }
 
 // Prevent writes from escaping the mux config boundary via symlinked targets.
@@ -102,7 +113,8 @@ export async function writeConfigDocument<TKey extends ConfigFileKey>(
   xumHomeDir: string,
   fileKey: TKey,
   document: unknown,
-  files: HostFiles = nodeHostFiles
+  files: HostFiles = nodeHostFiles,
+  credentialKey: CredentialKey = appCredentialKey
 ): Promise<ConfigDocumentFor<TKey>> {
   const entry = CONFIG_FILE_REGISTRY[fileKey];
   const filePath = getConfigDocumentPath(xumHomeDir, fileKey);
@@ -117,7 +129,11 @@ export async function writeConfigDocument<TKey extends ConfigFileKey>(
       ? { ...document, writeId: randomUUID() }
       : document;
   const validatedDocument = parseAndValidateDocument(fileKey, entry.schema, stamped, filePath);
-  const serialized = JSON.stringify(validatedDocument, null, 2);
+  const onDisk =
+    fileKey === "providers"
+      ? encryptProviders(validatedDocument as ProvidersConfig, credentialKey)
+      : validatedDocument;
+  const serialized = JSON.stringify(onDisk, null, 2);
 
   await files.promises.mkdir(xumHomeDir, { recursive: true });
   await assertWritableConfigTarget(filePath, fileKey, files);
