@@ -23,7 +23,7 @@ Optional environment overrides:
 | `XUM_MODE`            | Starting mode (`plan` or `exec`)                                              | `exec`                                 |
 | `XUM_RUNTIME`         | Runtime type (`local`, `worktree`, or `ssh <host>`)                           | `worktree`                             |
 | `XUM_TIMEOUT_MS`      | Legacy timeout marker forwarded to runner logs; Harbor enforces task timeouts | unset                                  |
-| `XUM_PROVIDERS_FILE`  | Host path to `providers.jsonc` copied into each sandbox                       | unset (use env vars only)              |
+| `XUM_PROVIDERS_FILE`  | Host path to a `providers.jsonc` with plain keys, copied into each sandbox    | unset (use env vars only)              |
 | `XUM_CONFIG_ROOT`     | Location for Xum session data inside the container                            | `/root/.mux`                           |
 | `XUM_APP_ROOT`        | Path where the Xum sources are staged                                         | `/opt/mux-app`                         |
 | `XUM_PROJECT_PATH`    | Explicit project directory inside the task container                          | auto-detected from common paths        |

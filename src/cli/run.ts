@@ -334,7 +334,7 @@ async function main(opts: RunOptions, messageArg: string): Promise<number> {
   await replacePrivateRunConfigFile(
     providersFile,
     hasAnyConfiguredProvider(existingProviders)
-      ? JSON.stringify(existingProviders, null, 2)
+      ? JSON.stringify(runProvidersStore.toDisk(existingProviders), null, 2)
       : undefined
   );
 
