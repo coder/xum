@@ -1,10 +1,10 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setSystemTime } from "bun:test";
 import { execFileSync } from "child_process";
 import * as crypto from "crypto";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { KeychainCredentialKey, type CredentialKey } from "./credentialKey";
+import { KeychainCredentialKey, type CredentialKey, type SecurityTool } from "./credentialKey";
 import { ProvidersConfigStore } from "./providersConfigStore";
 
 /** A keychain that the test can lock, and that can be turned off as with the opt-out. */
@@ -130,39 +130,107 @@ describe("encrypted provider credentials", () => {
   });
 });
 
-// Uses a keychain file of its own: tests must not touch the login keychain.
-describe.skipIf(process.platform !== "darwin")("KeychainCredentialKey", () => {
-  let dir: string;
-  let keychain: string;
-  const security = (...args: string[]) =>
-    execFileSync("/usr/bin/security", args, { stdio: "pipe" });
+/** `security` with one keychain in memory, and its exit codes. */
+function fakeSecurity() {
+  const state = { item: null as string | null, locked: false, calls: [] as string[][] };
+  const fail = (status: number) => Object.assign(new Error("security failed"), { status });
+  const run: SecurityTool = (args, input = "") => {
+    state.calls.push(args);
+    if (state.locked) throw fail(36);
+    if (args[0] === "find-generic-password") {
+      if (state.item === null) throw fail(44);
+      return `${state.item}\n`;
+    }
+    if (state.item !== null) throw fail(45);
+    state.item = /-w "([^"]*)"/.exec(input)?.[1] ?? null;
+    return "";
+  };
+  return Object.assign(state, { run });
+}
 
-  beforeEach(() => {
-    dir = fs.mkdtempSync(path.join(os.tmpdir(), "xum-keychain-"));
-    keychain = path.join(dir, "test.keychain-db");
-    security("create-keychain", "-p", "test", keychain);
-    security("set-keychain-settings", keychain);
-    security("unlock-keychain", "-p", "test", keychain);
-  });
+describe("KeychainCredentialKey", () => {
   afterEach(() => {
-    security("delete-keychain", keychain);
-    fs.rmSync(dir, { recursive: true, force: true });
+    delete process.env.XUM_CREDENTIAL_STORAGE;
+    setSystemTime();
   });
 
-  it("creates one key and gives it to every process", () => {
-    expect(new KeychainCredentialKey(keychain).read()).toBeNull();
-    const created = new KeychainCredentialKey(keychain).readForSaving();
+  it("creates the key only for a save, once, and never shows it in the arguments", () => {
+    const security = fakeSecurity();
+    const key = new KeychainCredentialKey(security.run);
+    expect(key.read()).toBeNull();
+    expect(security.item).toBeNull();
+    const created = key.readForSaving();
+    expect(created?.toString("hex")).toBe(security.item ?? "");
     expect(created).toHaveLength(32);
-    expect(new KeychainCredentialKey(keychain).read()).toEqual(created);
-    expect(new KeychainCredentialKey(keychain).readForSaving()).toEqual(created);
+    expect(security.calls.flat()).not.toContain(security.item);
+    const calls = security.calls.length;
+    expect(key.read()).toEqual(created);
+    expect(security.calls).toHaveLength(calls);
+  });
+
+  it("uses the key of another process that saved one at the same time", () => {
+    const security = fakeSecurity();
+    const other = "ab".repeat(32);
+    const key = new KeychainCredentialKey((args, input) => {
+      if (args[0] === "-i") security.item = other;
+      return security.run(args, input);
+    });
+    expect(key.readForSaving()?.toString("hex")).toBe(other);
+    expect(security.item).toBe(other);
+  });
+
+  it("has no key while the keychain is locked, and tries again later", () => {
+    const security = fakeSecurity();
+    const created = new KeychainCredentialKey(security.run).readForSaving();
+    security.locked = true;
+    const key = new KeychainCredentialKey(security.run);
+    setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    expect(key.read()).toBeNull();
+    const calls = security.calls.length;
+    expect(key.readForSaving()).toBeNull();
+    expect(security.calls).toHaveLength(calls);
+    security.locked = false;
+    setSystemTime(new Date("2026-01-01T00:01:00Z"));
+    expect(key.read()).toEqual(created);
   });
 
   it("does not use or replace an item that is not its key", () => {
-    // Always with the path: without an existing one, `security` uses the login keychain.
-    security("add-generic-password", "-a", "xum", "-s", "Xum credentials", "-w", "other", keychain);
-    expect(new KeychainCredentialKey(keychain).readForSaving()).toBeNull();
-    expect(
-      security("find-generic-password", "-s", "Xum credentials", "-w", keychain).toString().trim()
-    ).toBe("other");
+    const security = fakeSecurity();
+    security.item = "other";
+    expect(new KeychainCredentialKey(security.run).readForSaving()).toBeNull();
+    expect(security.item).toBe("other");
+  });
+
+  it("only reads when the user chose plaintext files", () => {
+    const security = fakeSecurity();
+    const created = new KeychainCredentialKey(security.run).readForSaving();
+    process.env.XUM_CREDENTIAL_STORAGE = "file";
+    const key = new KeychainCredentialKey(security.run);
+    expect(key.readForSaving()).toBeNull();
+    expect(key.read()).toEqual(created);
+  });
+
+  // With a keychain file of its own. Without an existing file, `security` uses the login keychain.
+  it.skipIf(process.platform !== "darwin")("works with the real tool", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xum-keychain-"));
+    const keychain = path.join(dir, "test.keychain-db");
+    const security = (args: string[], input = "") =>
+      execFileSync("/usr/bin/security", args, { input, encoding: "utf8", stdio: "pipe" });
+    const inTestKeychain: SecurityTool = (args, input) => {
+      if (!fs.existsSync(keychain)) throw new Error("the test keychain is gone");
+      return args[0] === "-i"
+        ? security(args, input?.replace(/\n$/, ` "${keychain}"\n`))
+        : security([...args, keychain]);
+    };
+    security(["create-keychain", "-p", "test", keychain]);
+    try {
+      expect(new KeychainCredentialKey(inTestKeychain).read()).toBeNull();
+      const created = new KeychainCredentialKey(inTestKeychain).readForSaving();
+      expect(created).toHaveLength(32);
+      expect(new KeychainCredentialKey(inTestKeychain).readForSaving()).toEqual(created);
+    } finally {
+      security(["delete-keychain", keychain]);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

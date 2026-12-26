@@ -21,6 +21,17 @@ const DUPLICATE_ITEM = 45;
 const SECURITY_TIMEOUT_MS = 10_000;
 const RETRY_AFTER_MS = 30_000;
 
+/** Runs Apple's `security` tool, and throws an error with its exit code as `status`. */
+export type SecurityTool = (args: string[], input?: string) => string;
+
+const runSecurity: SecurityTool = (args, input = "") =>
+  execFileSync("/usr/bin/security", args, {
+    input,
+    encoding: "utf8",
+    stdio: "pipe",
+    timeout: SECURITY_TIMEOUT_MS,
+  });
+
 function exitCode(error: unknown): unknown {
   return (error as { status?: unknown }).status;
 }
@@ -35,8 +46,7 @@ export class KeychainCredentialKey implements CredentialKey {
   private key: Buffer | null = null;
   private retryAt = 0;
 
-  /** `keychainPath` replaces the login keychain in tests. */
-  constructor(private readonly keychainPath?: string) {}
+  constructor(private readonly security: SecurityTool = runSecurity) {}
 
   read(): Buffer | null {
     return this.load(false);
@@ -66,10 +76,9 @@ export class KeychainCredentialKey implements CredentialKey {
 
   /** Null when the keychain has no key. Throws when it is locked or missing. */
   private find(): Buffer | null {
-    const args = ["find-generic-password", "-a", ACCOUNT, "-s", SERVICE, "-w"];
     let hex: string;
     try {
-      hex = this.security(this.keychainPath ? [...args, this.keychainPath] : args).trim();
+      hex = this.security(["find-generic-password", "-a", ACCOUNT, "-s", SERVICE, "-w"]).trim();
     } catch (error) {
       if (exitCode(error) === ITEM_NOT_FOUND) return null;
       throw error;
@@ -79,26 +88,16 @@ export class KeychainCredentialKey implements CredentialKey {
   }
 
   private add(key: Buffer): void {
-    const target = this.keychainPath ? ` "${this.keychainPath}"` : "";
     try {
       // On stdin, because every user of the machine can read the arguments of a process.
       this.security(
         ["-i"],
-        `add-generic-password -a "${ACCOUNT}" -s "${SERVICE}" -w "${key.toString("hex")}"${target}\n`
+        `add-generic-password -a "${ACCOUNT}" -s "${SERVICE}" -w "${key.toString("hex")}"\n`
       );
     } catch (error) {
       // Another Xum process added its key first: that one counts.
       if (exitCode(error) !== DUPLICATE_ITEM) throw error;
     }
-  }
-
-  private security(args: string[], input = ""): string {
-    return execFileSync("/usr/bin/security", args, {
-      input,
-      encoding: "utf8",
-      stdio: "pipe",
-      timeout: SECURITY_TIMEOUT_MS,
-    });
   }
 }
 
