@@ -8,7 +8,7 @@ import {
   CircleDot,
   Rocket,
 } from "lucide-react";
-import type { GitHubPRLinkWithStatus } from "@/common/types/links";
+import type { GitHubPRLinkWithStatus, GitHubPRStatus } from "@/common/types/links";
 import { Tooltip, TooltipTrigger, TooltipContent } from "../Tooltip/Tooltip";
 import { Button } from "../Button/Button";
 import { cn } from "@/common/lib/utils";
@@ -115,29 +115,52 @@ export function StatusIcon({ prLink }: { prLink: GitHubPRLinkWithStatus }) {
   return <GitPullRequest className="h-3 w-3" />;
 }
 
+type MergeStateLabels = Partial<Record<GitHubPRStatus["mergeStateStatus"], string>>;
+
+/** Merge states that say more than the checks do. */
+const DECISIVE_MERGE_STATES: MergeStateLabels = {
+  DIRTY: "Has merge conflicts",
+  BEHIND: "Behind base branch",
+  CLEAN: "Ready to merge",
+};
+
+const OTHER_MERGE_STATES: MergeStateLabels = {
+  // GitHub marks UNSTABLE for non-passing states (including pending), so the checks go first.
+  UNSTABLE: "Checks failing",
+  BLOCKED: "Merge blocked",
+  HAS_HOOKS: "Merge blocked",
+};
+
+function getChecksLabel(status: GitHubPRStatus): string | undefined {
+  if (status.hasFailedChecks) return "Checks failing";
+  return status.hasPendingChecks ? "Checks pending" : undefined;
+}
+
+function getOpenLabel(status: GitHubPRStatus): string {
+  if (status.mergeable === "CONFLICTING") return "Has merge conflicts";
+  return (
+    DECISIVE_MERGE_STATES[status.mergeStateStatus] ??
+    getChecksLabel(status) ??
+    OTHER_MERGE_STATES[status.mergeStateStatus] ??
+    "Open"
+  );
+}
+
+function getMergeQueueLabel(position: number | null): string {
+  return position != null ? `In merge queue (position ${position + 1})` : "In merge queue";
+}
+
 /** The pull request's state in words; null before its first status. */
 export function getStatusLabel(prLink: GitHubPRLinkWithStatus): string | null {
   if (prLink.error) return `Error: ${prLink.error}`;
   if (!prLink.status) return null;
 
-  const { state, mergeable, mergeStateStatus, isDraft, mergeQueueEntry } = prLink.status;
+  const { state, isDraft, mergeQueueEntry } = prLink.status;
   if (isDraft) return "Draft PR";
-  if (mergeQueueEntry != null) {
-    return mergeQueueEntry.position != null
-      ? `In merge queue (position ${mergeQueueEntry.position + 1})`
-      : "In merge queue";
-  }
+  if (mergeQueueEntry != null) return getMergeQueueLabel(mergeQueueEntry.position);
   if (state === "MERGED") return "Merged";
   if (state === "CLOSED") return "Closed";
-  if (mergeable === "CONFLICTING" || mergeStateStatus === "DIRTY") return "Has merge conflicts";
-  if (mergeStateStatus === "BEHIND") return "Behind base branch";
-  if (mergeStateStatus === "CLEAN") return "Ready to merge";
-  if (prLink.status.hasFailedChecks) return "Checks failing";
-  if (prLink.status.hasPendingChecks) return "Checks pending";
-  // GitHub marks UNSTABLE for non-passing states (including pending), so only fall back here.
-  if (mergeStateStatus === "UNSTABLE") return "Checks failing";
-  if (mergeStateStatus === "BLOCKED" || mergeStateStatus === "HAS_HOOKS") return "Merge blocked";
-  return "Open";
+  return getOpenLabel(prLink.status);
 }
 
 /**

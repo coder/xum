@@ -1,4 +1,12 @@
-import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type MouseEvent,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import { createPortal } from "react-dom";
 import { ChevronDown, ChevronUp } from "lucide-react";
 
@@ -16,42 +24,36 @@ interface BadgeMenuProps {
   children: (close: () => void) => ReactNode;
 }
 
-/** A header or footer badge that opens a menu of links. */
-export function BadgeMenu(props: BadgeMenuProps) {
-  const [isOpen, setIsOpen] = useState(false);
-  const [menuStyle, setMenuStyle] = useState<CSSProperties>();
-  const containerRef = useRef<HTMLDivElement>(null);
-  const triggerRef = useRef<HTMLButtonElement>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
-  const menuDirection = props.menuDirection ?? "down";
-
-  const toggleMenu = () => {
-    if (isOpen) {
-      setIsOpen(false);
-      return;
-    }
-
-    const trigger = containerRef.current?.getBoundingClientRect();
-    if (!trigger) {
-      return;
-    }
-
-    const viewportMargin = 8;
-    const menuWidth = Math.min(288, window.innerWidth - viewportMargin * 2);
-    const left = Math.min(
-      Math.max(trigger.right - menuWidth, viewportMargin),
-      window.innerWidth - menuWidth - viewportMargin
-    );
-    setMenuStyle({
-      left,
-      width: menuWidth,
-      ...(menuDirection === "up"
-        ? { bottom: window.innerHeight - trigger.top + 4 }
-        : { top: trigger.bottom + 4 }),
-    });
-    setIsOpen(true);
+function placeMenu(trigger: DOMRect, direction: "up" | "down" = "down"): CSSProperties {
+  const viewportMargin = 8;
+  const width = Math.min(288, window.innerWidth - viewportMargin * 2);
+  const left = Math.min(
+    Math.max(trigger.right - width, viewportMargin),
+    window.innerWidth - width - viewportMargin
+  );
+  return {
+    left,
+    width,
+    ...(direction === "up"
+      ? { bottom: window.innerHeight - trigger.top + 4 }
+      : { top: trigger.bottom + 4 }),
   };
+}
 
+type ElementRef = RefObject<HTMLElement | null>;
+
+function contains(refs: ElementRef[], target: Node): boolean {
+  return refs.some((ref) => ref.current?.contains(target));
+}
+
+/** Focuses the first link of an open menu, and closes it on an outside click or a hidden trigger. */
+function useOpenMenu(
+  isOpen: boolean,
+  setIsOpen: (isOpen: boolean) => void,
+  containerRef: ElementRef,
+  triggerRef: ElementRef,
+  menuRef: ElementRef
+): void {
   useEffect(() => {
     if (!isOpen) {
       return;
@@ -62,9 +64,8 @@ export function BadgeMenu(props: BadgeMenuProps) {
       ?.querySelector<HTMLElement>("a[role='menuitem']")
       ?.focus({ preventScroll: true });
 
-    const handleClickOutside = (event: MouseEvent) => {
-      const target = event.target as Node;
-      if (!containerRef.current?.contains(target) && !menuRef.current?.contains(target)) {
+    const handleClickOutside = (event: globalThis.MouseEvent) => {
+      if (!contains([containerRef, menuRef], event.target as Node)) {
         setIsOpen(false);
       }
     };
@@ -83,7 +84,28 @@ export function BadgeMenu(props: BadgeMenuProps) {
       document.removeEventListener("mousedown", handleClickOutside);
       window.removeEventListener("resize", handleResize);
     };
-  }, [isOpen]);
+  }, [isOpen, setIsOpen, containerRef, triggerRef, menuRef]);
+}
+
+/** A header or footer badge that opens a menu of links. */
+export function BadgeMenu(props: BadgeMenuProps) {
+  const [isOpen, setIsOpen] = useState(false);
+  const [menuStyle, setMenuStyle] = useState<CSSProperties>();
+  const containerRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  const toggleMenu = (event: MouseEvent<HTMLButtonElement>) => {
+    if (isOpen) {
+      setIsOpen(false);
+      return;
+    }
+
+    setMenuStyle(placeMenu(event.currentTarget.getBoundingClientRect(), props.menuDirection));
+    setIsOpen(true);
+  };
+
+  useOpenMenu(isOpen, setIsOpen, containerRef, triggerRef, menuRef);
 
   return (
     <div

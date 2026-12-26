@@ -1181,6 +1181,10 @@ function isPullRequestToolEnabled(config: ToolConfiguration): boolean {
   return config.bashVariant === "bashOnly" && config.workspacePullRequestService != null;
 }
 
+function pullRequestTools(config: ToolConfiguration): Record<string, Tool> {
+  return isPullRequestToolEnabled(config) ? { pull_request: createPullRequestTool(config) } : {};
+}
+
 function toolAllowlistOptions(
   config: ToolConfiguration
 ): NonNullable<Parameters<typeof getAvailableTools>[1]> {
@@ -1286,7 +1290,7 @@ export async function getToolsForModel(
     ...(config.toolSearchRuntime ? { tool_catalog_search: createToolSearchTool(config) } : {}),
     ...(config.mcpPromptRuntime ? { mcp_prompt_get: createMcpPromptGetTool(config) } : {}),
     ...(config.timelineService ? { timeline_event: createTimelineEventTool(config) } : {}),
-    ...(isPullRequestToolEnabled(config) ? { pull_request: createPullRequestTool(config) } : {}),
+    ...pullRequestTools(config),
     ...createStatusUpdateTools(config, modelString),
     // Only where $XUM_SCRATCH_DIR exists: without it the description's
     // "$XUM_SCRATCH_DIR/artifacts/" would expand to "/artifacts/".

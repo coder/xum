@@ -437,16 +437,7 @@ export class PRStatusStore {
         this.metadataChangedWorkspaces.delete(workspaceId);
       }
     }
-    for (const [workspaceId, next] of metadata) {
-      if (this.workspaceMetadata.get(workspaceId) !== next) {
-        this.syncLinkedPRs(workspaceId, next.pullRequestUrls ?? []);
-      }
-    }
-    for (const workspaceId of this.linkedPRs.keys()) {
-      if (!metadata.has(workspaceId)) {
-        this.linkedPRs.delete(workspaceId);
-      }
-    }
+    this.syncAllLinkedPRs(metadata);
     this.workspaceMetadata = metadata;
     for (const [id, unsubscribe] of this.runtimeRetryUnsubscribers) {
       if (!metadata.has(id)) {
@@ -533,6 +524,19 @@ export class PRStatusStore {
     return this.linkedPRs.get(workspaceId) ?? NO_LINKED_PRS;
   }
 
+  private syncAllLinkedPRs(metadata: Map<string, FrontendWorkspaceMetadata>): void {
+    for (const [workspaceId, next] of metadata) {
+      if (this.workspaceMetadata.get(workspaceId) !== next) {
+        this.syncLinkedPRs(workspaceId, next.pullRequestUrls ?? []);
+      }
+    }
+    for (const workspaceId of this.linkedPRs.keys()) {
+      if (!metadata.has(workspaceId)) {
+        this.linkedPRs.delete(workspaceId);
+      }
+    }
+  }
+
   private syncLinkedPRs(workspaceId: string, urls: readonly string[]): void {
     const current = this.getLinkedPRs(workspaceId);
     const next = linkedPRsFromUrls(urls, current);
@@ -543,26 +547,31 @@ export class PRStatusStore {
     this.workspacePRSubscriptions.bump(workspaceId);
   }
 
+  /** The script's output; null when it could not run. */
+  private async runRepoScript(workspaceId: string, script: string): Promise<string | null> {
+    try {
+      const result = await this.client?.workspace.executeBash({
+        workspaceId,
+        script,
+        options: repoRootBashOptions(30),
+      });
+      return result?.success && result.data.success ? (result.data.output ?? null) : null;
+    } catch {
+      return null;
+    }
+  }
+
   /** Returns whether gh answered. */
   private async fetchLinkedPRs(workspaceId: string): Promise<boolean> {
     const links = this.getLinkedPRs(workspaceId);
-    if (!this.client || links.length === 0) return true;
+    if (links.length === 0) return true;
 
-    let output: string | null = null;
-    try {
-      const result = await this.client.workspace.executeBash({
-        workspaceId,
-        script: linkedPRsStatusScript(links),
-        options: repoRootBashOptions(30),
-      });
-      if (result.success && result.data.success) output = result.data.output ?? null;
-    } catch {
-      // Shown as an error on each link.
-    }
+    const answer = parseLinkedPRsAnswer(
+      await this.runRepoScript(workspaceId, linkedPRsStatusScript(links))
+    );
     if (!this.isActive) return false;
 
     // The agent may have linked or unlinked one meanwhile, so update only those still listed.
-    const answer = parseLinkedPRsAnswer(output);
     const fetched = withFetchedStatuses(links, answer);
     this.linkedPRs.set(
       workspaceId,

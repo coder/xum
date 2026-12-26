@@ -40,3 +40,19 @@ export function sanitizePullRequestUrls(persisted: unknown): string[] | undefine
   );
   return urls.length > 0 ? urls : undefined;
 }
+
+/** Links or unlinks one pull request. Returns `urls` itself when that changes nothing. */
+export function changePullRequestUrls(
+  urls: string[],
+  action: "add" | "remove",
+  ref: GitHubPullRequestRef
+): string[] {
+  const isLinked = (url: string) => {
+    const linked = parseGitHubPRUrl(url);
+    return linked != null && isSameGitHubPR(linked, ref);
+  };
+  if (urls.some(isLinked) === (action === "add")) return urls;
+  return action === "add"
+    ? [...urls, canonicalGitHubPRUrl(ref)]
+    : urls.filter((url) => !isLinked(url));
+}
