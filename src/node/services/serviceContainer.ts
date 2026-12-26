@@ -489,6 +489,17 @@ export class ServiceContainer {
       run: () => this.coderOauthService.separateDiscoveredModelsOnce(),
       bestEffort: true,
     },
+    // After the coder migration, which rewrites the same file.
+    {
+      name: "providersConfigStore.migrateStoredCredentials",
+      run: async () => {
+        await this.fileLeaseManager.withProvidersFileLock(() =>
+          this.providersConfigStore.migrateStoredCredentials()
+        );
+        await this.mcpOauthService.migrateStoredCredentials();
+      },
+      bestEffort: true,
+    },
     {
       name: "experimentsService.initialize",
       run: async () => {

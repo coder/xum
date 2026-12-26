@@ -13,6 +13,7 @@ import {
   BEDROCK_AUTH_ENV_VARS,
   PROVIDER_ENV_VARS,
 } from "../src/node/utils/providerRequirements";
+import { ENCRYPTED_CREDENTIALS_FIELD } from "../src/node/config/encryptedCredentials";
 
 function dirExists(dirPath: string): boolean {
   try {
@@ -202,7 +203,9 @@ function shadowedBaseUrlEnvVarNames(providersJsoncPath: string): string[] {
     const entry = (parsed as Record<string, unknown>)[provider];
     if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
     const record = entry as Record<string, unknown>;
-    const hasKey = hasString(record, "apiKey") || hasString(record, "apiKeyFile");
+    const hasKey = ["apiKey", "apiKeyFile", ENCRYPTED_CREDENTIALS_FIELD].some((key) =>
+      hasString(record, key)
+    );
     const hasBaseUrl = hasString(record, "baseUrl") || hasString(record, "baseURL");
     if (hasKey && !hasBaseUrl) {
       for (const name of mapping.baseUrl) {

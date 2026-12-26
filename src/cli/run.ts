@@ -333,8 +333,8 @@ async function main(opts: RunOptions, messageArg: string): Promise<number> {
   const providersFile = path.join(config.rootDir, "providers.jsonc");
   await replacePrivateRunConfigFile(
     providersFile,
-    hasAnyConfiguredProvider(existingProviders)
-      ? JSON.stringify(existingProviders, null, 2)
+    existingProviders && hasAnyConfiguredProvider(existingProviders)
+      ? JSON.stringify(runProvidersStore.toDisk(existingProviders), null, 2)
       : undefined
   );
 

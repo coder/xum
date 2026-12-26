@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { randomBytes } from "crypto";
 import { createServer, Server, type ServerResponse } from "http";
 import * as fs from "fs/promises";
 import * as os from "os";
@@ -102,6 +103,41 @@ describe("McpOauthService store", () => {
       "utf-8"
     );
   }
+
+  test("encrypts stored sign-ins and keeps them while the Keychain is locked", async () => {
+    const bytes = randomBytes(32);
+    let locked = false;
+    const read = () => (locked ? null : bytes);
+    const newService = () =>
+      new McpOauthService(config, mcpConfigService, undefined, undefined, {
+        encryptionKey: { read, readForSaving: read },
+      });
+    await seedStoredCredentials({
+      clientInformation: { client_id: "client", client_secret: "secret-1" },
+      tokens: { access_token: "secret-2", refresh_token: "secret-3", token_type: "Bearer" },
+    });
+    await newService().migrateStoredCredentials();
+    const encrypted = await fs.readFile(getStoreFilePath(xumHome), "utf-8");
+    expect(encrypted).not.toContain("secret-");
+
+    locked = true;
+    const other = "https://other.example.com/";
+    const file = JSON.parse(encrypted) as StoreSnapshot;
+    file.entries[other] = {
+      serverUrl: other,
+      updatedAtMs: Date.now(),
+      tokens: { access_token: "plain", token_type: "Bearer" },
+    };
+    await fs.writeFile(getStoreFilePath(xumHome), JSON.stringify(file), "utf-8");
+    const second = newService();
+    expect(await second.hasAuthTokens({ serverUrl })).toBe(false);
+    // This save must not drop the entry that is locked now.
+    await second.logout({ serverUrl: other });
+    expect(Object.keys((await readStoreFile()).entries)).toEqual(["https://example.com/"]);
+    locked = false;
+    expect(await second.hasAuthTokens({ serverUrl })).toBe(true);
+    expect(await newService().hasAuthTokens({ serverUrl })).toBe(true);
+  });
 
   /**
    * The entry of `serverUrl` as the service writes it back: seeded next to a second server,

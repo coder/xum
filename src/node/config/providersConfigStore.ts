@@ -1,6 +1,7 @@
 import * as crypto from "crypto";
 import * as fs from "fs";
 import * as path from "path";
+import { isDeepStrictEqual } from "node:util";
 import * as jsonc from "jsonc-parser";
 import { Effect } from "effect";
 import writeFileAtomic from "@/node/utils/writeFileAtomic";
@@ -10,15 +11,56 @@ import type {
   ProvidersConfig as CanonicalProvidersConfig,
 } from "@/common/config/schemas/providersConfig";
 import { log } from "@/node/services/log";
+import { isPlainObject } from "@/common/utils/isPlainObject";
+import { AUTH_HEADER_NAME_PATTERN } from "@/node/services/tools/shared/configRedaction";
 import { ensurePrivateDirSync } from "@/node/utils/fs";
+import { appCredentialKey, type CredentialKey } from "./credentialKey";
+import {
+  decryptSection,
+  encryptSection,
+  needsMigration,
+  type SecretPaths,
+} from "./encryptedCredentials";
 
 export type ProvidersConfig = CanonicalProvidersConfig | Record<string, ProviderConfig>;
+
+const providerSecretPaths: SecretPaths = (section) => [
+  ["apiKey"],
+  ["bearerToken"],
+  ["accessKeyId"],
+  ["secretAccessKey"],
+  ["codexOauth", "access"],
+  ["codexOauth", "refresh"],
+  ["coderOauth", "access"],
+  ["coderOauth", "refresh"],
+  ["coderOauth", "clientSecret"],
+  ["coderOauth", "registrationAccessToken"],
+  ...Object.keys(isPlainObject(section.headers) ? section.headers : {})
+    .filter((name) => AUTH_HEADER_NAME_PATTERN.test(name))
+    .map((name) => ["headers", name] as const),
+];
+
+function mapSections(
+  config: ProvidersConfig,
+  map: (section: Record<string, unknown>) => Record<string, unknown>
+): ProvidersConfig {
+  if (!isPlainObject(config)) return config;
+  return Object.fromEntries(
+    Object.entries(config).map(([id, section]) => [
+      id,
+      isPlainObject(section) ? map(section) : section,
+    ])
+  ) as ProvidersConfig;
+}
 
 export class ProvidersConfigStore {
   readonly rootDir: string;
   readonly providersFile: string;
 
-  constructor(rootDir?: string) {
+  constructor(
+    rootDir?: string,
+    private readonly credentialKey: CredentialKey = appCredentialKey
+  ) {
     this.rootDir = rootDir ?? getXumHome();
     this.providersFile = path.join(this.rootDir, "providers.jsonc");
   }
@@ -36,7 +78,9 @@ export class ProvidersConfigStore {
       try: (): ProvidersConfig | null => {
         if (fs.existsSync(this.providersFile)) {
           const data = fs.readFileSync(this.providersFile, "utf-8");
-          return jsonc.parse(data) as ProvidersConfig;
+          return mapSections(jsonc.parse(data) as ProvidersConfig, (section) =>
+            decryptSection(section, this.credentialKey)
+          );
         }
         return null;
       },
@@ -162,6 +206,41 @@ export class ProvidersConfigStore {
     };
   }
 
+  /** The config as the file holds it: with encrypted secrets where the Keychain has a key. */
+  toDisk(config: ProvidersConfig): ProvidersConfig {
+    return mapSections(config, (section) =>
+      encryptSection(section, providerSecretPaths, this.credentialKey)
+    );
+  }
+
+  /**
+   * Encrypts the secrets that an older Xum or a hand edit left in the file, or writes them back
+   * with XUM_CREDENTIAL_STORAGE=file. Edits in place, so the user's comments stay. The caller holds
+   * the providers file lock.
+   */
+  migrateStoredCredentials(): void {
+    if (!fs.existsSync(this.providersFile)) return;
+    const original = fs.readFileSync(this.providersFile, "utf-8");
+    const errors: jsonc.ParseError[] = [];
+    const config: unknown = jsonc.parse(original, errors, { allowTrailingComma: true });
+    if (errors.length > 0 || !isPlainObject(config)) return;
+    let content = original;
+    for (const [provider, section] of Object.entries(config)) {
+      if (!isPlainObject(section)) continue;
+      if (!needsMigration(section, providerSecretPaths, this.credentialKey)) continue;
+      const next = encryptSection(section, providerSecretPaths, this.credentialKey);
+      for (const field of new Set([...Object.keys(section), ...Object.keys(next)])) {
+        if (isDeepStrictEqual(section[field], next[field])) continue;
+        const edits = jsonc.modify(content, [provider, field], next[field], {
+          formattingOptions: { insertSpaces: true, tabSize: 2 },
+        });
+        content = jsonc.applyEdits(content, edits);
+      }
+    }
+    if (content === original) return;
+    writeFileAtomic.sync(this.providersFile, content, { encoding: "utf-8", mode: 0o600 });
+  }
+
   saveProvidersConfig(config: ProvidersConfig): void {
     // runSync rethrows the raw typed failure, so callers observe the same throw as
     // before the Effect conversion.
@@ -179,7 +258,7 @@ export class ProvidersConfigStore {
           ensurePrivateDirSync(this.rootDir);
         }
 
-        const jsonString = JSON.stringify(config, null, 2);
+        const jsonString = JSON.stringify(this.toDisk(config), null, 2);
 
         const contentWithComments = `// Providers configuration for xum
 // Configure your AI providers here
