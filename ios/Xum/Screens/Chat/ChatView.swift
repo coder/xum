@@ -165,6 +165,7 @@ struct ChatView: View {
         .task(id: scenePhase == .active && prBadge != nil) {
             guard scenePhase == .active, let prBadge else { return }
             if let runtime = workspace?.runtime { prBadge.runtimeKind = runtime }
+            if let workspace { prBadge.setLinked(workspace.pullRequestUrls) }
             await prBadge.refresh()
         }
         // A checkout-affecting workspace change (name, paths, runtime, lifecycle) refreshes the
@@ -173,6 +174,7 @@ struct ChatView: View {
             guard let prBadge else { return }
             if let runtime = workspace?.runtime { prBadge.runtimeKind = runtime }
             guard let inputs else { return }
+            if let workspace { prBadge.setLinked(workspace.pullRequestUrls) }
             Task { await prBadge.refreshIfNeeded(inputs: inputs) }
         }
         // A devcontainer's task state changed, which may have started its runtime (the web's
@@ -1183,7 +1185,7 @@ struct ChatView: View {
             // Shown with the transcript, not before: chips mounting after it would move it.
             if store.hasLoaded {
                 ObservationScope {
-                    ActivityLine(state: activityState(store), open: activityBinding, pr: workspacePR)
+                    ActivityLine(state: activityState(store), open: activityBinding, prs: workspacePRs)
                 }
             }
             if !docks.shown.isEmpty {
@@ -1776,8 +1778,8 @@ struct ChatView: View {
 
     private var prStatusInputs: [JSONValue?]? { workspace?.statusRefreshInputs }
 
-    private var workspacePR: PRBadgeEntry? {
-        workspace?.isSideChat == true ? nil : prBadge?.pr
+    private var workspacePRs: [PRBadgeEntry] {
+        workspace?.isSideChat == true ? [] : prBadge?.all ?? []
     }
 
     private var barMetrics: ChatTopBarFolding.Metrics {
@@ -1826,7 +1828,9 @@ struct ChatView: View {
                 }
                 .keyboardShortcut("`", modifiers: .control)
             }
-            if let entry = workspacePR, let url = URL(string: entry.url) {
+            if workspacePRs.count > 1 {
+                Section("Pull requests") { PRListMenuRows(entries: workspacePRs) }
+            } else if let entry = workspacePRs.first, let url = URL(string: entry.url) {
                 Link(destination: url) {
                     Label(String("PR #\(entry.number)"), systemImage: "arrow.up.right")
                 }

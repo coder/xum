@@ -10,6 +10,7 @@
  *
  * PR detection:
  * - Tries `gh pr view` for the current branch, its tracked merge ref, then its commit SHA
+ * - Pull requests the agent linked to the chat (metadata.pullRequestUrls) are fetched by URL
  */
 
 import type { RouterClient } from "@orpc/server";
@@ -36,15 +37,14 @@ import {
 } from "@/browser/utils/runtimeExecutionPolicy";
 import { deferWhileChatReplayPending, type ChatReplayGate } from "@/browser/utils/chatReplayGate";
 import { getStatusInputChanges } from "@/browser/utils/statusRefreshInputs";
-/**
- * Parse a GitHub PR URL to extract owner, repo, and number.
- * Returns null if the URL is not a valid GitHub PR URL.
- */
-function parseGitHubPRUrl(url: string): { owner: string; repo: string; number: number } | null {
-  const match = /^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)/.exec(url);
-  if (!match) return null;
-  return { owner: match[1], repo: match[2], number: parseInt(match[3], 10) };
-}
+import { parseGitHubPRUrl } from "@/common/utils/pullRequestUrl";
+import {
+  linkedPRsFromUrls,
+  linkedPRsStatusScript,
+  mergePullRequests,
+  parseLinkedPRsAnswer,
+  withFetchedStatuses,
+} from "./linkedPullRequests";
 import { MapStore } from "./MapStore";
 import { RefreshController } from "@/browser/utils/RefreshController";
 import { repoRootBashOptions } from "@/browser/utils/executeBash";
@@ -317,6 +317,8 @@ interface WorkspacePRCacheEntry {
   loading: boolean;
 }
 
+const NO_LINKED_PRS: readonly GitHubPRLinkWithStatus[] = [];
+
 interface WorkspaceStackCacheEntry {
   stack: WorkspaceStackInfo | null;
   fetchedAt: number;
@@ -340,6 +342,8 @@ export class PRStatusStore {
   private workspacePRSubscriptions = new MapStore<string, WorkspacePRCacheEntry>();
   private workspacePRCache = new Map<string, WorkspacePRCacheEntry>();
   private workspaceStackCache = new Map<string, WorkspaceStackCacheEntry>();
+  /** The pull requests an agent linked to each chat; metadata owns the list, this its statuses. */
+  private linkedPRs = new Map<string, readonly GitHubPRLinkWithStatus[]>();
   // Workspaces whose checkout inputs changed since their last successful probe. Their PR and stack
   // caches describe the previous checkout, so refreshes probe them regardless of cache TTLs until
   // both probes succeed or the attempts run out. A newer change replaces the entry object.
@@ -433,6 +437,7 @@ export class PRStatusStore {
         this.metadataChangedWorkspaces.delete(workspaceId);
       }
     }
+    this.syncAllLinkedPRs(metadata);
     this.workspaceMetadata = metadata;
     for (const [id, unsubscribe] of this.runtimeRetryUnsubscribers) {
       if (!metadata.has(id)) {
@@ -513,6 +518,69 @@ export class PRStatusStore {
     }
 
     return undefined;
+  }
+
+  getLinkedPRs(workspaceId: string): readonly GitHubPRLinkWithStatus[] {
+    return this.linkedPRs.get(workspaceId) ?? NO_LINKED_PRS;
+  }
+
+  private syncAllLinkedPRs(metadata: Map<string, FrontendWorkspaceMetadata>): void {
+    for (const [workspaceId, next] of metadata) {
+      if (this.workspaceMetadata.get(workspaceId) !== next) {
+        this.syncLinkedPRs(workspaceId, next.pullRequestUrls ?? []);
+      }
+    }
+    for (const workspaceId of this.linkedPRs.keys()) {
+      if (!metadata.has(workspaceId)) {
+        this.linkedPRs.delete(workspaceId);
+      }
+    }
+  }
+
+  private syncLinkedPRs(workspaceId: string, urls: readonly string[]): void {
+    const current = this.getLinkedPRs(workspaceId);
+    const next = linkedPRsFromUrls(urls, current);
+    if (next.length === current.length && next.every((link, index) => link === current[index])) {
+      return;
+    }
+    this.linkedPRs.set(workspaceId, next);
+    this.workspacePRSubscriptions.bump(workspaceId);
+  }
+
+  /** The script's output; null when it could not run. */
+  private async runRepoScript(workspaceId: string, script: string): Promise<string | null> {
+    try {
+      const result = await this.client?.workspace.executeBash({
+        workspaceId,
+        script,
+        options: repoRootBashOptions(30),
+      });
+      return result?.success && result.data.success ? (result.data.output ?? null) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Returns whether gh answered. */
+  private async fetchLinkedPRs(workspaceId: string): Promise<boolean> {
+    const links = this.getLinkedPRs(workspaceId);
+    if (links.length === 0) return true;
+
+    const answer = parseLinkedPRsAnswer(
+      await this.runRepoScript(workspaceId, linkedPRsStatusScript(links))
+    );
+    if (!this.isActive) return false;
+
+    // The agent may have linked or unlinked one meanwhile, so update only those still listed.
+    const fetched = withFetchedStatuses(links, answer);
+    this.linkedPRs.set(
+      workspaceId,
+      this.getLinkedPRs(workspaceId).map(
+        (link) => fetched.find((candidate) => candidate.url === link.url) ?? link
+      )
+    );
+    this.workspacePRSubscriptions.bump(workspaceId);
+    return answer != null;
   }
 
   getWorkspaceStack(workspaceId: string): WorkspaceStackCacheEntry | undefined {
@@ -1034,7 +1102,7 @@ export class PRStatusStore {
 
       const probes: Array<Promise<boolean>> = [];
       if (shouldFetchPR) {
-        probes.push(this.detectWorkspacePR(workspaceId));
+        probes.push(this.detectWorkspacePR(workspaceId), this.fetchLinkedPRs(workspaceId));
       }
       if (shouldFetchStack) {
         probes.push(this.detectWorkspaceStack(workspaceId));
@@ -1156,6 +1224,17 @@ export function useWorkspacePR(workspaceId: string): GitHubPRLinkWithStatus | nu
       return newResult;
     }
   );
+}
+
+/** Every pull request of a chat: those its agent linked and the checked-out branch's own. */
+export function useWorkspacePRs(workspaceId: string): GitHubPRLinkWithStatus[] {
+  const store = getPRStatusStoreInstance();
+  const detected = useWorkspacePR(workspaceId);
+  const linked = useSyncExternalStore(
+    (listener) => store.subscribeWorkspace(workspaceId, listener),
+    () => store.getLinkedPRs(workspaceId)
+  );
+  return mergePullRequests(linked, detected);
 }
 
 const workspaceStackHookCache = new Map<string, WorkspaceStackInfo | null>();

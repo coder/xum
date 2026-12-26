@@ -59,8 +59,13 @@ import {
   appendPinnedTimestamp,
   reassignPinnedTimestamps,
 } from "@/common/utils/pin";
+import {
+  changePullRequestUrls,
+  parseGitHubPRUrl,
+  sanitizePullRequestUrls,
+} from "@/common/utils/pullRequestUrl";
 import { SCRATCH_PROJECT_CONFIG_KEY } from "@/common/constants/scratch";
-import { STOP_UNRECORDED_MESSAGE } from "@/common/constants/workspace";
+import { MAX_CHAT_PULL_REQUESTS, STOP_UNRECORDED_MESSAGE } from "@/common/constants/workspace";
 import { HELD_REPORT_TURN_NOTE } from "@/common/utils/machineTurnPrompts";
 import { MULTI_PROJECT_CONFIG_KEY } from "@/common/constants/multiProject";
 import type { CompactionCompletionMetadata } from "@/common/types/compaction";
@@ -11573,6 +11578,63 @@ export class WorkspaceService
       return Err(result.error);
     }
     return Ok(undefined);
+  }
+
+  getPullRequests(workspaceId: string): string[] {
+    const workspace = this.config.findWorkspace(workspaceId);
+    if (!workspace) return [];
+    const entry = this.config
+      .loadConfigOrDefault()
+      .projects.get(workspace.projectPath)
+      ?.workspaces.find((candidate) => candidate.id === workspaceId);
+    return sanitizePullRequestUrls(entry?.pullRequestUrls) ?? [];
+  }
+
+  /** Links a GitHub pull request to a chat, or unlinks it. Both are idempotent. */
+  async updatePullRequests(
+    workspaceId: string,
+    action: "add" | "remove",
+    url: string
+  ): Promise<Result<string[]>> {
+    const ref = parseGitHubPRUrl(url);
+    if (!ref) {
+      return Err("Not a GitHub pull request URL (https://github.com/<owner>/<repo>/pull/<number>)");
+    }
+    try {
+      const change = await this.savePullRequestUrls(workspaceId, (urls) =>
+        changePullRequestUrls(urls, action, ref)
+      );
+      if (change.success) await this.emitCurrentWorkspaceMetadata(workspaceId);
+      return change;
+    } catch (error) {
+      return Err(`Failed to update pull requests: ${getErrorMessage(error)}`);
+    }
+  }
+
+  private async savePullRequestUrls(
+    workspaceId: string,
+    change: (urls: string[]) => string[]
+  ): Promise<Result<string[]>> {
+    const projectPath = this.config.findWorkspace(workspaceId)?.projectPath;
+    let result: Result<string[]> = Err(this.workspaceNotFoundError());
+    await this.config.editConfig((config) => {
+      const entry = config.projects
+        .get(projectPath ?? "")
+        ?.workspaces.find((candidate) => candidate.id === workspaceId);
+      if (!entry) return config;
+      const saved = sanitizePullRequestUrls(entry.pullRequestUrls) ?? [];
+      const urls = change(saved);
+      if (urls.length > Math.max(saved.length, MAX_CHAT_PULL_REQUESTS)) {
+        result = Err(
+          `A chat can link at most ${MAX_CHAT_PULL_REQUESTS} pull requests; remove one first`
+        );
+        return config;
+      }
+      entry.pullRequestUrls = urls.length > 0 ? urls : undefined;
+      result = Ok(urls);
+      return config;
+    });
+    return result;
   }
 
   /**
