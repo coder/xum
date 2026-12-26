@@ -211,14 +211,19 @@ nonisolated enum PRBadge {
         return "gh api graphql -f query='query{\(fields.joined(separator: " "))}' 2>/dev/null || true"
     }
 
-    /// withFetchedStatuses: `output` is nil when the script could not run. A failure keeps the last
-    /// known status.
-    static func linkedEntries(_ links: [PRBadgeEntry], fetched output: String?) -> [PRBadgeEntry] {
+    /// parseLinkedPRsAnswer: nil unless GitHub answered (gh can also print an error).
+    static func parseLinkedAnswer(_ output: String?) -> JSONValue? {
         let data = output.flatMap { JSONValue.parse(Data($0.utf8)) }?["data"]
-        return links.enumerated().map { i, link in
+        return data?.object == nil ? nil : data
+    }
+
+    /// withFetchedStatuses: without an answer each link keeps its last known status and reports
+    /// the failure.
+    static func linkedEntries(_ links: [PRBadgeEntry], answer data: JSONValue?) -> [PRBadgeEntry] {
+        links.enumerated().map { i, link in
             var link = link
             link.loading = false
-            guard let data, data.object != nil else {
+            guard let data else {
                 link.error = "Failed to run gh CLI"
                 return link
             }
@@ -441,9 +446,12 @@ final class PRBadgeStore {
     /// The pull requests the agent linked to this chat.
     private(set) var linked: [PRBadgeEntry] = []
     /// mergePullRequests: the links, plus the checked-out branch's own when it is not one of them.
+    /// A link to the branch's own keeps the status the badge already shows.
     var all: [PRBadgeEntry] {
-        guard let pr, !linked.contains(where: { $0.isSamePR(as: pr) }) else { return linked }
-        return [pr] + linked
+        guard let pr else { return linked }
+        guard linked.contains(where: { $0.isSamePR(as: pr) }) else { return [pr] + linked }
+        let known = pr.status != nil && pr.error == nil
+        return linked.map { known && $0.isSamePR(as: pr) ? pr : $0 }
     }
     private(set) var stack: PRStackInfo?
     /// Why the last PR probe failed ("Failed to run gh CLI", ...). Retried after 5s.
@@ -497,7 +505,11 @@ final class PRBadgeStore {
     /// false when the runtime gate deferred the round (nothing probed).
     @discardableResult
     func refresh() async -> Bool {
-        if let inFlight { await inFlight.value; return true }
+        if let running = inFlight {
+            _ = await running.value
+            // A link that arrived too late for that round still needs its status.
+            guard inFlight == nil, !linked.isEmpty, linkedFetchedAt == nil else { return true }
+        }
         return await startRound()
     }
 
@@ -666,11 +678,11 @@ final class PRBadgeStore {
         if links.isEmpty { return true }
         if !checkoutChanged, let fetched = linkedFetchedAt, t.timeIntervalSince(fetched) < Self.prTTL { return true }
         linkedFetchedAt = t
-        let output = await run(PRBadge.linkedStatusScript(links), timeout: Self.prTimeout)
+        let answer = PRBadge.parseLinkedAnswer(await run(PRBadge.linkedStatusScript(links), timeout: Self.prTimeout))
         // The agent may have linked or unlinked one meanwhile, so update only those still listed.
-        let fetched = PRBadge.linkedEntries(links, fetched: output)
+        let fetched = PRBadge.linkedEntries(links, answer: answer)
         linked = linked.map { link in fetched.first { $0.url == link.url } ?? link }
-        return output?.isEmpty == false
+        return answer != nil
     }
 
     /// Probes the stack; true when the probe answered (a stack, or a definite no_stack), false when

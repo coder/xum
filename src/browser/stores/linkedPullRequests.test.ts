@@ -3,14 +3,21 @@ import { advanceClockUntil, drainMicrotasks } from "@/browser/testFakeClock";
 import { createTestApiClient } from "@/browser/testUtils";
 import { DEFAULT_RUNTIME_CONFIG } from "@/common/constants/workspace";
 import type { FrontendWorkspaceMetadata } from "@/common/types/workspace";
-import { linkedPRsFromUrls, mergePullRequests, withFetchedStatuses } from "./linkedPullRequests";
+import {
+  linkedPRsFromUrls,
+  mergePullRequests,
+  parseLinkedPRsAnswer,
+  withFetchedStatuses,
+} from "./linkedPullRequests";
 import { PRStatusStore } from "./PRStatusStore";
 
 const pr = (number: number) => `https://github.com/coder/xum/pull/${number}`;
-const answer = (...pullRequests: unknown[]) =>
+const answerText = (...pullRequests: unknown[]) =>
   JSON.stringify({
     data: Object.fromEntries(pullRequests.map((pullRequest, i) => [`p${i}`, { pullRequest }])),
   });
+
+const answer = (...pullRequests: unknown[]) => parseLinkedPRsAnswer(answerText(...pullRequests));
 
 describe("withFetchedStatuses", () => {
   test("a pull request gh cannot read fails alone", () => {
@@ -28,8 +35,8 @@ describe("withFetchedStatuses", () => {
       linkedPRsFromUrls([pr(1)], []),
       answer({ title: "One", state: "OPEN" })
     );
-    for (const output of [null, "", "gh: not found"]) {
-      const [link] = withFetchedStatuses(known, output);
+    for (const output of [null, "", "gh: not found", '{"message":"API rate limit exceeded"}']) {
+      const [link] = withFetchedStatuses(known, parseLinkedPRsAnswer(output));
       expect(link.status?.title).toBe("One");
       expect(link.error).toBeTruthy();
     }
@@ -57,6 +64,15 @@ test("the branch's own pull request is listed first, and once", () => {
   expect(mergePullRequests(linked, linkedOne).map((link) => link.number)).toEqual([1, 2]);
 });
 
+test("linking the branch's own pull request keeps the status it already shows", () => {
+  const linked = linkedPRsFromUrls([pr(1)], []);
+  const [detected] = withFetchedStatuses(linked, answer({ title: "Own", state: "OPEN" }));
+  expect(mergePullRequests(linked, detected)[0].status?.title).toBe("Own");
+  // Detection by branch can fail while the lookup by URL works.
+  const failed = { ...detected, status: undefined, error: "Failed to run gh CLI" };
+  expect(mergePullRequests([detected], failed)[0].error).toBeUndefined();
+});
+
 describe("PRStatusStore links", () => {
   beforeEach(() => void vi.useFakeTimers());
   afterEach(() => void vi.useRealTimers());
@@ -68,7 +84,7 @@ describe("PRStatusStore links", () => {
         data: {
           success: true as const,
           output: input.script.includes('owner:"coder"')
-            ? answer({ title: "Linked", state: "OPEN" })
+            ? answerText({ title: "Linked", state: "OPEN" })
             : '{"no_pr":true,"no_stack":true}',
           exitCode: 0 as const,
           wall_duration_ms: 1,

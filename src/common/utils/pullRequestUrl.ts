@@ -28,3 +28,15 @@ export function isSameGitHubPR(a: GitHubPullRequestRef, b: GitHubPullRequestRef)
     a.repo.toLowerCase() === b.repo.toLowerCase()
   );
 }
+
+/**
+ * The usable links of a persisted list. One malformed value would otherwise fail the metadata
+ * schema of the whole workspace list.
+ */
+export function sanitizePullRequestUrls(persisted: unknown): string[] | undefined {
+  if (!Array.isArray(persisted)) return undefined;
+  const urls = persisted.filter(
+    (url): url is string => typeof url === "string" && parseGitHubPRUrl(url) != null
+  );
+  return urls.length > 0 ? urls : undefined;
+}

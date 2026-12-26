@@ -63,6 +63,7 @@ import {
   canonicalGitHubPRUrl,
   isSameGitHubPR,
   parseGitHubPRUrl,
+  sanitizePullRequestUrls,
 } from "@/common/utils/pullRequestUrl";
 import { SCRATCH_PROJECT_CONFIG_KEY } from "@/common/constants/scratch";
 import { MAX_CHAT_PULL_REQUESTS, STOP_UNRECORDED_MESSAGE } from "@/common/constants/workspace";
@@ -11587,7 +11588,7 @@ export class WorkspaceService
       .loadConfigOrDefault()
       .projects.get(workspace.projectPath)
       ?.workspaces.find((candidate) => candidate.id === workspaceId);
-    return entry?.pullRequestUrls ?? [];
+    return sanitizePullRequestUrls(entry?.pullRequestUrls) ?? [];
   }
 
   /** Links a GitHub pull request to a chat, or unlinks it. Both are idempotent. */
@@ -11617,7 +11618,7 @@ export class WorkspaceService
           validationError = "Workspace not found";
           return config;
         }
-        urls = entry.pullRequestUrls ?? [];
+        urls = sanitizePullRequestUrls(entry.pullRequestUrls) ?? [];
         const others = urls.filter((existing) => {
           const existingRef = parseGitHubPRUrl(existing);
           return existingRef != null && !isSameGitHubPR(existingRef, ref);

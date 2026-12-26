@@ -42,6 +42,7 @@ import {
   linkedPRsFromUrls,
   linkedPRsStatusScript,
   mergePullRequests,
+  parseLinkedPRsAnswer,
   withFetchedStatuses,
 } from "./linkedPullRequests";
 import { MapStore } from "./MapStore";
@@ -561,7 +562,8 @@ export class PRStatusStore {
     if (!this.isActive) return false;
 
     // The agent may have linked or unlinked one meanwhile, so update only those still listed.
-    const fetched = withFetchedStatuses(links, output);
+    const answer = parseLinkedPRsAnswer(output);
+    const fetched = withFetchedStatuses(links, answer);
     this.linkedPRs.set(
       workspaceId,
       this.getLinkedPRs(workspaceId).map(
@@ -569,7 +571,7 @@ export class PRStatusStore {
       )
     );
     this.workspacePRSubscriptions.bump(workspaceId);
-    return Boolean(output);
+    return answer != null;
   }
 
   getWorkspaceStack(workspaceId: string): WorkspaceStackCacheEntry | undefined {

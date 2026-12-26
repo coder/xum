@@ -67,18 +67,21 @@ function parseStatus(raw: Record<string, unknown>, fetchedAt: number): GitHubPRS
   };
 }
 
-/** `output` is null when the script could not run. A failure keeps the last known status. */
-export function withFetchedStatuses(
-  links: readonly GitHubPRLinkWithStatus[],
-  output: string | null
-): GitHubPRLinkWithStatus[] {
-  let data: Record<string, unknown> | null = null;
+/** Null unless GitHub answered: gh can also print an error, such as a rate limit. */
+export function parseLinkedPRsAnswer(output: string | null): Record<string, unknown> | null {
   try {
     const parsed: unknown = output ? JSON.parse(output) : null;
-    if (isPlainObject(parsed) && isPlainObject(parsed.data)) data = parsed.data;
+    return isPlainObject(parsed) && isPlainObject(parsed.data) ? parsed.data : null;
   } catch {
-    // Reported on each link below.
+    return null;
   }
+}
+
+/** Without an answer each link keeps its last known status and reports the failure. */
+export function withFetchedStatuses(
+  links: readonly GitHubPRLinkWithStatus[],
+  data: Record<string, unknown> | null
+): GitHubPRLinkWithStatus[] {
   const fetchedAt = Date.now();
   return links.map((link, index) => {
     const settled = { ...link, loading: false };
@@ -92,11 +95,16 @@ export function withFetchedStatuses(
   });
 }
 
-/** The linked pull requests, plus the checked-out branch's own when it is not one of them. */
+/**
+ * The linked pull requests, plus the checked-out branch's own when it is not one of them. An agent
+ * usually links the pull request it just opened from the branch, whose status is already known.
+ */
 export function mergePullRequests(
   linked: readonly GitHubPRLinkWithStatus[],
   detected: GitHubPRLinkWithStatus | null
 ): GitHubPRLinkWithStatus[] {
-  if (!detected || linked.some((link) => isSameGitHubPR(link, detected))) return [...linked];
-  return [detected, ...linked];
+  if (!detected) return [...linked];
+  if (!linked.some((link) => isSameGitHubPR(link, detected))) return [detected, ...linked];
+  const known = detected.status != null && detected.error == null;
+  return linked.map((link) => (known && isSameGitHubPR(link, detected) ? detected : link));
 }

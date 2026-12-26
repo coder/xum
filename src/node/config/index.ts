@@ -1,3 +1,4 @@
+import { sanitizePullRequestUrls } from "@/common/utils/pullRequestUrl";
 import * as path from "path";
 import { isWorkspaceArchived } from "@/common/utils/archive";
 import * as fs from "fs";
@@ -5336,7 +5337,7 @@ export class Config {
               archivedAt: workspace.archivedAt,
               unarchivedAt: workspace.unarchivedAt,
               pinnedAt: workspace.pinnedAt,
-              pullRequestUrls: workspace.pullRequestUrls,
+              pullRequestUrls: sanitizePullRequestUrls(workspace.pullRequestUrls),
               projects: workspaceProjects,
               subProjectPath: workspace.subProjectPath,
               cleanupStatus: workspace.cleanupStatus,
@@ -5651,7 +5652,7 @@ export class Config {
               archivedAt: workspace.archivedAt,
               unarchivedAt: workspace.unarchivedAt,
               pinnedAt: workspace.pinnedAt,
-              pullRequestUrls: workspace.pullRequestUrls,
+              pullRequestUrls: sanitizePullRequestUrls(workspace.pullRequestUrls),
               projects: workspaceProjects,
               subProjectPath: workspace.subProjectPath,
               cleanupStatus: workspace.cleanupStatus,
@@ -5980,6 +5981,8 @@ export class Config {
           // A stale metadata write must not undo archive or revive a retired CLI binding.
           archivedAt: existing.archivedAt,
           unarchivedAt: existing.unarchivedAt,
+          // Written only by updatePullRequests: a stale metadata write must not drop a new link.
+          pullRequestUrls: existing.pullRequestUrls,
           workspaceCliGeneration: existing.workspaceCliGeneration,
           taskAttemptId: existing.taskAttemptId,
           taskAttemptUnproven: existing.taskAttemptUnproven,

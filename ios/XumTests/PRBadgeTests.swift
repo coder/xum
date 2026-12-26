@@ -839,6 +839,27 @@ struct PRBadgeStoreTests {
         #expect(s.all.first?.error != nil)
     }
 
+    @Test func aLinkThatArrivesDuringARoundGetsItsStatus() async {
+        let calls = Calls()
+        calls.answers = [#"{"no_pr":true}"#, #"{"data":{"p0":{"pullRequest":{"title":"One","state":"OPEN"}}}}"#,
+                         #"{"no_stack":true}"#,
+                         #"{"data":{"p0":{"pullRequest":{"title":"One","state":"OPEN"}},"p1":{"pullRequest":{"title":"Two","state":"OPEN"}}}}"#]
+        let s = store(calls)
+        s.setLinked([linkA])
+        calls.holdNext = true
+        let round = Task { await s.refresh() }
+        while !calls.isHolding { await Task.yield() }
+        calls.holdNext = false
+        let first = calls.scripts.count
+        calls.release()
+        // The PR probe is done once the link probe starts, with only the first link.
+        while calls.scripts.count == first { await Task.yield() }
+        s.setLinked([linkA, linkB])
+        await s.refresh()
+        await round.value
+        #expect(s.all.map { $0.status?.title } == ["One", "Two"])
+    }
+
     @Test func theBranchPRComesFirstAndOnce() async {
         let calls = Calls()
         calls.answers = [prJSON, queueJSON, #"{"data":{}}"#, #"{"no_stack":true}"#]
@@ -848,6 +869,8 @@ struct PRBadgeStoreTests {
         #expect(s.all.map(\.number) == [8605, 1])
         s.setLinked([linkA, "https://github.com/Coder/xum/pull/8605"])
         #expect(s.all.map(\.number) == [1, 8605])
+        // The link to the branch's own PR keeps the status already shown.
+        #expect(s.all[1].status != nil)
         s.setLinked([])
         #expect(s.all.map(\.number) == [8605])
     }

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { FrontendWorkspaceMetadataSchema } from "@/common/orpc/schemas/workspace";
 import { MAX_CHAT_PULL_REQUESTS } from "@/common/constants/workspace";
 import { saveWorkspaces } from "./taskService.testHarness";
 import {
@@ -59,3 +60,25 @@ test("a full list refuses another link but still takes a repeat and a removal", 
   expect((await update("remove", pr(1))).success).toBe(true);
   expect((await update("add", pr(999))).success).toBe(true);
 });
+
+test("a stale metadata write keeps a link added since it was read", async () => {
+  const stale = (await harness.config.getAllWorkspaceMetadata()).find((entry) => entry.id === ID)!;
+  await update("add", pr(1));
+  await harness.config.addWorkspace("/test/project", { ...stale, title: "Renamed" });
+  expect(await savedUrls()).toEqual([pr(1)]);
+});
+
+test.each([["a string"], [5], [{}], [[1, null, "not a url", pr(1)]]])(
+  "a malformed saved list (%p) neither breaks the chat nor blocks new links",
+  async (malformed) => {
+    await harness.config.editConfig((config) => {
+      const entry = config.projects.get("/test/project")!.workspaces[0];
+      (entry as { pullRequestUrls?: unknown }).pullRequestUrls = malformed;
+      return config;
+    });
+    const [metadata] = await harness.config.getAllWorkspaceMetadata();
+    expect(FrontendWorkspaceMetadataSchema.safeParse(metadata).success).toBe(true);
+    expect((await update("add", pr(2))).success).toBe(true);
+    expect(await savedUrls()).toContain(pr(2));
+  }
+);
