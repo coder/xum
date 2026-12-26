@@ -1175,6 +1175,38 @@ function parseStoredCredentials(value: unknown): MCPOAuthStoredCredentials | nul
   };
 }
 
+function parseStoreEntries(
+  entriesRaw: Record<string, unknown>,
+  credentialKey: CredentialKey
+): McpOauthStoreFileV2 {
+  const entries: Record<string, MCPOAuthStoredCredentials> = {};
+  const locked: Record<string, unknown> = {};
+  let needsSave = false;
+
+  for (const [key, stored] of Object.entries(entriesRaw)) {
+    if (!isPlainObject(stored)) continue;
+    const credRaw = decryptSection(stored, credentialKey);
+    if (credRaw[ENCRYPTED_CREDENTIALS_FIELD] !== undefined) {
+      locked[key] = stored;
+      continue;
+    }
+    needsSave ||= needsMigration(stored, mcpSecretPaths, credentialKey);
+    const creds = parseStoredCredentials(credRaw);
+    if (!creds) {
+      continue;
+    }
+
+    const serverUrlKey = creds.serverUrl;
+    const existing = entries[serverUrlKey];
+
+    if (!existing || creds.updatedAtMs > existing.updatedAtMs) {
+      entries[serverUrlKey] = creds;
+    }
+  }
+
+  return { version: 2, entries, locked, needsSave };
+}
+
 function parseStoreFile(
   raw: string,
   credentialKey: CredentialKey
@@ -1222,33 +1254,7 @@ function parseStoreFile(
       return { version: 1, entries };
     }
 
-    // v2
-    const entries: Record<string, MCPOAuthStoredCredentials> = {};
-    const locked: Record<string, unknown> = {};
-    let needsSave = false;
-
-    for (const [key, stored] of Object.entries(entriesRaw)) {
-      if (!isPlainObject(stored)) continue;
-      const credRaw = decryptSection(stored, credentialKey);
-      if (credRaw[ENCRYPTED_CREDENTIALS_FIELD] !== undefined) {
-        locked[key] = stored;
-        continue;
-      }
-      needsSave ||= needsMigration(stored, mcpSecretPaths, credentialKey);
-      const creds = parseStoredCredentials(credRaw);
-      if (!creds) {
-        continue;
-      }
-
-      const serverUrlKey = creds.serverUrl;
-      const existing = entries[serverUrlKey];
-
-      if (!existing || creds.updatedAtMs > existing.updatedAtMs) {
-        entries[serverUrlKey] = creds;
-      }
-    }
-
-    return { version: 2, entries, locked, needsSave };
+    return parseStoreEntries(entriesRaw, credentialKey);
   } catch {
     return null;
   }

@@ -40,17 +40,35 @@ const providerSecretPaths: SecretPaths = (section) => [
     .map((name) => ["headers", name] as const),
 ];
 
-function mapSections(
-  config: ProvidersConfig,
+function mapSections<T extends ProvidersConfig | null>(
+  config: T,
   map: (section: Record<string, unknown>) => Record<string, unknown>
-): ProvidersConfig {
+): T {
   if (!isPlainObject(config)) return config;
   return Object.fromEntries(
     Object.entries(config).map(([id, section]) => [
       id,
       isPlainObject(section) ? map(section) : section,
     ])
-  ) as ProvidersConfig;
+  ) as T;
+}
+
+/** Changes only the fields of a section that differ, so comments in the file stay. */
+function editSection(
+  content: string,
+  provider: string,
+  section: Record<string, unknown>,
+  next: Record<string, unknown>
+): string {
+  const fields = new Set([...Object.keys(section), ...Object.keys(next)]);
+  return [...fields]
+    .filter((field) => !isDeepStrictEqual(section[field], next[field]))
+    .reduce((text, field) => {
+      const edits = jsonc.modify(text, [provider, field], next[field], {
+        formattingOptions: { insertSpaces: true, tabSize: 2 },
+      });
+      return jsonc.applyEdits(text, edits);
+    }, content);
 }
 
 export class ProvidersConfigStore {
@@ -207,7 +225,7 @@ export class ProvidersConfigStore {
   }
 
   /** The config as the file holds it: with encrypted secrets where the Keychain has a key. */
-  toDisk(config: ProvidersConfig): ProvidersConfig {
+  toDisk<T extends ProvidersConfig | null>(config: T): T {
     return mapSections(config, (section) =>
       encryptSection(section, providerSecretPaths, this.credentialKey)
     );
@@ -215,8 +233,7 @@ export class ProvidersConfigStore {
 
   /**
    * Encrypts the secrets that an older Xum or a hand edit left in the file, or writes them back
-   * with XUM_CREDENTIAL_STORAGE=file. Edits in place, so the user's comments stay. The caller holds
-   * the providers file lock.
+   * with XUM_CREDENTIAL_STORAGE=file. The caller holds the providers file lock.
    */
   migrateStoredCredentials(): void {
     if (!fs.existsSync(this.providersFile)) return;
@@ -229,13 +246,7 @@ export class ProvidersConfigStore {
       if (!isPlainObject(section)) continue;
       if (!needsMigration(section, providerSecretPaths, this.credentialKey)) continue;
       const next = encryptSection(section, providerSecretPaths, this.credentialKey);
-      for (const field of new Set([...Object.keys(section), ...Object.keys(next)])) {
-        if (isDeepStrictEqual(section[field], next[field])) continue;
-        const edits = jsonc.modify(content, [provider, field], next[field], {
-          formattingOptions: { insertSpaces: true, tabSize: 2 },
-        });
-        content = jsonc.applyEdits(content, edits);
-      }
+      content = editSection(content, provider, section, next);
     }
     if (content === original) return;
     writeFileAtomic.sync(this.providersFile, content, { encoding: "utf-8", mode: 0o600 });
