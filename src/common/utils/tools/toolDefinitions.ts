@@ -3602,6 +3602,21 @@ export const TOOL_DEFINITIONS = {
       "Each beat calls the model even if nothing changed. Prefer bash monitors for conditions.",
     schema: HeartbeatToolArgsSchema,
   },
+  pull_request: {
+    description:
+      "Show a GitHub pull request in this chat's PR badge, with its live status, or take it out. " +
+      "Add each pull request you open or take over for this chat; the badge finds only the checked-out branch's own. " +
+      "This changes the badge, never the pull request.",
+    schema: z
+      .object({
+        action: z.enum(["add", "remove", "list"]),
+        url: z
+          .string()
+          .nullish()
+          .describe("https://github.com/<owner>/<repo>/pull/<number>; add and remove need it."),
+      })
+      .strict(),
+  },
   todo_write: {
     description:
       `Replace the whole todo list for multi-step work (max ${MAX_TODOS} items); the user always sees it. ` +
@@ -3831,6 +3846,8 @@ export function getAvailableTools(
     /** new_context: token-budget rollover only. */
     enableNewContext?: boolean;
     enableTimelineEvent?: boolean;
+    /** Bash-only chats that can save links. */
+    enablePullRequests?: boolean;
     enableArtifacts?: boolean;
     /** Whether status_update is available (status page agent mode active this turn). */
     enableStatusUpdate?: boolean;
@@ -3889,6 +3906,7 @@ export function getAvailableTools(
     ...whenEnabled(options.enableNewContext, ["new_context"]),
     ...whenEnabled(options.enableMemory, ["memory"]),
     ...whenEnabled(options.enableTimelineEvent, ["timeline_event"]),
+    ...whenEnabled(options.enablePullRequests, ["pull_request"]),
     ...whenEnabled(options.enableArtifacts, ["artifact_list", "artifact", "artifact_read"]),
     ...whenEnabled(options.enableStatusUpdate, ["status_update"]),
     ...whenEnabled(options.enableToolSearch, ["tool_catalog_search"]),

@@ -1,5 +1,9 @@
 import { MAX_SVG_TEXT_CHARS } from "@/common/constants/imageAttachments";
-import { MAX_STAGED_ATTACHMENT_SIZE_BYTES } from "@/common/constants/stagedAttachments";
+import {
+  MAX_INLINE_STAGED_ATTACHMENT_SIZE_BYTES,
+  MAX_STAGED_ATTACHMENT_SIZE_BYTES,
+  STAGED_ATTACHMENT_CHUNK_BYTES,
+} from "@/common/constants/stagedAttachments";
 import { afterAll, describe, expect, test } from "@jest/globals";
 
 import {
@@ -9,6 +13,8 @@ import {
   extractAttachmentsFromDrop,
   processAttachmentFiles,
   chatAttachmentsToFileParts,
+  uploadAttachmentInChunks,
+  collectStagedDownload,
 } from "./attachmentsHandling";
 
 // Mock FileReader for Node.js environment
@@ -145,8 +151,8 @@ describe("attachmentsHandling", () => {
       const file = new File(["markdown"], "notes.md", { type: "text/markdown" });
 
       const attachments = await processAttachmentFiles([file], {
-        stageAttachment: (stagedFile, dataBase64) => {
-          expect(dataBase64).toBe("bWFya2Rvd24=");
+        stageAttachment: (stagedFile, content) => {
+          expect(content).toEqual({ dataBase64: "bWFya2Rvd24=" });
           return Promise.resolve({
             filename: stagedFile.name,
             mediaType: stagedFile.type,
@@ -224,6 +230,37 @@ describe("attachmentsHandling", () => {
     });
   });
 
+  describe("collectStagedDownload", () => {
+    type Event =
+      Parameters<typeof collectStagedDownload>[0] extends AsyncIterable<infer E> ? E : never;
+    const start: Event = {
+      type: "start",
+      filename: "a.txt",
+      mediaType: "text/plain",
+      sizeBytes: 5,
+    };
+    const chunk = (text: string): Event => ({ type: "chunk", dataBase64: btoa(text) });
+    const collect = (...events: Event[]) =>
+      collectStagedDownload(
+        (async function* () {
+          await Promise.resolve();
+          yield* events;
+        })()
+      );
+
+    test("joins the chunks into the file", async () => {
+      const file = await collect(start, chunk("hel"), chunk("lo"));
+      expect(file?.filename).toBe("a.txt");
+      expect(await file?.blob.text()).toBe("hello");
+    });
+
+    test("saves nothing when the download ends early or is refused", async () => {
+      expect(await collect(start, chunk("hel"))).toBeNull();
+      expect(await collect()).toBeNull();
+      expect(await collect({ type: "error", error: "Workspace is archived." })).toBeNull();
+    });
+  });
+
   describe("pending files", () => {
     test("holds non-provider files in memory with base64 bytes and resolved media type", async () => {
       const markdown = new File(["markdown"], "notes.md", { type: "text/markdown" });
@@ -251,6 +288,49 @@ describe("attachmentsHandling", () => {
           dataBase64: "Ymlu",
         },
       ]);
+    });
+
+    test("uploads a large file and holds only its upload id", async () => {
+      const large = new File(
+        [new Uint8Array(MAX_INLINE_STAGED_ATTACHMENT_SIZE_BYTES + 1)],
+        "a.bin"
+      );
+      const uploaded: File[] = [];
+
+      const [held] = await processAttachmentFiles([large], {
+        holdNonProviderFiles: true,
+        uploadFile: (file) => {
+          uploaded.push(file);
+          return Promise.resolve("upload-1");
+        },
+      });
+
+      expect(uploaded).toEqual([large]);
+      expect(held).toMatchObject({ kind: "pending-file", uploadId: "upload-1" });
+      expect(held).not.toHaveProperty("dataBase64");
+    });
+
+    test("uploads every byte in order under the first chunk's id", async () => {
+      const bytes = new Uint8Array(STAGED_ATTACHMENT_CHUNK_BYTES * 2 + 5).map((_, i) => i % 251);
+      const received = Buffer.alloc(bytes.length);
+      const ids: unknown[] = [];
+
+      const uploadId = await uploadAttachmentInChunks(
+        {
+          workspace: {
+            uploadAttachmentChunk: (input) => {
+              ids.push(input.uploadId);
+              Buffer.from(input.dataBase64, "base64").copy(received, input.offset);
+              return Promise.resolve({ success: true, data: { uploadId: "upload-1" } });
+            },
+          },
+        },
+        new Blob([bytes])
+      );
+
+      expect(uploadId).toBe("upload-1");
+      expect(ids).toEqual([null, "upload-1", "upload-1"]);
+      expect(received.equals(bytes)).toBe(true);
     });
 
     test("routes provider-native files before the pending-file hold", async () => {

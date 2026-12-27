@@ -295,7 +295,7 @@ actor DemoServer {
             let kind = part["kind"]?.string
             let ok = kind == "provider" && part["url"]?.string != nil
                 || kind == "staged" && part["stagedPath"]?.string != nil
-                || kind == "pending-file" && part["dataBase64"]?.string != nil
+                || kind == "pending-file" && (part["dataBase64"]?.string != nil || part["uploadId"]?.string != nil)
             guard ok, part["mediaType"]?.string != nil else {
                 return .error(status: 400, code: "BAD_REQUEST", message: "Creation draft refused: an attachment's shape or mediaType is not one the schema allows")
             }
@@ -508,6 +508,8 @@ nonisolated struct DemoState: Sendable {
     var checkoutUpdatedAt: Date?
     var artifactPins: [DemoShelf: JSONValue] = [:]
     var histories: [String: [JSONValue]]
+    /// Bytes received per `workspace.uploadAttachmentChunk` upload.
+    var uploads: [String: Int] = [:]
     var drafts: [String: DemoDraft] = [:]
     /// Creation-draft records (`drafts/creation-drafts/<id>.json`), by draft id.
     var creationDrafts: [String: JSONValue] = [:]

@@ -187,6 +187,69 @@ nonisolated enum PRBadge {
         return PRStackInfo(trunk: stack.trunk, branches: branches)
     }
 
+    // MARK: - Pull requests the agent linked to the chat (linkedPullRequests.ts)
+
+    private static let linkedFields = "title state isDraft mergeable mergeStateStatus headRefName baseRefName "
+        + "mergeQueueEntry{state position} commits(last:1){nodes{commit{statusCheckRollup{state}}}}"
+
+    /// linkedPRsFromUrls: keeps the known status of the links that stay.
+    static func linkedEntries(_ urls: [String], known: [PRBadgeEntry]) -> [PRBadgeEntry] {
+        urls.compactMap { url in
+            if let existing = known.first(where: { $0.url == url }) { return existing }
+            guard let ref = parseGitHubPRURL(url) else { return nil }
+            return PRBadgeEntry(url: url, owner: ref.owner, repo: ref.repo, number: ref.number,
+                                status: nil, loading: true, error: nil)
+        }
+    }
+
+    /// One request for every link. gh exits nonzero when any pull request is missing but still
+    /// prints the others, hence `|| true`.
+    static func linkedStatusScript(_ links: [PRBadgeEntry]) -> String {
+        let fields = links.enumerated().map { i, link in
+            "p\(i):repository(owner:\"\(link.owner)\",name:\"\(link.repo)\"){pullRequest(number:\(link.number)){\(linkedFields)}}"
+        }
+        return "gh api graphql -f query='query{\(fields.joined(separator: " "))}' 2>/dev/null || true"
+    }
+
+    /// parseLinkedPRsAnswer: nil unless GitHub answered (gh can also print an error).
+    static func parseLinkedAnswer(_ output: String?) -> JSONValue? {
+        let data = output.flatMap { JSONValue.parse(Data($0.utf8)) }?["data"]
+        return data?.object == nil ? nil : data
+    }
+
+    /// withFetchedStatuses: without an answer each link keeps its last known status and reports
+    /// the failure.
+    static func linkedEntries(_ links: [PRBadgeEntry], answer data: JSONValue?) -> [PRBadgeEntry] {
+        links.enumerated().map { i, link in
+            var link = link
+            link.loading = false
+            guard let data else {
+                link.error = "Failed to run gh CLI"
+                return link
+            }
+            guard let raw = data["p\(i)"]?["pullRequest"], raw.object != nil else {
+                link.error = "Pull request not found, or gh has no access to it"
+                return link
+            }
+            let checks = raw["commits"]?["nodes"]?.array?.first?["commit"]?["statusCheckRollup"]?["state"]?.string
+            let queue = raw["mergeQueueEntry"].flatMap { $0.object == nil ? nil : $0 }
+            link.error = nil
+            link.status = PRBadgeStatus(
+                state: raw["state"]?.string.flatMap(PRBadgeStatus.State.init(rawValue:)) ?? .open,
+                mergeable: raw["mergeable"]?.string.flatMap(PRBadgeStatus.Mergeable.init(rawValue:)) ?? .unknown,
+                mergeStateStatus: raw["mergeStateStatus"]?.string ?? "UNKNOWN",
+                title: raw["title"]?.string ?? "",
+                isDraft: raw["isDraft"]?.bool ?? false,
+                headRefName: raw["headRefName"]?.string ?? "",
+                baseRefName: raw["baseRefName"]?.string ?? "",
+                hasPendingChecks: checks == "PENDING" || checks == "EXPECTED",
+                hasFailedChecks: checks == "FAILURE" || checks == "ERROR",
+                mergeQueue: queue.map { .init(state: $0["state"]?.string ?? "QUEUED", position: $0["position"]?.int) }
+            )
+            return link
+        }
+    }
+
     // MARK: - Appearance (PRLinkBadge's getStatusColorClass, StatusIcon, getTooltipContent)
 
     /// The color vocabulary of a PR state, mapped to theme colors in the badge views.
@@ -252,36 +315,29 @@ nonisolated enum PRBadge {
         if entry.loading && entry.status == nil { return "Loading PR status..." }
         if let error = entry.error { return "Error: \(error)" }
         guard let status = entry.status else { return "PR #\(entry.number)" }
-        var lines = [status.title.isEmpty ? "PR #\(entry.number)" : status.title]
-        if status.isDraft {
-            lines.append("Draft PR")
-        } else if let queue = status.mergeQueue {
-            lines.append(queue.position.map { "In merge queue (position \($0 + 1))" } ?? "In merge queue")
-        } else if status.state == .merged {
-            lines.append("Merged")
-        } else if status.state == .closed {
-            lines.append("Closed")
-        } else {
-            if status.mergeable == .conflicting || status.mergeStateStatus == "DIRTY" {
-                lines.append("Has merge conflicts")
-            } else if status.mergeStateStatus == "BEHIND" {
-                lines.append("Behind base branch")
-            } else if status.mergeStateStatus == "CLEAN" {
-                lines.append("Ready to merge")
-            } else if status.hasFailedChecks {
-                lines.append("Checks failing")
-            } else if status.hasPendingChecks {
-                lines.append("Checks pending")
-            } else if status.mergeStateStatus == "UNSTABLE" {
-                lines.append("Checks failing")
-            } else if status.mergeStateStatus == "BLOCKED" || status.mergeStateStatus == "HAS_HOOKS" {
-                lines.append("Merge blocked")
-            } else {
-                lines.append("Open")
-            }
+        return [status.title.isEmpty ? "PR #\(entry.number)" : status.title, statusLabel(for: status),
+                "\(status.headRefName) → \(status.baseRefName)"].joined(separator: "\n")
+    }
+
+    /// getStatusLabel: the state in words.
+    static func statusLabel(for status: PRBadgeStatus) -> String {
+        if status.isDraft { return "Draft PR" }
+        if let queue = status.mergeQueue {
+            return queue.position.map { "In merge queue (position \($0 + 1))" } ?? "In merge queue"
         }
-        lines.append("\(status.headRefName) → \(status.baseRefName)")
-        return lines.joined(separator: "\n")
+        switch status.state {
+        case .merged: return "Merged"
+        case .closed: return "Closed"
+        case .open: break
+        }
+        if status.mergeable == .conflicting || status.mergeStateStatus == "DIRTY" { return "Has merge conflicts" }
+        if status.mergeStateStatus == "BEHIND" { return "Behind base branch" }
+        if status.mergeStateStatus == "CLEAN" { return "Ready to merge" }
+        if status.hasFailedChecks { return "Checks failing" }
+        if status.hasPendingChecks { return "Checks pending" }
+        if status.mergeStateStatus == "UNSTABLE" { return "Checks failing" }
+        if status.mergeStateStatus == "BLOCKED" || status.mergeStateStatus == "HAS_HOOKS" { return "Merge blocked" }
+        return "Open"
     }
 
     /// The badge's look for a detected PR: the state color, glyph and description. A refresh error
@@ -305,6 +361,12 @@ nonisolated struct PRBadgeEntry: Equatable, Sendable {
     var status: PRBadgeStatus?
     var loading: Bool
     var error: String?
+
+    /// GitHub owner and repo names are case-insensitive.
+    func isSamePR(as other: PRBadgeEntry) -> Bool {
+        number == other.number && owner.lowercased() == other.owner.lowercased()
+            && repo.lowercased() == other.repo.lowercased()
+    }
 }
 
 /// PRStatus fields (links.ts GitHubPRStatus), decoded leniently like the web reads the payload.
@@ -381,6 +443,16 @@ final class PRBadgeStore {
     @ObservationIgnored private var runtimeStatus: String?
     /// The detected PR, or nil while unknown / without one / on a first failed probe.
     private(set) var pr: PRBadgeEntry?
+    /// The pull requests the agent linked to this chat.
+    private(set) var linked: [PRBadgeEntry] = []
+    /// mergePullRequests: the links, plus the checked-out branch's own when it is not one of them.
+    /// A link to the branch's own keeps the status the badge already shows.
+    var all: [PRBadgeEntry] {
+        guard let pr else { return linked }
+        guard linked.contains(where: { $0.isSamePR(as: pr) }) else { return [pr] + linked }
+        let known = pr.status != nil && pr.error == nil
+        return linked.map { known && $0.isSamePR(as: pr) ? pr : $0 }
+    }
     private(set) var stack: PRStackInfo?
     /// Why the last PR probe failed ("Failed to run gh CLI", ...). Retried after 5s.
     private(set) var lastError: String?
@@ -390,6 +462,7 @@ final class PRBadgeStore {
     @ObservationIgnored private var prFetchedAt: Date?
     @ObservationIgnored private var prErroredAt: Date?
     @ObservationIgnored private var stackFetchedAt: Date?
+    @ObservationIgnored private var linkedFetchedAt: Date?
     /// The workspace's status-refresh inputs last seen (the web's syncWorkspaces); a change to
     /// them bypasses the cache TTLs for one round (with bounded retries on failure).
     @ObservationIgnored private var lastInputs: [JSONValue?]?
@@ -432,7 +505,11 @@ final class PRBadgeStore {
     /// false when the runtime gate deferred the round (nothing probed).
     @discardableResult
     func refresh() async -> Bool {
-        if let inFlight { await inFlight.value; return true }
+        if let running = inFlight {
+            _ = await running.value
+            // A link that arrived too late for that round still needs its status.
+            guard inFlight == nil, !linked.isEmpty, linkedFetchedAt == nil else { return true }
+        }
         return await startRound()
     }
 
@@ -493,11 +570,13 @@ final class PRBadgeStore {
             guard await refreshRuntimeStatus() == "running" else { return false }
         }
         let prAnswered = await probePR()
+        let linkedAnswered = await probeLinked()
         let stackAnswered = await probeStack()
         // A newer checkout change started its own round; it settles its own mark.
         guard checkoutChanged, checkoutChangeGeneration == generation else { return true }
-        checkoutChangeFailures = (prAnswered && stackAnswered) ? 0 : checkoutChangeFailures + 1
-        if (prAnswered && stackAnswered) || checkoutChangeFailures >= Self.maxCheckoutChangeProbes {
+        let answered = prAnswered && linkedAnswered && stackAnswered
+        checkoutChangeFailures = answered ? 0 : checkoutChangeFailures + 1
+        if answered || checkoutChangeFailures >= Self.maxCheckoutChangeProbes {
             checkoutChanged = false
         }
         return true
@@ -583,6 +662,27 @@ final class PRBadgeStore {
         status.mergeQueue = queue
         pr = PRBadgeEntry(url: cached.url, owner: cached.owner, repo: cached.repo, number: cached.number,
                           status: status, loading: cached.loading, error: cached.error)
+    }
+
+    /// Follows the workspace's `pullRequestUrls`.
+    func setLinked(_ urls: [String]) {
+        let next = PRBadge.linkedEntries(urls, known: linked)
+        guard next != linked else { return }
+        linked = next
+        linkedFetchedAt = nil
+    }
+
+    private func probeLinked() async -> Bool {
+        let links = linked
+        let t = now()
+        if links.isEmpty { return true }
+        if !checkoutChanged, let fetched = linkedFetchedAt, t.timeIntervalSince(fetched) < Self.prTTL { return true }
+        linkedFetchedAt = t
+        let answer = PRBadge.parseLinkedAnswer(await run(PRBadge.linkedStatusScript(links), timeout: Self.prTimeout))
+        // The agent may have linked or unlinked one meanwhile, so update only those still listed.
+        let fetched = PRBadge.linkedEntries(links, answer: answer)
+        linked = linked.map { link in fetched.first { $0.url == link.url } ?? link }
+        return answer != nil
     }
 
     /// Probes the stack; true when the probe answered (a stack, or a definite no_stack), false when

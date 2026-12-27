@@ -1,5 +1,6 @@
-import { useWorkspacePR, useWorkspaceStack } from "@/browser/stores/PRStatusStore";
+import { useWorkspacePRs, useWorkspaceStack } from "@/browser/stores/PRStatusStore";
 import { PRLinkBadge } from "../PRLinkBadge/PRLinkBadge";
+import { PRListBadge } from "../PRListBadge/PRListBadge";
 import { PRStackBadge } from "../PRStackBadge/PRStackBadge";
 
 interface WorkspaceLinksProps {
@@ -10,16 +11,23 @@ interface WorkspaceLinksProps {
 }
 
 export function WorkspaceLinks(props: WorkspaceLinksProps) {
-  const workspacePR = useWorkspacePR(props.workspaceId);
+  const prLinks = useWorkspacePRs(props.workspaceId);
   const workspaceStack = useWorkspaceStack(props.workspaceId);
 
-  if (!workspacePR && !workspaceStack) {
+  if (prLinks.length === 0 && !workspaceStack) {
     return null;
   }
 
   return (
     <>
-      {workspacePR && <PRLinkBadge prLink={workspacePR} className={props.className} />}
+      {prLinks.length === 1 && <PRLinkBadge prLink={prLinks[0]} className={props.className} />}
+      {prLinks.length > 1 && (
+        <PRListBadge
+          prLinks={prLinks}
+          className={props.className}
+          menuDirection={props.menuDirection}
+        />
+      )}
       {workspaceStack && (
         <PRStackBadge
           stack={workspaceStack}

@@ -1341,7 +1341,7 @@ final class ChatStore: ChatReplay {
         // keeps the draft (the chips stay pending, the text is untouched) and reports, so the
         // retry can stage again once connectivity recovers.
         var attachments = attachments
-        let pending = attachments.filter { if case .pendingFile = $0.kind { true } else { false } }
+        let pending = attachments.filter(\.isPendingFile)
         if !pending.isEmpty {
             let (staged, failures) = await FirstSend.stage(call, workspaceId: workspaceId, pending)
             // A file that staged keeps its result even when another one fails: the successful
@@ -2194,7 +2194,8 @@ final class ChatStore: ChatReplay {
 
     /// Stages a file that is not an image or PDF into the workspace (`workspace.stageAttachment`).
     func stageAttachment(data: Data, filename: String, mediaType: String?) async throws -> DraftAttachment {
-        let r = try await call("workspace/stageAttachment", AttachmentRules.stageRequest(workspaceId: workspaceId, data: data, filename: filename, mediaType: mediaType))
+        let kind = try await AttachmentRules.pendingKind(call, data: data)
+        let r = try await call("workspace/stageAttachment", AttachmentRules.stageRequest(workspaceId: workspaceId, kind: kind, filename: filename, mediaType: mediaType))
         guard let d = r["data"], let path = d["stagedPath"]?.string else { throw APIError.decoding }
         return DraftAttachment(kind: .staged(stagedPath: path, sizeBytes: d["sizeBytes"]?.int ?? data.count),
                                mediaType: d["mediaType"]?.string ?? "application/octet-stream", filename: d["filename"]?.string ?? filename)

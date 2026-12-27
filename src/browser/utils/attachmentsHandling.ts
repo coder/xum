@@ -1,6 +1,11 @@
+import type { APIClient } from "@/browser/contexts/API";
 import type { FilePart } from "@/common/orpc/types";
 import { MAX_SVG_TEXT_CHARS, SVG_MEDIA_TYPE } from "@/common/constants/imageAttachments";
-import { MAX_STAGED_ATTACHMENT_SIZE_BYTES } from "@/common/constants/stagedAttachments";
+import {
+  MAX_INLINE_STAGED_ATTACHMENT_SIZE_BYTES,
+  MAX_STAGED_ATTACHMENT_SIZE_BYTES,
+  STAGED_ATTACHMENT_CHUNK_BYTES,
+} from "@/common/constants/stagedAttachments";
 import {
   getSupportedAttachmentMediaType,
   getSupportedStagedAttachmentMediaType,
@@ -25,11 +30,16 @@ export interface StageAttachmentResult {
   stagedPath: string;
 }
 
+/** A file's bytes, or the id of its upload when it is too large for one message. */
+export type StagedFileContent = { dataBase64: string } | { uploadId: string };
+
 export interface ProcessAttachmentOptions {
-  stageAttachment?: (file: File, dataBase64: string) => Promise<StageAttachmentResult>;
+  stageAttachment?: (file: File, content: StagedFileContent) => Promise<StageAttachmentResult>;
+  /** Uploads a large file and returns its upload id. */
+  uploadFile?: (file: File) => Promise<string>;
   /**
    * Creation composers have no workspace to stage into until the first send;
-   * hold non-provider files in memory as pending-file attachments instead.
+   * hold non-provider files as pending-file attachments instead.
    */
   holdNonProviderFiles?: boolean;
 }
@@ -96,22 +106,87 @@ function fileBytesToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-async function readFileBase64ForStaging(file: File): Promise<string> {
+async function readFileForStaging(
+  file: File,
+  uploadFile: ProcessAttachmentOptions["uploadFile"]
+): Promise<StagedFileContent> {
   if (file.size > MAX_STAGED_ATTACHMENT_SIZE_BYTES) {
     throw new Error(
       `Attachments larger than ${MAX_STAGED_ATTACHMENT_SIZE_BYTES.toLocaleString()} bytes cannot be staged.`
     );
   }
 
-  return fileBytesToBase64(new Uint8Array(await file.arrayBuffer()));
+  if (file.size > MAX_INLINE_STAGED_ATTACHMENT_SIZE_BYTES && uploadFile) {
+    return { uploadId: await uploadFile(file) };
+  }
+  return { dataBase64: fileBytesToBase64(new Uint8Array(await file.arrayBuffer())) };
+}
+
+export async function uploadAttachmentInChunks(
+  api: { workspace: Pick<APIClient["workspace"], "uploadAttachmentChunk"> } | null,
+  file: Blob
+): Promise<string> {
+  if (!api) throw new Error("Not connected to server");
+  let uploadId: string | null = null;
+  let offset = 0;
+  do {
+    const chunk = file.slice(offset, offset + STAGED_ATTACHMENT_CHUNK_BYTES);
+    const result = await api.workspace.uploadAttachmentChunk({
+      uploadId,
+      offset,
+      dataBase64: fileBytesToBase64(new Uint8Array(await chunk.arrayBuffer())),
+    });
+    if (!result.success) throw new Error(result.error);
+    uploadId = result.data.uploadId;
+    offset += STAGED_ATTACHMENT_CHUNK_BYTES;
+  } while (offset < file.size);
+  return uploadId;
+}
+
+function base64ToBytes(dataBase64: string): Uint8Array<ArrayBuffer> {
+  const binary = atob(dataBase64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+type StagedDownloadEvent =
+  Awaited<ReturnType<APIClient["workspace"]["downloadStagedAttachment"]>> extends AsyncIterable<
+    infer Event
+  >
+    ? Event
+    : never;
+
+/** Null when the server refuses the download or it ends early. */
+export async function collectStagedDownload(
+  events: AsyncIterable<StagedDownloadEvent>
+): Promise<{ blob: Blob; filename: string } | null> {
+  let file: { filename: string; mediaType: string; sizeBytes: number } | null = null;
+  const chunks: Array<Uint8Array<ArrayBuffer>> = [];
+  for await (const event of events) {
+    if (event.type === "error") {
+      console.error("Failed to download staged attachment:", event.error);
+      return null;
+    }
+    if (event.type === "start") file = event;
+    else chunks.push(base64ToBytes(event.dataBase64));
+  }
+  const blob = new Blob(chunks, { type: file?.mediaType });
+  if (file?.sizeBytes !== blob.size) {
+    console.error("Failed to download staged attachment: the download is incomplete");
+    return null;
+  }
+  return { blob, filename: file.filename };
 }
 
 async function fileToStagedChatAttachment(
   file: File,
-  stageAttachment: (file: File, dataBase64: string) => Promise<StageAttachmentResult>
+  stageAttachment: NonNullable<ProcessAttachmentOptions["stageAttachment"]>,
+  uploadFile: ProcessAttachmentOptions["uploadFile"]
 ): Promise<ChatAttachment> {
-  const dataBase64 = await readFileBase64ForStaging(file);
-  const staged = await stageAttachment(file, dataBase64);
+  const staged = await stageAttachment(file, await readFileForStaging(file, uploadFile));
   return {
     kind: "staged",
     id: generateAttachmentId(),
@@ -214,8 +289,11 @@ export function extractAttachmentsFromDrop(dataTransfer: DataTransfer): File[] {
   return Array.from(dataTransfer.files);
 }
 
-async function fileToPendingFileChatAttachment(file: File): Promise<PendingFileChatAttachment> {
-  const dataBase64 = await readFileBase64ForStaging(file);
+async function fileToPendingFileChatAttachment(
+  file: File,
+  uploadFile: ProcessAttachmentOptions["uploadFile"]
+): Promise<PendingFileChatAttachment> {
+  const content = await readFileForStaging(file, uploadFile);
   return {
     kind: "pending-file",
     id: generateAttachmentId(),
@@ -227,7 +305,7 @@ async function fileToPendingFileChatAttachment(file: File): Promise<PendingFileC
       filename: file.name,
     }),
     sizeBytes: file.size,
-    dataBase64,
+    ...content,
   };
 }
 
@@ -242,10 +320,10 @@ export async function processAttachmentFiles(
         return fileToChatAttachment(file);
       }
       if (options.stageAttachment) {
-        return fileToStagedChatAttachment(file, options.stageAttachment);
+        return fileToStagedChatAttachment(file, options.stageAttachment, options.uploadFile);
       }
       if (options.holdNonProviderFiles) {
-        return fileToPendingFileChatAttachment(file);
+        return fileToPendingFileChatAttachment(file, options.uploadFile);
       }
       throw new Error("Files can be staged after opening a workspace.");
     })

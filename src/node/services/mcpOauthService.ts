@@ -5,6 +5,14 @@ import * as http from "http";
 import type { IncomingHttpHeaders } from "http";
 import * as path from "path";
 import * as fsPromises from "fs/promises";
+import { appCredentialKey, type CredentialKey } from "@/node/config/credentialKey";
+import {
+  decryptSection,
+  ENCRYPTED_CREDENTIALS_FIELD,
+  encryptSection,
+  needsMigration,
+  type SecretPaths,
+} from "@/node/config/encryptedCredentials";
 import writeFileAtomic from "@/node/utils/writeFileAtomic";
 import {
   auth,
@@ -98,9 +106,23 @@ interface McpOauthStoreFileV2 {
    * Keyed by normalizeServerUrlForComparison(creds.serverUrl).
    */
   entries: Record<string, MCPOAuthStoredCredentials>;
+  /**
+   * Entries as they are in the file, whose secrets the Keychain did not open. Only in memory:
+   * every save puts them back.
+   */
+  locked?: Record<string, unknown>;
+  /** Whether a save would encrypt secrets, or write them back (see needsMigration). */
+  needsSave?: boolean;
 }
 
 type McpOauthStoreFile = McpOauthStoreFileV2;
+
+const mcpSecretPaths: SecretPaths = () => [
+  ["tokens", "access_token"],
+  ["tokens", "refresh_token"],
+  ["tokens", "id_token"],
+  ["clientInformation", "client_secret"],
+];
 
 function createEmptyStore(): McpOauthStoreFileV2 {
   return { version: 2, entries: {} };
@@ -1153,7 +1175,42 @@ function parseStoredCredentials(value: unknown): MCPOAuthStoredCredentials | nul
   };
 }
 
-function parseStoreFile(raw: string): McpOauthStoreFileV1 | McpOauthStoreFileV2 | null {
+function parseStoreEntries(
+  entriesRaw: Record<string, unknown>,
+  credentialKey: CredentialKey
+): McpOauthStoreFileV2 {
+  const entries: Record<string, MCPOAuthStoredCredentials> = {};
+  const locked: Record<string, unknown> = {};
+  let needsSave = false;
+
+  for (const [key, stored] of Object.entries(entriesRaw)) {
+    if (!isPlainObject(stored)) continue;
+    const credRaw = decryptSection(stored, credentialKey);
+    if (credRaw[ENCRYPTED_CREDENTIALS_FIELD] !== undefined) {
+      locked[key] = stored;
+      continue;
+    }
+    needsSave ||= needsMigration(stored, mcpSecretPaths, credentialKey);
+    const creds = parseStoredCredentials(credRaw);
+    if (!creds) {
+      continue;
+    }
+
+    const serverUrlKey = creds.serverUrl;
+    const existing = entries[serverUrlKey];
+
+    if (!existing || creds.updatedAtMs > existing.updatedAtMs) {
+      entries[serverUrlKey] = creds;
+    }
+  }
+
+  return { version: 2, entries, locked, needsSave };
+}
+
+function parseStoreFile(
+  raw: string,
+  credentialKey: CredentialKey
+): McpOauthStoreFileV1 | McpOauthStoreFileV2 | null {
   try {
     const parsed = JSON.parse(raw) as unknown;
     if (!isPlainObject(parsed)) {
@@ -1197,24 +1254,7 @@ function parseStoreFile(raw: string): McpOauthStoreFileV1 | McpOauthStoreFileV2 
       return { version: 1, entries };
     }
 
-    // v2
-    const entries: Record<string, MCPOAuthStoredCredentials> = {};
-
-    for (const credRaw of Object.values(entriesRaw)) {
-      const creds = parseStoredCredentials(credRaw);
-      if (!creds) {
-        continue;
-      }
-
-      const serverUrlKey = creds.serverUrl;
-      const existing = entries[serverUrlKey];
-
-      if (!existing || creds.updatedAtMs > existing.updatedAtMs) {
-        entries[serverUrlKey] = creds;
-      }
-    }
-
-    return { version: 2, entries };
+    return parseStoreEntries(entriesRaw, credentialKey);
   } catch {
     return null;
   }
@@ -1269,6 +1309,7 @@ export class McpOauthService {
   private readonly telemetryService?: TelemetryService;
   /** Sends the client document probe (probeClientDocument). */
   private readonly probeStatus: PinnedHttpsStatusProbe;
+  private readonly encryptionKey: CredentialKey;
 
   constructor(
     private readonly config: Config,
@@ -1281,11 +1322,13 @@ export class McpOauthService {
        * Production keeps the default, the SSRF-guarded pinnedHttpsStatusProbe.
        */
       probeStatus?: PinnedHttpsStatusProbe;
+      encryptionKey?: CredentialKey;
     } = {}
   ) {
     this.telemetryService = telemetryService;
     this.storeFilePath = path.join(config.rootDir, STORE_FILE_NAME);
     this.probeStatus = options.probeStatus ?? pinnedHttpsStatusProbe;
+    this.encryptionKey = options.encryptionKey ?? appCredentialKey;
   }
 
   async dispose(): Promise<void> {
@@ -1547,11 +1590,13 @@ export class McpOauthService {
     try {
       await this.storeLock.withLock(this.storeFilePath, async () => {
         const store = await this.ensureStoreLoadedLocked();
-        if (!store.entries[normalizedServerUrl]) {
+        const { entries, locked = {} } = store;
+        if (!entries[normalizedServerUrl] && !locked[normalizedServerUrl]) {
           return;
         }
 
-        delete store.entries[normalizedServerUrl];
+        delete entries[normalizedServerUrl];
+        delete locked[normalizedServerUrl];
         await this.persistStoreLocked(store);
       });
 
@@ -2886,7 +2931,18 @@ export class McpOauthService {
   }
 
   private async cacheIsCurrent(): Promise<boolean> {
-    return this.store !== null && (await this.readStoreStamp()) === this.storeStamp;
+    return this.isCurrent(await this.readStoreStamp());
+  }
+
+  private isCurrent(stamp: string | null): boolean {
+    // Reread while entries are locked: the user can unlock the Keychain at any time.
+    const locked = Object.keys(this.store?.locked ?? {}).length > 0;
+    return this.store !== null && !locked && stamp === this.storeStamp;
+  }
+
+  /** At startup, for sign-ins that no server uses now: reading the store moves their secrets. */
+  async migrateStoredCredentials(): Promise<void> {
+    await this.ensureStoreLoaded();
   }
 
   private async ensureStoreLoaded(): Promise<void> {
@@ -2902,7 +2958,7 @@ export class McpOauthService {
   private async ensureStoreLoadedLocked(): Promise<McpOauthStoreFile> {
     // Stat before the read: a write in between only causes one more reread.
     const stamp = await this.readStoreStamp();
-    if (this.store && stamp === this.storeStamp) {
+    if (this.store && this.isCurrent(stamp)) {
       return this.store;
     }
     // Credential reads outside the lock (getValidStoredCredentials) use the cached store once
@@ -2917,7 +2973,7 @@ export class McpOauthService {
 
     try {
       const raw = await fsPromises.readFile(this.storeFilePath, "utf-8");
-      const parsed = parseStoreFile(raw);
+      const parsed = parseStoreFile(raw, this.encryptionKey);
       if (!parsed) {
         log.warn("[MCP OAuth] Invalid store file; resetting", { filePath: this.storeFilePath });
         const reset = cache(createEmptyStore());
@@ -2931,7 +2987,9 @@ export class McpOauthService {
         return migrated;
       }
 
-      return cache(parsed);
+      const store = cache(parsed);
+      if (store.needsSave) await this.persistStoreBestEffortLocked(store);
+      return store;
     } catch (error) {
       if (hasErrorCode(error, "ENOENT")) {
         return cache(createEmptyStore());
@@ -2961,7 +3019,14 @@ export class McpOauthService {
     // Ensure ~/.xum exists.
     await fsPromises.mkdir(this.config.rootDir, { recursive: true });
 
-    await writeFileAtomic(this.storeFilePath, JSON.stringify(store, null, 2), {
+    const entries = Object.fromEntries(
+      Object.entries(store.entries).map(([key, credentials]) => [
+        key,
+        encryptSection({ ...credentials }, mcpSecretPaths, this.encryptionKey),
+      ])
+    );
+    const onDisk = { version: store.version, entries: { ...store.locked, ...entries } };
+    await writeFileAtomic(this.storeFilePath, JSON.stringify(onDisk, null, 2), {
       encoding: "utf-8",
       mode: 0o600,
     }).catch((error: unknown) => {

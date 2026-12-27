@@ -23,3 +23,6 @@ export const STOP_UNRECORDED_MESSAGE =
  * healthy local access (sub-millisecond).
  */
 export const WORKSPACE_CHECKOUT_PROBE_TIMEOUT_MS = 2_000;
+
+/** Each linked pull request adds to the GitHub query its chat repeats on every refresh. */
+export const MAX_CHAT_PULL_REQUESTS = 20;

@@ -71,12 +71,14 @@ nonisolated struct FilePart: Hashable, Sendable {
 
 /// A composer attachment as the draft stores it (`DraftAttachmentSchema`): an image or PDF sent
 /// inline (`provider`), or a file the workspace saved (`staged`, from `workspace.stageAttachment`).
-/// `pending-file` attachments come only from the web's creation composer and are kept as they are.
+/// A `pending-file` waits in a New chat draft for the workspace: its bytes (`pendingFile`), or for a
+/// file too large for one request the id of its upload on the server (`uploadedFile`).
 nonisolated struct DraftAttachment: Identifiable, Hashable, Sendable {
     enum Kind: Hashable, Sendable {
         case provider(url: String)
         case staged(stagedPath: String, sizeBytes: Int)
         case pendingFile(dataBase64: String, sizeBytes: Int)
+        case uploadedFile(uploadId: String, sizeBytes: Int)
     }
 
     var id: String
@@ -112,8 +114,14 @@ nonisolated struct DraftAttachment: Identifiable, Hashable, Sendable {
             guard let path = json["stagedPath"]?.string else { return nil }
             kind = .staged(stagedPath: path, sizeBytes: json["sizeBytes"]?.int ?? 0)
         case "pending-file":
-            guard let data = json["dataBase64"]?.string else { return nil }
-            kind = .pendingFile(dataBase64: data, sizeBytes: json["sizeBytes"]?.int ?? 0)
+            let size = json["sizeBytes"]?.int ?? 0
+            if let uploadId = json["uploadId"]?.string {
+                kind = .uploadedFile(uploadId: uploadId, sizeBytes: size)
+            } else if let data = json["dataBase64"]?.string {
+                kind = .pendingFile(dataBase64: data, sizeBytes: size)
+            } else {
+                return nil
+            }
         default:
             return nil
         }
@@ -141,6 +149,11 @@ nonisolated struct DraftAttachment: Identifiable, Hashable, Sendable {
             o["filename"] = .string(filename ?? "")
             o["sizeBytes"] = .number(Double(size))
             o["dataBase64"] = .string(data)
+        case .uploadedFile(let uploadId, let size):
+            o["kind"] = "pending-file"
+            o["filename"] = .string(filename ?? "")
+            o["sizeBytes"] = .number(Double(size))
+            o["uploadId"] = .string(uploadId)
         }
         return .object(o)
     }
@@ -156,13 +169,21 @@ nonisolated struct DraftAttachment: Identifiable, Hashable, Sendable {
 
     var isImage: Bool { mediaType.hasPrefix("image/") }
 
+    /// Whether a send must stage this file into its workspace first.
+    var isPendingFile: Bool {
+        switch kind {
+        case .pendingFile, .uploadedFile: true
+        case .provider, .staged: false
+        }
+    }
+
     /// The id, kind and media type a view lists (`DraftAttachmentMetadataSchema`), to tell whether
     /// the loaded payloads still match the server's list.
     var metadataKey: String {
         let k: String = switch kind {
         case .provider: "provider"
         case .staged: "staged"
-        case .pendingFile: "pending-file"
+        case .pendingFile, .uploadedFile: "pending-file"
         }
         return "\(id)|\(k)|\(mediaType)|\(filename ?? "")"
     }
@@ -174,10 +195,14 @@ nonisolated struct DraftAttachment: Identifiable, Hashable, Sendable {
 
 /// Turning picked or pasted files into attachments the way the web composer does
 /// (`attachmentsHandling.ts`): images and PDFs go inline, large images are scaled to 2000 px,
-/// everything else is staged into the workspace up to 10 MiB.
+/// everything else is staged into the workspace.
 nonisolated enum AttachmentRules {
     static let maxImageDimension = 2000
-    static let maxStagedBytes = 10 * 1024 * 1024
+    static let maxStagedBytes = 100 * 1024 * 1024
+    /// Larger files upload in chunks. Up to this size the one request also works on servers without
+    /// `workspace.uploadAttachmentChunk`.
+    static let maxInlineStagedBytes = 10 * 1024 * 1024
+    static let uploadChunkBytes = 1536 * 1024
     static let maxSvgChars = 50_000
     static let svgMediaType = "image/svg+xml"
     static let pdfMediaType = "application/pdf"
@@ -264,14 +289,44 @@ nonisolated enum AttachmentRules {
         return CGImageDestinationFinalize(dest) ? data as Data : nil
     }
 
-    /// The `workspace.stageAttachment` input for a file that is not an image or PDF.
-    static func stageRequest(workspaceId: String, data: Data, filename: String, mediaType: String?) throws -> JSONValue {
+    /// A file that is not an image or PDF, ready to stage: a large one is uploaded here.
+    static func pendingKind(_ call: RPCCall, data: Data) async throws -> DraftAttachment.Kind {
         guard data.count <= maxStagedBytes else { throw Failure.tooLargeToStage }
-        return [
+        guard data.count > maxInlineStagedBytes else {
+            return .pendingFile(dataBase64: data.base64EncodedString(), sizeBytes: data.count)
+        }
+        var uploadId: String?
+        for offset in stride(from: 0, to: data.count, by: uploadChunkBytes) {
+            let start = data.startIndex + offset
+            let chunk = data[start..<min(start + uploadChunkBytes, data.endIndex)]
+            let r = try await call("workspace/uploadAttachmentChunk", [
+                "uploadId": uploadId.map { .string($0) } ?? .null, "offset": .number(Double(offset)),
+                "dataBase64": .string(chunk.base64EncodedString()),
+            ])
+            guard let id = r["data"]?["uploadId"]?.string else { throw APIError.decoding }
+            uploadId = id
+        }
+        guard let uploadId else { throw APIError.decoding }
+        return .uploadedFile(uploadId: uploadId, sizeBytes: data.count)
+    }
+
+    /// The `workspace.stageAttachment` input for a pending file; nil for any other attachment.
+    static func stageRequest(workspaceId: String, kind: DraftAttachment.Kind, filename: String, mediaType: String?) -> JSONValue? {
+        var request: [String: JSONValue] = [
             "workspaceId": .string(workspaceId), "filename": .string(filename),
-            "mediaType": mediaType.map { .string($0) } ?? .null, "sizeBytes": .number(Double(data.count)),
-            "dataBase64": .string(data.base64EncodedString()),
+            "mediaType": mediaType.map { .string($0) } ?? .null,
         ]
+        switch kind {
+        case .pendingFile(let data, let size):
+            request["dataBase64"] = .string(data)
+            request["sizeBytes"] = .number(Double(size))
+        case .uploadedFile(let uploadId, let size):
+            request["uploadId"] = .string(uploadId)
+            request["sizeBytes"] = .number(Double(size))
+        case .provider, .staged:
+            return nil
+        }
+        return .object(request)
     }
 }
 

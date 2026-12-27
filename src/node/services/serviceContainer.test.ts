@@ -927,6 +927,7 @@ describe("ServiceContainer", () => {
     "extensionMetadata.initialize",
     "telemetryService.initialize",
     "coderOauthService.separateDiscoveredModels",
+    "providersConfigStore.migrateStoredCredentials",
     "experimentsService.initialize",
     "bashAiProxy.restore",
     "projectService.watchProjectTrust",
@@ -1224,7 +1225,7 @@ describe("ServiceContainer", () => {
     expect(recoverTasks).not.toHaveBeenCalled();
   });
 
-  it("initializeCore records the eight core steps and re-runs them when called again", async () => {
+  it("initializeCore records the core steps and re-runs them when called again", async () => {
     services = new ServiceContainer(stores);
     const recoverTasks = spyOn(services.taskService, "recoverInterruptedTasks").mockResolvedValue(
       undefined

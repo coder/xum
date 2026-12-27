@@ -58,7 +58,9 @@ const PendingFileDraftAttachmentSchema = z.object({
   mediaType: z.string(),
   filename: z.string(),
   sizeBytes: z.number().int().nonnegative(),
-  dataBase64: z.string(),
+  // The bytes are inline, or an upload on the server for a file too large for a draft.
+  dataBase64: z.string().optional(),
+  uploadId: z.string().optional(),
 });
 
 /** Mirrors the renderer's ChatAttachment union (checked at compile time in DraftStore). */

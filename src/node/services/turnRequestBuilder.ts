@@ -1339,6 +1339,7 @@ export interface TurnRequestBuilderBindings extends OauthServiceBindings {
   /** Wakes the analytics sidecar after a headless usage row (workflow evaluation) lands. */
   requestAnalyticsIngest?: (workspaceId: string) => void;
   workspaceHeartbeatService?: ToolConfiguration["workspaceHeartbeatService"];
+  workspacePullRequestService?: ToolConfiguration["workspacePullRequestService"];
   analyticsService?: { executeRawQuery(sql: string): Promise<unknown> };
   /** Project history index behind session_history scope "project" (desktop and server roots). */
   historyIndexService?: ToolConfiguration["historyIndexService"];
@@ -3737,6 +3738,7 @@ export class TurnRequestBuilder {
         this.dependencies.config.loadConfigOrDefault().agentHeartbeatsEnabled === true
           ? this.dependencies.bindings.workspaceHeartbeatService
           : undefined,
+      workspacePullRequestService: this.dependencies.bindings.workspacePullRequestService,
       workflowService,
       goalService: workspaceGoalService,
       goalDefaults: effectiveGoalDefaults,

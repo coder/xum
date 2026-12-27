@@ -262,6 +262,12 @@ class MuxAgent(BaseInstalledAgent):
             raise RuntimeError(
                 f"{self._PROVIDERS_FILE_ENV_KEY}={providers_path} is not a readable file"
             )
+        # Only the Mac that encrypted the keys can read them, so every task would fail later.
+        if '"encryptedCredentials"' in providers_path.read_text():
+            raise RuntimeError(
+                f"{providers_path} has keys that the macOS Keychain encrypts. "
+                "Use a providers.jsonc with plain keys, or environment variables."
+            )
 
         xum_config_root = (
             env.get("MUX_CONFIG_ROOT") or "/root/.mux"

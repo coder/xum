@@ -72,16 +72,16 @@ enum FirstSend {
         var staged: [DraftAttachment] = []
         var failures: [(filename: String, error: String)] = []
         for a in attachments {
-            guard case .pendingFile(let base64, _) = a.kind else { continue }
-            guard let data = Data(base64Encoded: base64) else {
+            guard let body = AttachmentRules.stageRequest(workspaceId: id, kind: a.kind, filename: a.filename ?? "", mediaType: a.mediaType)
+            else { continue }
+            if case .pendingFile(let base64, _) = a.kind, Data(base64Encoded: base64) == nil {
                 failures.append((a.filename ?? "", "The file's data is gone"))
                 continue
             }
             do {
-                let body = try AttachmentRules.stageRequest(workspaceId: id, data: data, filename: a.filename ?? "", mediaType: a.mediaType)
                 let r = try await call("workspace/stageAttachment", body)
                 guard let d = r["data"], let path = d["stagedPath"]?.string else { throw APIError.decoding }
-                staged.append(DraftAttachment(id: a.id, kind: .staged(stagedPath: path, sizeBytes: d["sizeBytes"]?.int ?? data.count),
+                staged.append(DraftAttachment(id: a.id, kind: .staged(stagedPath: path, sizeBytes: d["sizeBytes"]?.int ?? body["sizeBytes"]?.int ?? 0),
                                               mediaType: d["mediaType"]?.string ?? "application/octet-stream",
                                               filename: d["filename"]?.string ?? a.filename))
             } catch {
@@ -105,8 +105,7 @@ enum FirstSend {
         let (staged, stagingFailures) = await stage(call, workspaceId: id, attachments)
         if !stagingFailures.isEmpty {
             let failed = attachments.filter { a in
-                guard case .pendingFile = a.kind else { return false }
-                return !staged.contains { $0.id == a.id }
+                a.isPendingFile && !staged.contains { $0.id == a.id }
             }
             return Unsent(reason: stagingError(stagingFailures), text: message, attachments: provider + staged + failed)
         }

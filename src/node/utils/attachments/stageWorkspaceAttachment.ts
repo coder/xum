@@ -7,6 +7,7 @@ import { StringDecoder } from "node:string_decoder";
 
 import {
   MAX_STAGED_ATTACHMENT_SIZE_BYTES,
+  STAGED_ATTACHMENT_CHUNK_BYTES,
   STAGED_ATTACHMENT_DIR,
   STAGED_ATTACHMENT_DIRS,
   STAGED_ATTACHMENT_MIRROR_DIR_NAME,
@@ -35,19 +36,20 @@ export interface DownloadedStagedWorkspaceAttachment {
   filename: string;
   mediaType: string;
   sizeBytes: number;
-  dataBase64: string;
+  bytes: Buffer;
 }
 
-export async function stageWorkspaceAttachment(input: {
-  runtime: Runtime;
-  workspacePath: string;
-  /** Host session dir; receives the durable mirror copy (see STAGED_ATTACHMENT_MIRROR_DIR_NAME). */
-  sessionDir: string;
-  filename: string;
-  mediaType?: string | null;
-  sizeBytes: number;
-  dataBase64: string;
-}): Promise<Result<StagedWorkspaceAttachment, string>> {
+export async function stageWorkspaceAttachment(
+  input: {
+    runtime: Runtime;
+    workspacePath: string;
+    /** Host session dir; receives the durable mirror copy (see STAGED_ATTACHMENT_MIRROR_DIR_NAME). */
+    sessionDir: string;
+    filename: string;
+    mediaType?: string | null;
+    sizeBytes: number;
+  } & ({ dataBase64: string } | { bytes: Buffer })
+): Promise<Result<StagedWorkspaceAttachment, string>> {
   try {
     assert(input.workspacePath.trim().length > 0, "workspacePath is required");
     assert(path.isAbsolute(input.sessionDir), "sessionDir must be absolute");
@@ -64,7 +66,7 @@ export async function stageWorkspaceAttachment(input: {
       );
     }
 
-    const bytes = Buffer.from(input.dataBase64, "base64");
+    const bytes = "bytes" in input ? input.bytes : Buffer.from(input.dataBase64, "base64");
     if (bytes.byteLength !== input.sizeBytes) {
       return Err("Attachment size did not match the uploaded data.");
     }
@@ -147,10 +149,26 @@ export async function readStagedWorkspaceAttachment(input: {
       filename,
       mediaType: getSupportedStagedAttachmentMediaType({ filename }),
       sizeBytes: bytes.byteLength,
-      dataBase64: bytes.toString("base64"),
+      bytes,
     });
   } catch (error) {
     return Err(getErrorMessage(error));
+  }
+}
+
+/** A download as small messages, so that a large file does not block the connection. */
+export function* toStagedDownloadEvents(
+  result: Result<DownloadedStagedWorkspaceAttachment, string>
+) {
+  if (!result.success) {
+    yield { type: "error" as const, error: result.error };
+    return;
+  }
+  const { bytes, ...file } = result.data;
+  yield { type: "start" as const, ...file };
+  for (let at = 0; at < bytes.byteLength; at += STAGED_ATTACHMENT_CHUNK_BYTES) {
+    const dataBase64 = bytes.toString("base64", at, at + STAGED_ATTACHMENT_CHUNK_BYTES);
+    yield { type: "chunk" as const, dataBase64 };
   }
 }
 

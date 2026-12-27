@@ -36,7 +36,7 @@ const CONFIG_REDACTION_POLICIES: Record<ConfigFileKey, RedactionPolicy> = {
   },
 };
 
-const AUTH_HEADER_NAME_PATTERN = /(authorization|api[-_]?key|token|secret|password|cookie)/i;
+export const AUTH_HEADER_NAME_PATTERN = /(authorization|api[-_]?key|token|secret|password|cookie)/i;
 const SECRET_TAIL_WORDS = new Set([
   "token",
   "secret",

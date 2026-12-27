@@ -420,6 +420,10 @@ export const WorkspaceMetadataSchema = z.object({
     description:
       "ISO 8601 pin ordering key (not a reliable 'when pinned' record: reorderPinned re-deals existing values). Pinned workspaces sort to the top of their project in pinnedAt order (ascending). Cleared on archive.",
   }),
+  pullRequestUrls: z.array(z.string()).optional().meta({
+    description:
+      "GitHub pull requests the agent linked to this chat, in the order it linked them. Shown with the pull request detected from the checked-out branch.",
+  }),
   projects: z
     .array(ProjectRefSchema)
     .optional()

@@ -464,7 +464,7 @@ final class ComposerDraft {
                 let match: (DraftAttachment) -> Bool = switch a.kind {
                 case .provider(let url): { if case .provider(let u) = $0.kind { u == url } else { false } }
                 case .staged(let path, _): { if case .staged(let p, _) = $0.kind { p == path } else { false } }
-                case .pendingFile: { _ in false }
+                case .pendingFile, .uploadedFile: { _ in false }
                 }
                 if let i = rest.firstIndex(where: match) { rest.remove(at: i) }
             }

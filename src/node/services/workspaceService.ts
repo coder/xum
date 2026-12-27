@@ -60,8 +60,13 @@ import {
   appendPinnedTimestamp,
   reassignPinnedTimestamps,
 } from "@/common/utils/pin";
+import {
+  changePullRequestUrls,
+  parseGitHubPRUrl,
+  sanitizePullRequestUrls,
+} from "@/common/utils/pullRequestUrl";
 import { SCRATCH_PROJECT_CONFIG_KEY } from "@/common/constants/scratch";
-import { STOP_UNRECORDED_MESSAGE } from "@/common/constants/workspace";
+import { MAX_CHAT_PULL_REQUESTS, STOP_UNRECORDED_MESSAGE } from "@/common/constants/workspace";
 import { HELD_REPORT_TURN_NOTE } from "@/common/utils/machineTurnPrompts";
 import { MULTI_PROJECT_CONFIG_KEY } from "@/common/constants/multiProject";
 import type { CompactionCompletionMetadata } from "@/common/types/compaction";
@@ -297,6 +302,11 @@ import {
   type DownloadedStagedWorkspaceAttachment,
   type StagedWorkspaceAttachment,
 } from "@/node/utils/attachments/stageWorkspaceAttachment";
+import {
+  expireAttachmentUpload,
+  readAttachmentUpload,
+  writeAttachmentUploadChunk,
+} from "@/node/utils/attachments/attachmentUploads";
 import { ContainerManager } from "@/node/multiProject/containerManager";
 import { PROJECT_METADATA_DIR_NAMES } from "@/common/compat/legacyMux";
 
@@ -11571,6 +11581,63 @@ export class WorkspaceService
     return Ok(undefined);
   }
 
+  getPullRequests(workspaceId: string): string[] {
+    const workspace = this.config.findWorkspace(workspaceId);
+    if (!workspace) return [];
+    const entry = this.config
+      .loadConfigOrDefault()
+      .projects.get(workspace.projectPath)
+      ?.workspaces.find((candidate) => candidate.id === workspaceId);
+    return sanitizePullRequestUrls(entry?.pullRequestUrls) ?? [];
+  }
+
+  /** Links a GitHub pull request to a chat, or unlinks it. Both are idempotent. */
+  async updatePullRequests(
+    workspaceId: string,
+    action: "add" | "remove",
+    url: string
+  ): Promise<Result<string[]>> {
+    const ref = parseGitHubPRUrl(url);
+    if (!ref) {
+      return Err("Not a GitHub pull request URL (https://github.com/<owner>/<repo>/pull/<number>)");
+    }
+    try {
+      const change = await this.savePullRequestUrls(workspaceId, (urls) =>
+        changePullRequestUrls(urls, action, ref)
+      );
+      if (change.success) await this.emitCurrentWorkspaceMetadata(workspaceId);
+      return change;
+    } catch (error) {
+      return Err(`Failed to update pull requests: ${getErrorMessage(error)}`);
+    }
+  }
+
+  private async savePullRequestUrls(
+    workspaceId: string,
+    change: (urls: string[]) => string[]
+  ): Promise<Result<string[]>> {
+    const projectPath = this.config.findWorkspace(workspaceId)?.projectPath;
+    let result: Result<string[]> = Err(this.workspaceNotFoundError());
+    await this.config.editConfig((config) => {
+      const entry = config.projects
+        .get(projectPath ?? "")
+        ?.workspaces.find((candidate) => candidate.id === workspaceId);
+      if (!entry) return config;
+      const saved = sanitizePullRequestUrls(entry.pullRequestUrls) ?? [];
+      const urls = change(saved);
+      if (urls.length > Math.max(saved.length, MAX_CHAT_PULL_REQUESTS)) {
+        result = Err(
+          `A chat can link at most ${MAX_CHAT_PULL_REQUESTS} pull requests; remove one first`
+        );
+        return config;
+      }
+      entry.pullRequestUrls = urls.length > 0 ? urls : undefined;
+      result = Ok(urls);
+      return config;
+    });
+    return result;
+  }
+
   /**
    * Pin or unpin a chat (root workspace) so it floats to the top of its project
    * in the sidebar. Pin order is stable: pinnedAt ascending, new pins append at
@@ -17003,7 +17070,8 @@ export class WorkspaceService
     filename: string;
     mediaType?: string | null;
     sizeBytes: number;
-    dataBase64: string;
+    dataBase64?: string | null;
+    uploadId?: string | null;
   }): Promise<Result<StagedWorkspaceAttachment, string>> {
     // Archive admission pairing (same synchronous block, mirroring executeBash): staging
     // writes into the checkout, so an archive must not capture/remove it mid-upload.
@@ -17035,15 +17103,35 @@ export class WorkspaceService
     await this.initStateManager.waitForInit(input.workspaceId);
 
     const { runtime, workspacePath } = createRuntimeContextForWorkspace(metadata);
-    return stageWorkspaceAttachment({
+    const target = {
       runtime,
       workspacePath,
       sessionDir: path.join(this.config.sessionsDir, input.workspaceId),
       filename: input.filename,
       mediaType: input.mediaType,
       sizeBytes: input.sizeBytes,
-      dataBase64: input.dataBase64,
-    });
+    };
+    if (input.uploadId == null) {
+      if (input.dataBase64 == null) return Err("The attachment has no data.");
+      return stageWorkspaceAttachment({ ...target, dataBase64: input.dataBase64 });
+    }
+    const upload = await readAttachmentUpload(this.attachmentUploadsDir, input.uploadId);
+    if (!upload.success) return upload;
+    const staged = await stageWorkspaceAttachment({ ...target, bytes: upload.data });
+    if (staged.success) await expireAttachmentUpload(this.attachmentUploadsDir, input.uploadId);
+    return staged;
+  }
+
+  private get attachmentUploadsDir(): string {
+    return path.join(this.config.rootDir, "attachment-uploads");
+  }
+
+  uploadAttachmentChunk(input: {
+    uploadId?: string | null;
+    offset: number;
+    dataBase64: string;
+  }): Promise<Result<{ uploadId: string }, string>> {
+    return writeAttachmentUploadChunk({ uploadsDir: this.attachmentUploadsDir, ...input });
   }
 
   async downloadStagedAttachment(input: {

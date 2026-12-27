@@ -80,9 +80,6 @@ describe("PRStackBadge", () => {
 
     const downView = render(<PRStackBadge stack={STACK} menuDirection="down" />);
     const downTrigger = downView.getByRole("button", { name: "View stack with 3 branches" });
-    if (!downTrigger.parentElement) {
-      throw new Error("Stack trigger container not found");
-    }
     const downRect: DOMRect = {
       x: 340,
       y: 20,
@@ -94,7 +91,7 @@ describe("PRStackBadge", () => {
       height: 24,
       toJSON: () => ({}),
     };
-    downTrigger.parentElement.getBoundingClientRect = () => downRect;
+    downTrigger.getBoundingClientRect = () => downRect;
 
     fireEvent.click(downTrigger);
     const downMenu = downView.getByRole("menu");
@@ -105,9 +102,6 @@ describe("PRStackBadge", () => {
 
     const upView = render(<PRStackBadge stack={STACK} menuDirection="up" />);
     const upTrigger = upView.getByRole("button", { name: "View stack with 3 branches" });
-    if (!upTrigger.parentElement) {
-      throw new Error("Stack trigger container not found");
-    }
     const upRect: DOMRect = {
       x: 20,
       y: 740,
@@ -119,7 +113,7 @@ describe("PRStackBadge", () => {
       height: 24,
       toJSON: () => ({}),
     };
-    upTrigger.parentElement.getBoundingClientRect = () => upRect;
+    upTrigger.getBoundingClientRect = () => upRect;
 
     fireEvent.click(upTrigger);
     const upMenu = upView.getByRole("menu");

@@ -43,6 +43,7 @@ export async function stagePendingFiles(
         mediaType: attachment.mediaType.length > 0 ? attachment.mediaType : null,
         sizeBytes: attachment.sizeBytes,
         dataBase64: attachment.dataBase64,
+        uploadId: attachment.uploadId,
       });
       if (result.success) {
         // Keep the pending attachment's id so composer chips swap in place.

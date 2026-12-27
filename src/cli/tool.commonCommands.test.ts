@@ -19,6 +19,7 @@ import { createTaskStopTool } from "@/node/services/tools/task_stop";
 import type { TaskService } from "@/node/services/taskService";
 import { createTaskListTool } from "@/node/services/tools/task_list";
 import { createTestToolConfig } from "@/node/services/tools/testHelpers";
+import { createPullRequestTool } from "@/node/services/tools/pull_request";
 import { createSetBudgetTool } from "@/node/services/tools/set_budget";
 import { createTodoWriteTool } from "@/node/services/tools/todo";
 import { WorkBudget } from "@/node/services/workBudget";
@@ -41,6 +42,7 @@ const FACTORIES = {
   memory: createMemoryTool,
   job_list: createTaskListTool,
   todo_write: createTodoWriteTool,
+  pull_request: createPullRequestTool,
   set_budget: createSetBudgetTool,
 };
 
@@ -53,6 +55,7 @@ const SAMPLES: Readonly<Record<string, string>> = {
   name: "notes",
   summary: "Facts",
   text: "Notes",
+  url: "https://github.com/coder/xum/pull/1",
 };
 
 let home: DisposableTempDir;
@@ -101,6 +104,11 @@ beforeAll(async () => {
     // Job commands must not need to walk a task tree.
     taskService: {} as unknown as TaskService,
     memoryService,
+    workspacePullRequestService: {
+      getPullRequests: () => [],
+      updatePullRequests: (_workspaceId, _action, url) =>
+        Promise.resolve({ success: true, data: [url] }),
+    },
     workBudget: {
       budget: new WorkBudget({
         workspaceId: "ws-common",

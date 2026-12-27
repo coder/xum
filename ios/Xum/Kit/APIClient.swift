@@ -179,6 +179,8 @@ struct APIClient: RPCClient, Sendable {
         // /dream answers only after its LLM pass, and a /workflow start waits for the running
         // turn to end.
         "memory/consolidate", "workflows/start",
+        // Waits for a new workspace to finish setup, then writes the file to its (remote) checkout.
+        "workspace/stageAttachment",
         // These wait on a remote repository or an MCP server before answering.
         "backup/validate", "backup/preview", "backup/push", "backup/restore", "mcp/test",
     ]

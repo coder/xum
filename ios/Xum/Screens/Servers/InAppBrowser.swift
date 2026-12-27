@@ -1,3 +1,4 @@
+import AuthenticationServices
 import SafariServices
 import UIKit
 
@@ -21,6 +22,40 @@ enum InAppBrowser {
         safari.dismissButtonStyle = .done
         top.present(safari, animated: true)
         shown = safari
+    }
+
+    private static var signIn: (id: UUID, session: ASWebAuthenticationSession)?
+
+    /// A provider's or MCP server's sign-in page, with the logins the user has in Safari. The Xum
+    /// server receives the redirect and answers the app's waiting request, so no callback URL comes
+    /// here: the app closes the page when that answer arrives. `closed` runs when the user closes it.
+    static func openSignIn(_ url: URL, closed: @escaping @MainActor () -> Void = {}) {
+        closeSignIn()
+        guard ["http", "https"].contains(url.scheme?.lowercased()) else {
+            UIApplication.shared.open(url)
+            return
+        }
+        let id = UUID()
+        let session = ASWebAuthenticationSession(url: url, callback: .customScheme("xum")) { _, _ in
+            Task { @MainActor in
+                // Not after closeSignIn, or for a page that a newer one replaced.
+                guard signIn?.id == id else { return }
+                signIn = nil
+                closed()
+            }
+        }
+        session.presentationContextProvider = WebAuthAnchor.shared
+        signIn = (id, session)
+        if !session.start() {
+            signIn = nil
+            UIApplication.shared.open(url)
+        }
+    }
+
+    static func closeSignIn() {
+        let open = signIn
+        signIn = nil
+        open?.session.cancel()
     }
 
     /// A finished or cancelled sign-in closes GitHub's page.
