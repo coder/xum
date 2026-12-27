@@ -24,6 +24,7 @@ import type {
   WorkspaceStackInfo,
 } from "@/common/types/links";
 import type { FrontendWorkspaceMetadata } from "@/common/types/workspace";
+import { isPlainObject } from "@/common/utils/isPlainObject";
 import { parseCommandJson } from "@/common/utils/parseCommandJson";
 import { createLRUCache } from "@/browser/utils/lruCache";
 import {
@@ -167,6 +168,28 @@ export function parseMergeQueueEntry(raw: unknown): MergeQueueEntry | null {
       : null;
 
   return { state, position };
+}
+
+function parseMergeQueueAnswer(output: string): MergeQueueEntry | null {
+  const data = parseCommandJson(output)?.data;
+  const repository = isPlainObject(data) ? data.repository : null;
+  const pullRequest = isPlainObject(repository) ? repository.pullRequest : null;
+  return isPlainObject(pullRequest) ? parseMergeQueueEntry(pullRequest.mergeQueueEntry) : null;
+}
+
+/** The status in a `gh pr view --json` answer. */
+function parsePRViewStatus(parsed: Record<string, unknown>): GitHubPRStatus {
+  return {
+    state: (parsed.state as GitHubPRStatus["state"]) ?? "OPEN",
+    mergeable: (parsed.mergeable as GitHubPRStatus["mergeable"]) ?? "UNKNOWN",
+    mergeStateStatus: (parsed.mergeStateStatus as GitHubPRStatus["mergeStateStatus"]) ?? "UNKNOWN",
+    title: (parsed.title as string) ?? "",
+    isDraft: (parsed.isDraft as boolean) ?? false,
+    headRefName: (parsed.headRefName as string) ?? "",
+    baseRefName: (parsed.baseRefName as string) ?? "",
+    ...summarizeStatusCheckRollup(parsed.statusCheckRollup),
+    fetchedAt: Date.now(),
+  };
 }
 
 function isStackPRState(value: unknown): value is NonNullable<WorkspaceStackBranch["pr"]>["state"] {
@@ -807,23 +830,7 @@ export class PRStatusStore {
               fetchedAt: Date.now(),
             });
           } else {
-            const { hasPendingChecks, hasFailedChecks } = summarizeStatusCheckRollup(
-              parsed.statusCheckRollup
-            );
-
-            const status: GitHubPRStatus = {
-              state: (parsed.state as GitHubPRStatus["state"]) ?? "OPEN",
-              mergeable: (parsed.mergeable as GitHubPRStatus["mergeable"]) ?? "UNKNOWN",
-              mergeStateStatus:
-                (parsed.mergeStateStatus as GitHubPRStatus["mergeStateStatus"]) ?? "UNKNOWN",
-              title: (parsed.title as string) ?? "",
-              isDraft: (parsed.isDraft as boolean) ?? false,
-              headRefName: (parsed.headRefName as string) ?? "",
-              baseRefName: (parsed.baseRefName as string) ?? "",
-              hasPendingChecks,
-              hasFailedChecks,
-              fetchedAt: Date.now(),
-            };
+            const status = parsePRViewStatus(parsed);
 
             const prLink: GitHubPRLink = {
               type: "github-pr",
@@ -984,26 +991,7 @@ export class PRStatusStore {
         return null;
       }
 
-      if (!result.data.output) {
-        return null;
-      }
-
-      const data = parseCommandJson(result.data.output)?.data;
-      if (typeof data !== "object" || data === null) {
-        return null;
-      }
-
-      const repository = (data as Record<string, unknown>).repository;
-      if (typeof repository !== "object" || repository === null) {
-        return null;
-      }
-
-      const pullRequest = (repository as Record<string, unknown>).pullRequest;
-      if (typeof pullRequest !== "object" || pullRequest === null) {
-        return null;
-      }
-
-      return parseMergeQueueEntry((pullRequest as Record<string, unknown>).mergeQueueEntry);
+      return parseMergeQueueAnswer(result.data.output);
     } catch {
       return null;
     }
