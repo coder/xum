@@ -2525,7 +2525,8 @@ describe("WorkspaceService archiveMergedInProject", () => {
 
     const ghResultsByWorkspaceId: Record<string, Result<BashToolResult>> = {
       "ws-open": bashOk('{"state":"OPEN"}'),
-      "ws-merged": bashOk('{"state":"MERGED"}'),
+      // A project's .xum/tool_env can print before the answer.
+      "ws-merged": bashOk('warning: bun is not the pinned version\n{"state":"MERGED"}'),
       "ws-no-pr": bashOk('{"no_pr":true}'),
     };
 

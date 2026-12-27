@@ -534,6 +534,27 @@ struct PRBadgeStoreTests {
         #expect(calls.scripts.count == 3)
     }
 
+    @Test func aWarningBeforeEachAnswerHidesNothing() async {
+        let stackJSON = #"""
+        {"trunk":"main","branches":[
+          {"name":"mike/a","isCurrent":true,"isMerged":false,"isQueued":false,"needsRebase":false,
+           "pr":{"number":8500,"url":"https://github.com/coder/xum/pull/8500","state":"OPEN"}},
+          {"name":"mike/b","isCurrent":false,"isMerged":false,"isQueued":false,"needsRebase":false,"pr":null}]}
+        """#
+        let calls = Calls()
+        // A project's .xum/tool_env runs before every command and can print to its output.
+        calls.answers = [prJSON, queueJSON, #"{"data":{"p0":{"pullRequest":{"title":"One","state":"MERGED"}}}}"#, stackJSON,
+                         #"{"data":{"repository":{"p8500":{"number":8500,"state":"OPEN","title":"Bottom","isDraft":false}}}}"#]
+            .map { "warning: bun is not the pinned version\n" + $0 }
+        let s = store(calls)
+        s.setLinked([linkA])
+        await s.refresh()
+        #expect(s.pr?.number == 8605)
+        #expect(s.pr?.status?.mergeQueue?.position == 0)
+        #expect(s.linked.first?.status?.title == "One")
+        #expect(s.stack?.branches.first?.pr?.title == "Bottom")
+    }
+
     @Test func overlappingRefreshesRunOneProbeRound() async {
         let calls = Calls()
         calls.answers = [prJSON, queueJSON, #"{"no_stack":true}"#]

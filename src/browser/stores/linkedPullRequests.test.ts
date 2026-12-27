@@ -42,6 +42,16 @@ describe("withFetchedStatuses", () => {
     }
   });
 
+  test("an answer after a warning from the project's shell setup counts", () => {
+    const [link] = withFetchedStatuses(
+      linkedPRsFromUrls([pr(1)], []),
+      parseLinkedPRsAnswer(
+        `warning: bun is not the pinned version\n${answerText({ title: "One" })}`
+      )
+    );
+    expect(link).toMatchObject({ status: { title: "One" }, error: undefined });
+  });
+
   test.each([
     ["SUCCESS", false, false],
     ["PENDING", true, false],

@@ -14826,7 +14826,7 @@ export class WorkspaceService
 
           const record = parseCommandJson(output);
           if (record === null) {
-            errors.push({ workspaceId, error: "Unexpected gh output: not a JSON object" });
+            errors.push({ workspaceId, error: "Failed to parse gh output: not a JSON object" });
             return;
           }
 
