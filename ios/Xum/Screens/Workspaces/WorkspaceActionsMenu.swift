@@ -286,9 +286,13 @@ struct WorkspaceActionButton: View {
     @Environment(AppModel.self) private var model
     let action: WorkspaceAction
     let workspace: Workspace
+    /// A destructive swipe deletes its row from the list before the action runs. Archiving waits
+    /// for the server, so the row is still in the data then, and any other change to the list
+    /// meanwhile crashes it with an invalid number of items.
+    var inSwipe = false
 
     var body: some View {
-        Button(role: action.role) {
+        Button(role: inSwipe ? nil : action.role) {
             model.perform(action, on: workspace)
         } label: {
             Label(action.label(workspace), systemImage: action.icon(workspace))
@@ -310,11 +314,11 @@ extension View {
     func workspaceSwipeActions(_ w: Workspace, unread: Bool?) -> some View {
         self
             .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                WorkspaceActionButton(action: .archive, workspace: w).tint(XumColor.destructive)
-                if w.isPinnable { WorkspaceActionButton(action: .togglePinned, workspace: w).tint(XumColor.warning) }
+                WorkspaceActionButton(action: .archive, workspace: w, inSwipe: true).tint(XumColor.destructive)
+                if w.isPinnable { WorkspaceActionButton(action: .togglePinned, workspace: w, inSwipe: true).tint(XumColor.warning) }
             }
             .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                if let unread { WorkspaceActionButton(action: unread ? .markRead : .markUnread, workspace: w).tint(XumColor.contentLink) }
+                if let unread { WorkspaceActionButton(action: unread ? .markRead : .markUnread, workspace: w, inSwipe: true).tint(XumColor.contentLink) }
             }
     }
 }

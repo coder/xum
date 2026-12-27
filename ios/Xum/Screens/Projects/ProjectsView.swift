@@ -96,7 +96,9 @@ struct ProjectsView: View {
                     }
                     .surfaceListRow(minHeight: 60)
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                        Button(role: .destructive) { Task { await startRemove(p) } } label: { Label("Remove", systemImage: "trash") }
+                        // No destructive role: the row stays until the removal is confirmed
+                        // (see WorkspaceActionButton.inSwipe).
+                        Button { Task { await startRemove(p) } } label: { Label("Remove", systemImage: "trash") }
                             .tint(XumColor.destructive)
                     }
                     .contextMenu {

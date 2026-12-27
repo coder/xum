@@ -26,7 +26,7 @@ struct ServersList: View {
                 ForEach(model.servers.servers) { server in
                     row(server)
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                            ServerActions.buttons(server, rename: { renaming = server }, forget: { forget(server) })
+                            ServerActions.buttons(server, inSwipe: true, rename: { renaming = server }, forget: { forget(server) })
                         }
                         .contextMenu {
                             ServerActions.buttons(server, rename: { renaming = server }, forget: { forget(server) })
