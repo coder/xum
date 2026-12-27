@@ -24,6 +24,8 @@ import type {
   WorkspaceStackInfo,
 } from "@/common/types/links";
 import type { FrontendWorkspaceMetadata } from "@/common/types/workspace";
+import { isPlainObject } from "@/common/utils/isPlainObject";
+import { parseCommandJson } from "@/common/utils/parseCommandJson";
 import { createLRUCache } from "@/browser/utils/lruCache";
 import {
   PR_STATUS_CACHE_ENTRY_PREFIX,
@@ -168,18 +170,39 @@ export function parseMergeQueueEntry(raw: unknown): MergeQueueEntry | null {
   return { state, position };
 }
 
+function parseMergeQueueAnswer(output: string): MergeQueueEntry | null {
+  const data = parseCommandJson(output)?.data;
+  const repository = isPlainObject(data) ? data.repository : null;
+  const pullRequest = isPlainObject(repository) ? repository.pullRequest : null;
+  return isPlainObject(pullRequest) ? parseMergeQueueEntry(pullRequest.mergeQueueEntry) : null;
+}
+
+/** The status in a `gh pr view --json` answer. */
+function parsePRViewStatus(parsed: Record<string, unknown>): GitHubPRStatus {
+  return {
+    state: (parsed.state as GitHubPRStatus["state"]) ?? "OPEN",
+    mergeable: (parsed.mergeable as GitHubPRStatus["mergeable"]) ?? "UNKNOWN",
+    mergeStateStatus: (parsed.mergeStateStatus as GitHubPRStatus["mergeStateStatus"]) ?? "UNKNOWN",
+    title: (parsed.title as string) ?? "",
+    isDraft: (parsed.isDraft as boolean) ?? false,
+    headRefName: (parsed.headRefName as string) ?? "",
+    baseRefName: (parsed.baseRefName as string) ?? "",
+    ...summarizeStatusCheckRollup(parsed.statusCheckRollup),
+    fetchedAt: Date.now(),
+  };
+}
+
 function isStackPRState(value: unknown): value is NonNullable<WorkspaceStackBranch["pr"]>["state"] {
   return value === "OPEN" || value === "MERGED" || value === "QUEUED" || value === "CLOSED";
 }
 
 export function parseStackViewOutput(output: string): WorkspaceStackInfo | null {
   try {
-    const parsed = JSON.parse(output) as unknown;
-    if (typeof parsed !== "object" || parsed === null) {
+    const record = parseCommandJson(output);
+    if (record === null) {
       return null;
     }
 
-    const record = parsed as Record<string, unknown>;
     if (record.no_stack === true || typeof record.trunk !== "string") {
       return null;
     }
@@ -733,7 +756,7 @@ export class PRStatusStore {
         return stack;
       }
 
-      return mergeStackPullRequestMetadata(stack, JSON.parse(result.data.output));
+      return mergeStackPullRequestMetadata(stack, parseCommandJson(result.data.output));
     } catch {
       return stack;
     }
@@ -783,7 +806,8 @@ export class PRStatusStore {
       let answered = false;
       const output = result.data.output;
       if (output) {
-        const parsed = JSON.parse(output) as Record<string, unknown>;
+        const parsed = parseCommandJson(output);
+        if (parsed === null) throw new Error("Invalid JSON from gh CLI");
 
         if ("no_pr" in parsed) {
           // No PR for this branch
@@ -806,23 +830,7 @@ export class PRStatusStore {
               fetchedAt: Date.now(),
             });
           } else {
-            const { hasPendingChecks, hasFailedChecks } = summarizeStatusCheckRollup(
-              parsed.statusCheckRollup
-            );
-
-            const status: GitHubPRStatus = {
-              state: (parsed.state as GitHubPRStatus["state"]) ?? "OPEN",
-              mergeable: (parsed.mergeable as GitHubPRStatus["mergeable"]) ?? "UNKNOWN",
-              mergeStateStatus:
-                (parsed.mergeStateStatus as GitHubPRStatus["mergeStateStatus"]) ?? "UNKNOWN",
-              title: (parsed.title as string) ?? "",
-              isDraft: (parsed.isDraft as boolean) ?? false,
-              headRefName: (parsed.headRefName as string) ?? "",
-              baseRefName: (parsed.baseRefName as string) ?? "",
-              hasPendingChecks,
-              hasFailedChecks,
-              fetchedAt: Date.now(),
-            };
+            const status = parsePRViewStatus(parsed);
 
             const prLink: GitHubPRLink = {
               type: "github-pr",
@@ -983,27 +991,7 @@ export class PRStatusStore {
         return null;
       }
 
-      if (!result.data.output) {
-        return null;
-      }
-
-      const parsed = JSON.parse(result.data.output) as Record<string, unknown>;
-      const data = parsed.data;
-      if (typeof data !== "object" || data === null) {
-        return null;
-      }
-
-      const repository = (data as Record<string, unknown>).repository;
-      if (typeof repository !== "object" || repository === null) {
-        return null;
-      }
-
-      const pullRequest = (repository as Record<string, unknown>).pullRequest;
-      if (typeof pullRequest !== "object" || pullRequest === null) {
-        return null;
-      }
-
-      return parseMergeQueueEntry((pullRequest as Record<string, unknown>).mergeQueueEntry);
+      return parseMergeQueueAnswer(result.data.output);
     } catch {
       return null;
     }

@@ -2,6 +2,7 @@ import { z } from "zod";
 
 import type { GitHubPRLinkWithStatus, GitHubPRStatus } from "@/common/types/links";
 import { isPlainObject } from "@/common/utils/isPlainObject";
+import { parseCommandJson } from "@/common/utils/parseCommandJson";
 import { isSameGitHubPR, parseGitHubPRUrl } from "@/common/utils/pullRequestUrl";
 
 // ios/Xum/Kit/PRBadge.swift sends the same query and reads the same answer.
@@ -91,12 +92,8 @@ function parseStatus(raw: unknown, fetchedAt: number): GitHubPRStatus {
 
 /** Null unless GitHub answered: gh can also print an error, such as a rate limit. */
 export function parseLinkedPRsAnswer(output: string | null): Record<string, unknown> | null {
-  try {
-    const parsed: unknown = output ? JSON.parse(output) : null;
-    return isPlainObject(parsed) && isPlainObject(parsed.data) ? parsed.data : null;
-  } catch {
-    return null;
-  }
+  const data = output ? parseCommandJson(output)?.data : null;
+  return isPlainObject(data) ? data : null;
 }
 
 /** Without an answer each link keeps its last known status and reports the failure. */

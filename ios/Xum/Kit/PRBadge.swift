@@ -74,8 +74,15 @@ nonisolated enum PRBadge {
         return (String(m.1), String(m.2), n)
     }
 
+    /// parseCommandJson: the JSON object a workspace command printed. The output can start with
+    /// other text, such as a warning from the project's `.xum/tool_env`.
+    private static func commandJSON(_ output: String) -> JSONValue? {
+        guard let start = output.firstMatch(of: /^\{/.anchorsMatchLineEndings())?.range.lowerBound else { return nil }
+        return JSONValue.parse(Data(output[start...].utf8))
+    }
+
     static func parsePRView(_ output: String) -> Detection {
-        guard let json = JSONValue.parse(Data(output.utf8)) else { return .malformed }
+        guard let json = commandJSON(output) else { return .malformed }
         if json["no_pr"] != nil { return .noPR }
         guard let url = json["url"]?.string else { return .malformed }
         guard let base = parseGitHubPRURL(url) else { return .invalidURL }
@@ -124,7 +131,7 @@ nonisolated enum PRBadge {
     /// parseMergeQueueEntry. A PR outside the queue answers `"mergeQueueEntry": null`; only a real
     /// object carries queue state, so null (a missing entry, JSONValue.null) is no queue.
     static func parseMergeQueue(_ output: String) -> PRBadgeStatus.MergeQueue? {
-        guard let json = JSONValue.parse(Data(output.utf8)),
+        guard let json = commandJSON(output),
               let entry = json["data"]?["repository"]?["pullRequest"]?["mergeQueueEntry"],
               entry.object != nil else { return nil }
         let position = entry["position"]?.double.flatMap { $0.rounded() == $0 && $0 >= 0 ? Int($0) : nil }
@@ -134,7 +141,7 @@ nonisolated enum PRBadge {
     /// parseStackViewOutput. The web only answers no_stack on the literal `no_stack === true`;
     /// anything else (missing, null, false) parses as a stack, gated by trunk/branches.
     static func parseStackView(_ output: String) -> PRStackInfo? {
-        guard let json = JSONValue.parse(Data(output.utf8)),
+        guard let json = commandJSON(output),
               json["no_stack"]?.bool != true,
               let trunk = json["trunk"]?.string,
               let rawBranches = json["branches"]?.array, rawBranches.count >= 2 else { return nil }
@@ -162,7 +169,7 @@ nonisolated enum PRBadge {
 
     /// mergeStackPullRequestMetadata over a graphql enrichment answer.
     static func mergeStackMetadata(_ stack: PRStackInfo, _ output: String) -> PRStackInfo {
-        guard let json = JSONValue.parse(Data(output.utf8)),
+        guard let json = commandJSON(output),
               let repository = json["data"]?["repository"]?.object else { return stack }
         var branches = stack.branches
         for i in branches.indices {
@@ -213,7 +220,7 @@ nonisolated enum PRBadge {
 
     /// parseLinkedPRsAnswer: nil unless GitHub answered (gh can also print an error).
     static func parseLinkedAnswer(_ output: String?) -> JSONValue? {
-        let data = output.flatMap { JSONValue.parse(Data($0.utf8)) }?["data"]
+        let data = output.flatMap(commandJSON)?["data"]
         return data?.object == nil ? nil : data
     }
 

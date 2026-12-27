@@ -352,6 +352,37 @@ describe("metadata-driven refreshes", () => {
     };
   }
 
+  it("reads every answer after a warning from the project's shell setup", async () => {
+    const url = "https://github.com/coder/xum/pull/7";
+    const branch = { isMerged: false, isQueued: false, needsRebase: false };
+    const answerTo = (script: string): unknown => {
+      if (script.includes("gh pr view")) return { number: 7, url, state: "OPEN" };
+      if (script.includes("gh stack view")) {
+        return {
+          trunk: "main",
+          branches: [
+            { ...branch, name: "a", isCurrent: true, pr: { number: 7, url, state: "OPEN" } },
+            { ...branch, name: "b", isCurrent: false },
+          ],
+        };
+      }
+      const pullRequest = script.includes("mergeQueueEntry")
+        ? { pullRequest: { mergeQueueEntry: { state: "QUEUED", position: 2 } } }
+        : { p7: { number: 7, state: "OPEN", title: "Bottom", isDraft: false } };
+      return { data: { repository: pullRequest } };
+    };
+    using workspace = await openWorkspace({
+      ageCaches: false,
+      respond: (script) =>
+        probeOutput(`warning: bun is not the pinned version\n${JSON.stringify(answerTo(script))}`),
+    });
+    const { store } = workspace;
+
+    expect(store.getWorkspacePR("pr-open")?.prLink?.number).toBe(7);
+    expect(store.getWorkspacePR("pr-open")?.status?.mergeQueueEntry?.position).toBe(2);
+    expect(store.getWorkspaceStack("pr-open")?.stack?.branches[0]?.pr?.title).toBe("Bottom");
+  });
+
   it("does not probe GitHub for unrelated metadata events", async () => {
     using workspace = await openWorkspace({ ageCaches: true });
 

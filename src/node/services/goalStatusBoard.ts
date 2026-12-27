@@ -11,6 +11,7 @@
  * Board errors never affect turns: every refresh runs in the background, failures are logged at
  * debug level, and the PR section degrades to "PR status unavailable".
  */
+import { parseCommandJson } from "@/common/utils/parseCommandJson";
 import * as path from "path";
 import type { TodoItem } from "@/common/types/tools";
 import type { GoalRecordV1 } from "@/common/types/goal";
@@ -286,26 +287,12 @@ export function summarizeChecks(raw: unknown): GoalBoardPrStatus["checks"] {
   return checks;
 }
 
-function parseJsonObject(output: string): Record<string, unknown> | null {
-  // Login shells can print banners first: parse from the first line that starts an object.
-  const start = output.search(/^\{/m);
-  if (start === -1) return null;
-  try {
-    const parsed: unknown = JSON.parse(output.slice(start));
-    return typeof parsed === "object" && parsed !== null
-      ? (parsed as Record<string, unknown>)
-      : null;
-  } catch {
-    return null;
-  }
-}
-
 export async function fetchGoalBoardPrSection(
   workspaceId: string,
   runBash: GoalBoardBashRunner
 ): Promise<GoalBoardPrSection> {
   const view = await runBash(workspaceId, PR_VIEW_SCRIPT, GOAL_BOARD_GH_TIMEOUT_SECONDS);
-  const parsed = view == null ? null : parseJsonObject(view);
+  const parsed = view == null ? null : parseCommandJson(view);
   if (parsed == null) return { kind: "unavailable" };
   if (parsed.no_pr === true) return { kind: "none" };
   const number = parsed.number;
@@ -321,7 +308,7 @@ export async function fetchGoalBoardPrSection(
       ` -F owner=${shescape.quote(repo[1])} -F name=${shescape.quote(repo[2])} -F number=${number}` +
       ` --jq '.data.repository.pullRequest.reviewThreads | {total: .totalCount, seen: (.nodes | length), unresolved: ([.nodes[] | select(.isResolved | not)] | length)}'`;
     const threads = await runBash(workspaceId, script, GOAL_BOARD_GH_TIMEOUT_SECONDS);
-    const counts = threads == null ? null : parseJsonObject(threads);
+    const counts = threads == null ? null : parseCommandJson(threads);
     if (
       counts != null &&
       typeof counts.unresolved === "number" &&
