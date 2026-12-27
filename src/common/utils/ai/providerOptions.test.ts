@@ -3730,6 +3730,57 @@ describe("buildProviderOptions - DeepSeek", () => {
   });
 });
 
+describe("buildProviderOptions - TrustedRouter", () => {
+  const viaTrustedRouter = (model: string, thinking: ThinkingLevel) =>
+    buildProviderOptions(
+      model,
+      thinking,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      "trustedrouter"
+    );
+
+  // The efforts each model takes: `reasoning.supported_efforts` and
+  // `trustedrouter.capabilities.reasoning_effort` at https://api.trustedrouter.com/v1/models
+  test.each<[string, ThinkingLevel, string]>([
+    ["anthropic:claude-opus-5-6", "xhigh", "xhigh"],
+    ["anthropic:claude-opus-4-6", "xhigh", "max"],
+    ["anthropic:claude-sonnet-5", "off", "none"],
+    ["anthropic:claude-haiku-5-5", "off", "none"],
+    ["anthropic:claude-haiku-5-5", "max", "high"],
+    ["openai:gpt-6.2-sol", "max", "max"],
+    ["openai:gpt-6-luna", "off", "none"],
+    ["openai:gpt-5.4", "high", "high"],
+    ["google:gemini-4-neon", "xhigh", "xhigh"],
+    ["google:gemini-3.6-flash", "off", "minimal"],
+    ["google:gemini-2.5-pro", "medium", "medium"],
+    ["xai:grok-4.7", "medium", "medium"],
+    ["meta:muse-wonder-1.0", "max", "max"],
+    ["deepseek:deepseek-v4-pro", "medium", "high"],
+    ["moonshotai:kimi-k3", "max", "max"],
+    ["zai:glm-5.3-flash", "low", "low"],
+    ["trustedrouter:z-ai/glm-5.3-flash", "high", "high"],
+  ])("sends %s at %s as reasoning_effort %s", (model, thinking, reasoningEffort) => {
+    expect(viaTrustedRouter(model, thinking)).toEqual({ trustedrouter: { reasoningEffort } });
+  });
+
+  test.each<[string, ThinkingLevel]>([
+    // Its list has no "none" for these, so "off" leaves the field out.
+    ["anthropic:claude-opus-4-8", "off"],
+    ["deepseek:deepseek-v4-pro", "off"],
+    ["google:gemini-2.5-pro", "off"],
+    // Models whose efforts Xum does not know.
+    ["openai:gpt-4.1", "medium"],
+    ["trustedrouter:mistralai/mistral-large", "medium"],
+  ])("sends no effort for %s at %s", (model, thinking) => {
+    expect(viaTrustedRouter(model, thinking)).toEqual({});
+  });
+});
+
 describe("buildProviderOptions - OpenRouter", () => {
   test("sends the explicit max effort for OpenRouter-routed Kimi K3", () => {
     // Without an effort OpenRouter falls back to its default (medium) effort,

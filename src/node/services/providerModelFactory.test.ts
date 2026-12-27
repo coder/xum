@@ -1433,6 +1433,57 @@ describe("ProviderModelFactory GitHub Copilot", () => {
   });
 });
 
+describe("ProviderModelFactory TrustedRouter", () => {
+  unsetEnvForEachTest("TRUSTEDROUTER_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY");
+
+  it("never uses another provider's key", async () => {
+    process.env.OPENROUTER_API_KEY = "openrouter-only-key";
+    process.env.OPENAI_API_KEY = "openai-only-key";
+    await withTempConfig(async (_config, factory) => {
+      expect(await factory.createModel("trustedrouter:qwen/qwen3.8-max")).toEqual({
+        success: false,
+        error: { type: "api_key_not_found", provider: "trustedrouter" },
+      });
+    });
+  });
+
+  it.each([
+    [undefined, "https://api.trustedrouter.com/v1/chat/completions"],
+    ["https://proxy.example.com", "https://proxy.example.com/v1/chat/completions"],
+  ])("streams with its own key, the app's name and usage at %s", async (baseUrl, expectedUrl) => {
+    process.env.TRUSTEDROUTER_API_KEY = "tr-key";
+    await withTempConfig(async (_config, factory, _oauth, store) => {
+      store.saveProvidersConfig({ trustedrouter: { ...(baseUrl && { baseUrl }) } });
+      const { calls, fakeFetch } = createCapturingFetch();
+      const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(fakeFetch);
+      try {
+        const result = await factory.createModel("trustedrouter:z-ai/glm-5.3-flash");
+        if (!result.success) throw new Error(result.error.type);
+        const model = result.data;
+        if (typeof model === "string") throw new Error("expected a model instance");
+        await Promise.resolve(
+          model.doStream({
+            prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+            providerOptions: { trustedrouter: { reasoningEffort: "high" } },
+          })
+        ).catch(() => undefined);
+        expect(calls).toHaveLength(1);
+        expect(calls[0].url).toBe(expectedUrl);
+        const headers = new Headers(calls[0].init.headers);
+        expect(headers.get("authorization")).toBe("Bearer tr-key");
+        expect(headers.get("x-title")).toBe("xum");
+        expect(parseSentBody(calls[0])).toMatchObject({
+          model: "z-ai/glm-5.3-flash",
+          reasoning_effort: "high",
+          stream_options: { include_usage: true },
+        });
+      } finally {
+        fetchSpy.mockRestore();
+      }
+    });
+  });
+});
+
 describe("ProviderModelFactory Meta", () => {
   const metaOptions = (thinking: ThinkingLevel) => {
     const options = buildProviderOptions("meta:muse-wonder-1.0", thinking);

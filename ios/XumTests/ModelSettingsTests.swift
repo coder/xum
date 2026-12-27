@@ -80,6 +80,18 @@ struct ModelSettingsTests {
         #expect(!ModelSettings.allowsRouteOverride("openrouter:anthropic/claude-opus-5-5"))
     }
 
+    @Test func trustedRouterModelsKeepTheirNamesThereAndTheirIdentityHere() {
+        let routing = ProviderRouting(providers: ["trustedrouter": Self.configured], config: ["routePriority": ["trustedrouter"]])
+        for (model, routed) in [("anthropic:claude-opus-5-6", "anthropic/claude-opus-5.6"), ("xai:grok-4.7", "x-ai/grok-4.7"),
+                                ("xai:grok-4-1-fast", "x-ai/grok-4.1-fast"), ("zai:glm-5.3-flash", "z-ai/glm-5.3-flash"),
+                                ("meta:muse-wonder-1.0", "meta/muse-wonder"), ("openai:gpt-6.2-sol", "openai/gpt-6.2-sol")] {
+            let parts = model.split(separator: ":").map(String.init)
+            #expect(routing.resolveGatewayModelId("trustedrouter", parts[0], parts[1]) == routed)
+            #expect(ModelIdentity.normalizeToCanonical("trustedrouter:" + routed) == model)
+        }
+        #expect(ModelIdentity.normalizeToCanonical("trustedrouter:qwen/qwen3.8-max") == "trustedrouter:qwen/qwen3.8-max")
+    }
+
     @Test func oneMillionContextOnlyForBetaModelsAndTheTogglePrefersTheList() {
         #expect(ModelSettings.supports1MContext("anthropic:claude-sonnet-4-5", nil))
         #expect(ModelSettings.supports1MContext("anthropic:claude-sonnet-4-5-20250929", nil))

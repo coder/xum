@@ -111,6 +111,7 @@ while suggestions load, when the catalog is empty, or when listing fails.
 | GitHub Copilot                                    | The configured endpoint's catalog, using the existing token without updating Copilot's login catalog.                                                                                                                        |
 | Coder                                             | The deployment catalog, once loaded with **Settings → Providers → Coder → Load model catalog**.                                                                                                                              |
 | Z.ai and custom providers                         | Available only if the configured server supports model listing. Supporting inference alone does not guarantee a listing API. This applies to OpenAI-compatible, OpenAI Responses, and Anthropic Messages custom providers.   |
+| TrustedRouter                                     | Its text models, from the configured provider's model-list API.                                                                                                                                                              |
 | Bedrock                                           | On-demand text foundation models and active inference profiles backed only by text models, in the configured region. Listing requires a supported fixed credential configuration and permission for both catalog operations. |
 
 Bedrock suggestions support configured or environment bearer tokens, explicit AWS

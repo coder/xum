@@ -478,6 +478,7 @@ const PROVIDER_KEY_URLS: Partial<Record<ProviderName, string>> = {
   moonshotai: "https://platform.moonshot.ai/console/api-keys",
   zai: "https://z.ai/manage-apikey/apikey-list",
   openrouter: "https://openrouter.ai/settings/keys",
+  trustedrouter: "https://trustedrouter.com/console/api-keys?utm_source=xum",
   // bedrock: AWS credential chain, no simple key URL
   // ollama: local service, no key needed
 };

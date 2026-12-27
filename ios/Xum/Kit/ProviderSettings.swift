@@ -146,6 +146,7 @@ enum ProviderSettings {
         "moonshotai": "https://platform.moonshot.ai/console/api-keys",
         "zai": "https://z.ai/manage-apikey/apikey-list",
         "openrouter": "https://openrouter.ai/settings/keys",
+        "trustedrouter": "https://trustedrouter.com/console/api-keys?utm_source=xum",
     ]
 
     /// The optimistic patch a field write makes (handleSaveEdit / handleClearField).

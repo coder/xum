@@ -373,6 +373,7 @@ const PROVIDER_DISPLAY_NAMES: Record<string, string> = {
   moonshotai: "Moonshot AI",
   zai: "Z.ai",
   openrouter: "OpenRouter",
+  trustedrouter: "TrustedRouter",
   bedrock: "Bedrock",
 };
 

@@ -297,7 +297,7 @@ extension SettingsSearchSection {
     static let providers = SettingsSearchSection(page: .providers, label: "Providers", icon: "key", group: .models,
         description: "API keys and endpoints for AI providers.",
         keywords: ["api key", "base url", "anthropic", "openai", "chatgpt", "codex", "google", "gemini",
-                   "vertex", "bedrock", "aws", "xai", "openrouter", "ollama", "github copilot", "coder",
+                   "vertex", "bedrock", "aws", "xai", "openrouter", "trustedrouter", "ollama", "github copilot", "coder",
                    "gateway", "route priority", "custom provider", "login", "oauth", "service tier",
                    "count ai calls from bash commands"])
     static let models = SettingsSearchSection(page: .models, label: "Models", icon: "square.stack.3d.up", group: .models,

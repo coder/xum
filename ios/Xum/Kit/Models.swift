@@ -433,7 +433,7 @@ nonisolated enum ModelName {
         let usable = (providers.object ?? [:]).filter { $0.value["isConfigured"]?.bool == true && $0.value["isEnabled"]?.bool != false }
         // A gateway routes built-ins of providers that are not configured themselves; which ones
         // depends on the server's routing rules, so offer them all (src/common/constants/providers.ts).
-        let gateway = usable.keys.contains { ["openrouter", "github-copilot", "coder", "bedrock"].contains($0) }
+        let gateway = usable.keys.contains { ["openrouter", "trustedrouter", "github-copilot", "coder", "bedrock"].contains($0) }
         var out = gateway ? builtIn : builtIn.filter { usable[provider($0)] != nil }
         for (name, info) in usable.sorted(by: { $0.key < $1.key }) {
             for entry in info["models"]?.array ?? [] {

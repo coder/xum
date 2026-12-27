@@ -95,6 +95,8 @@ export const OpenRouterProviderConfigSchema = BaseProviderConfigSchema.extend({
   quantizations: z.array(z.string()).optional(),
 });
 
+export const TrustedRouterProviderConfigSchema = BaseProviderConfigSchema;
+
 export const XAIProviderConfigSchema = BaseProviderConfigSchema.extend({
   searchParameters: z.record(z.string(), z.unknown()).optional(),
   serviceTier: XAIServiceTierSchema.optional(),
@@ -201,6 +203,7 @@ export const ProvidersConfigSchema = z
     openai: OpenAIProviderConfigSchema.optional(),
     bedrock: BedrockProviderConfigSchema.optional(),
     openrouter: OpenRouterProviderConfigSchema.optional(),
+    trustedrouter: TrustedRouterProviderConfigSchema.optional(),
     xai: XAIProviderConfigSchema.optional(),
     meta: MetaProviderConfigSchema.optional(),
     google: GoogleProviderConfigSchema.optional(),
