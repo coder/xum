@@ -333,6 +333,32 @@ built-in provider names, and cannot contain `.`, `:`, `/`, or whitespace. Good e
 }
 ```
 
+#### TrustedRouter
+
+For a hosted gateway, add an API key. Create one in the
+[TrustedRouter console](https://trustedrouter.com/console/api-keys?utm_source=xum):
+
+```jsonc
+{
+  "trustedrouter": {
+    "providerType": "openai-compatible",
+    "displayName": "TrustedRouter",
+    "baseUrl": "https://api.trustedrouter.com/v1",
+    "apiKey": "...",
+    "models": [
+      "anthropic/claude-sonnet-5.6",
+      "openai/gpt-6.2-sol",
+      "google/gemini-4-hydrogen",
+      "deepseek/deepseek-v4.1-flash",
+    ],
+  },
+}
+```
+
+The catalog is too large for Xum's model suggestions. Copy any chat model ID from the
+[public model list](https://api.trustedrouter.com/v1/models) into `models`, or type it in the model
+picker, for example `trustedrouter:moonshotai/kimi-k3.1-pro`.
+
 Operational notes:
 
 - `baseUrl` is resolved from the Xum backend process. In desktop mode, this is your local
