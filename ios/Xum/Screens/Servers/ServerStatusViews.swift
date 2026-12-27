@@ -102,12 +102,15 @@ struct ServerActions: ViewModifier {
 
     /// Buttons for swipe actions and context menus, in one order.
     @ViewBuilder
-    static func buttons(_ server: ServerRecord, rename: @escaping () -> Void, forget: @escaping () -> Void) -> some View {
+    static func buttons(_ server: ServerRecord, inSwipe: Bool = false, rename: @escaping () -> Void, forget: @escaping () -> Void) -> some View {
         if server.isDemo {
             // The demo keeps its name, and leaving it needs no confirmation: `forget` exits.
             Button(action: forget) { Label("Exit demo", systemImage: "rectangle.portrait.and.arrow.right") }
         } else {
-            Button(role: .destructive, action: forget) { Label("Forget", systemImage: "trash") }
+            // A swipe has no destructive role: the row stays until Forget is confirmed (see
+            // WorkspaceActionButton.inSwipe).
+            Button(role: inSwipe ? nil : .destructive, action: forget) { Label("Forget", systemImage: "trash") }
+                .tint(inSwipe ? XumColor.destructive : nil)
             Button(action: rename) { Label("Rename", systemImage: "pencil") }
                 .tint(XumColor.contentSecondary)
         }
