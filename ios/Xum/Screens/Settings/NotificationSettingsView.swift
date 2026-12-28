@@ -46,7 +46,7 @@ struct NotificationSettingsView: View {
 
     private var allowed: Bool { notifications.isAllowed }
 
-    private var backgroundSection: some View {
+    @ViewBuilder private var backgroundSection: some View {
         Section {
             Toggle(isOn: $background) {
                 Text("Check in the background").textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary)
@@ -61,13 +61,6 @@ struct NotificationSettingsView: View {
                 }
                 .pickerStyle(.menu)
                 .surfaceListRow(minHeight: 52)
-                if refreshStatus != .available {
-                    ErrorAlertBox(message: "Background App Refresh is off for Xum", detail: "iOS will not wake Xum until it is on in the Settings app. Low Power Mode also turns it off.") {
-                        openSettingsButton
-                    }
-                    .listRowBackground(Color.clear)
-                    .listRowInsets(EdgeInsets())
-                }
             }
         } header: {
             SectionLabel("While Xum is closed").textCase(nil).padding(.horizontal, -16)
@@ -82,6 +75,15 @@ struct NotificationSettingsView: View {
             .foregroundStyle(XumColor.contentSecondary)
         }
         .disabled(!allowed)
+        if background, refreshStatus != .available {
+            Section {
+                ErrorAlertBox(message: "Background App Refresh is off for Xum",
+                              detail: "iOS will not wake Xum until it is on in the Settings app. Low Power Mode also turns it off.") {
+                    openSettingsButton
+                }
+                .noticeListRow()
+            }
+        }
     }
 
     static func intervalLabel(_ minutes: Int) -> String {
@@ -89,12 +91,9 @@ struct NotificationSettingsView: View {
     }
 
     private var openSettingsButton: some View {
-        Button("Open Settings") {
+        DockButton(title: "Open Settings", primary: true) {
             if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
         }
-        .buttonStyle(.plain)
-        .textStyle(.callout)
-        .foregroundStyle(XumColor.contentLink)
     }
 
     @ViewBuilder private var permissionSection: some View {
@@ -119,8 +118,7 @@ struct NotificationSettingsView: View {
                 ErrorAlertBox(message: "Notifications are off for Xum", detail: "Turn them on in the Settings app to get these alerts.") {
                     openSettingsButton
                 }
-                .listRowBackground(Color.clear)
-                .listRowInsets(EdgeInsets())
+                .noticeListRow()
             }
         default:
             EmptyView()

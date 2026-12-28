@@ -21,21 +21,21 @@ struct OfflineCard: View {
                 Text(detail(now: context.date)).textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
             }
             if let plainHTTPOnly { PlainHTTPOnlyRow(url: plainHTTPOnly, serverID: server.id) }
-            HStack(spacing: 10) {
-                Button("Try Now") { model.probeCurrentNow() }
-                    .primaryActionStyle(controlSize: .small)
-                Button("Switch Server") { model.openServers() }
-                    .buttonStyle(.bordered)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) { actions }
+                VStack(alignment: .leading, spacing: 10) { actions }
             }
-            .controlSize(.small)
             Text("You can still read these chats. Sending waits until \(server.name) answers.")
                 .textStyle(.caption)
                 .foregroundStyle(XumColor.contentSecondary)
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .card()
+        .noticeCard()
         .accessibilityElement(children: .contain)
+    }
+
+    @ViewBuilder private var actions: some View {
+        DockButton(title: "Try Now", primary: true) { model.probeCurrentNow() }
+        DockButton(title: "Switch Server") { model.openServers() }
     }
 
     private func detail(now: Date) -> String {

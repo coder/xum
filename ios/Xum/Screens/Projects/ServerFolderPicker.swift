@@ -12,9 +12,7 @@ struct ServerFolderPicker: View {
     var body: some View {
         List {
             if let error = browser.error {
-                ErrorAlertBox(message: error)
-                    .listRowBackground(Color.clear)
-                    .listRowInsets(EdgeInsets())
+                Section { ErrorAlertBox(message: error).noticeListRow() }
                 if browser.folder == nil {
                     // The start folder (often the default project folder) may not exist yet.
                     Section { row("Home Folder", systemImage: "house") { open("~") } }

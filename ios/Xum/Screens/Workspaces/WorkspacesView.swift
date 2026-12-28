@@ -85,29 +85,22 @@ struct WorkspacesView: View {
         } else if let offline {
             OfflineCard(server: offline.server, since: offline.since, plainHTTPOnly: offline.plainHTTPOnly)
         } else if let server = unauthorizedServer {
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: "key")
-                    .foregroundStyle(XumColor.warning)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    Image(systemName: "key")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(XumColor.warning)
+                        .accessibilityHidden(true)
                     Text("\(server.name) needs you to sign in again.")
                         .textStyle(.rowTitle)
                         .foregroundStyle(XumColor.contentPrimary)
-                    Button("Sign In") { model.sheet = .signIn(serverID: server.id) }
-                        .buttonStyle(.plain)
-                        .textStyle(.callout)
-                        .foregroundStyle(XumColor.contentLink)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                DockButton(title: "Sign In", primary: true) { model.sheet = .signIn(serverID: server.id) }
             }
-            .padding(12)
-            .card(stroke: XumColor.borderWarning)
+            .noticeCard(tint: XumColor.warning)
         } else if let err = list.error {
             ErrorAlertBox(message: err) {
-                Button("Retry") { Task { await list.refresh() } }
-                    .buttonStyle(.plain)
-                    .textStyle(.callout)
-                    .foregroundStyle(XumColor.contentLink)
+                DockButton(title: "Retry", primary: true) { Task { await list.refresh() } }
             }
         }
     }
@@ -127,9 +120,7 @@ struct WorkspacesView: View {
         return List {
             if hasBanner {
                 Section {
-                    statusBanner(list)
-                        .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
-                        .listRowBackground(Color.clear)
+                    statusBanner(list).noticeListRow(inset: sidebar ? 8 : 0)
                 }
             }
             if filter == .active {

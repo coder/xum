@@ -76,9 +76,7 @@ struct ProjectsView: View {
     private func list(_ projects: [Project]) -> some View {
         List {
             if let error {
-                ErrorAlertBox(message: error)
-                    .listRowBackground(Color.clear)
-                    .listRowInsets(EdgeInsets())
+                Section { ErrorAlertBox(message: error).noticeListRow() }
             }
             Section {
                 ForEach(projects) { p in

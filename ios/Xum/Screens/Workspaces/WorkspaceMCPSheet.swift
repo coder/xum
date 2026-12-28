@@ -40,7 +40,7 @@ struct WorkspaceMCPSheet: View {
     private var list: some View {
         List {
             if let error = editor.error {
-                Section { SettingsFooter(error).foregroundStyle(XumColor.destructive) }
+                Section { ErrorAlertBox(message: error).noticeListRow() }
             }
             if editor.servers.isEmpty {
                 if editor.canSave {
