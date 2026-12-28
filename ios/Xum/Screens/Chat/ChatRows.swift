@@ -47,19 +47,10 @@ struct StreamErrorCard: View {
     var onCompact: () -> Void = {}
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
-                Image(systemName: "exclamationmark.triangle")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(XumColor.destructive)
-                    .accessibilityHidden(true)
-                Text(failure?.title ?? "Something went wrong")
-                    .textStyle(.rowTitle, size: 17)
-                    .foregroundStyle(XumColor.contentPrimary)
-            }
+        ErrorAlertBox(message: failure?.title ?? "Something went wrong") {
             if let body = bodyText {
                 TimelineView(.periodic(from: .now, by: 1)) { ctx in
-                    Text(body(ctx.date)).textStyle(.body).foregroundStyle(XumColor.contentSecondary)
+                    Text(body(ctx.date)).textStyle(.callout).foregroundStyle(XumColor.contentSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -71,11 +62,6 @@ struct StreamErrorCard: View {
                     .disabled(busy)
             }
         }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(XumColor.destructive.opacity(0.08), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(XumColor.destructive.opacity(0.34)))
-        .accessibilityElement(children: .contain)
     }
 
     private var bodyText: ((Date) -> String)? {
@@ -104,14 +90,8 @@ struct ReplayFailedCard: View {
     var onTryAgain: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("This chat's history could not be loaded.")
-                .textStyle(.body)
-                .foregroundStyle(XumColor.contentPrimary)
+        ErrorAlertBox(message: "This chat's history could not be loaded.") {
             DockButton(title: "Try Again", primary: true, action: onTryAgain)
         }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
     }
 }

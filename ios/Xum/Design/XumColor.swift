@@ -103,6 +103,9 @@ nonisolated enum XumMetrics {
     }
 
     static let cardRadius: CGFloat = 16
+    /// A notice is often a list row of its own. iOS rounds an inset grouped section by 26 pt and
+    /// clips the row to it, so a card with smaller corners loses its outline there.
+    static let noticeRadius: CGFloat = 26
     static let tileRadius: CGFloat = 8
     static let tileSmallRadius: CGFloat = 6
     static let codeRadius: CGFloat = 6

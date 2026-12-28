@@ -1,10 +1,10 @@
 import SwiftUI
 
-/// The web's sonner toast card: a tinted icon and the text on glass. Xum's notices (a failed
-/// send, a lost connection, compaction) stay up while their state lasts, so this is the card
-/// without the toast's timer.
+/// The web's sonner toast card: a tinted icon and the text on glass. Xum's notices stay
+/// up while their state lasts, so this is the card without the toast's timer. Errors use
+/// `ErrorAlertBox`.
 struct ToastView: View {
-    enum Style { case info, success, warning, error }
+    enum Style { case info, success, warning }
 
     let style: Style
     let text: String
@@ -38,7 +38,6 @@ struct ToastView: View {
         case .info: "info.circle"
         case .success: "checkmark.circle"
         case .warning: "exclamationmark.triangle"
-        case .error: "xmark.octagon"
         }
     }
 
@@ -47,7 +46,6 @@ struct ToastView: View {
         case .info: XumColor.contentLink
         case .success: XumColor.success
         case .warning: XumColor.warning
-        case .error: XumColor.destructive
         }
     }
 }

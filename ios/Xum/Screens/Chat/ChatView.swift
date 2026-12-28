@@ -622,12 +622,12 @@ struct ChatView: View {
     private func chat(_ store: ChatStore) -> some View {
         VStack(spacing: 0) {
             if let error = store.lastError {
-                banner(error, style: .error, icon: "exclamationmark.triangle")
+                errorBanner(error)
                     .onTapGesture { store.dismissError() }
                     .accessibilityHint("Dismisses the error")
             }
             if let failure = model.serverSettings.chatSaveFailure(in: workspaceId) {
-                banner(failure.text, style: .error, icon: "exclamationmark.triangle")
+                errorBanner(failure.text)
                     .onTapGesture { model.serverSettings.dismissChatSaveFailure(failure.id) }
                     .accessibilityHint("Dismisses the error")
                     .task(id: failure.id) {
@@ -1395,6 +1395,15 @@ struct ChatView: View {
             openActivity = nil
             showInfo = true
         }
+    }
+
+    private func errorBanner(_ text: String) -> some View {
+        ErrorAlertBox(message: text)
+            .lineLimit(8)
+            .accessibilityElement(children: .combine)
+            .contentShape(Rectangle())
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
     }
 
     private func banner(_ text: String, style: ToastView.Style, icon: String) -> some View {

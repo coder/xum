@@ -69,9 +69,7 @@ struct ArchivedWorkspacesView: View {
     private func list(_ items: [Workspace]) -> some View {
         List {
             if let error, self.items != nil {
-                ErrorAlertBox(message: error)
-                    .listRowBackground(Color.clear)
-                    .listRowInsets(EdgeInsets())
+                Section { ErrorAlertBox(message: error).noticeListRow() }
             }
             if items.contains(where: \.hasKeptWorktree) {
                 storageControls(items)
@@ -150,7 +148,10 @@ struct ArchivedWorkspacesView: View {
         .refreshable { await load() }
     }
 
-    private func storageControls(_ items: [Workspace]) -> some View {
+    @ViewBuilder private func storageControls(_ items: [Workspace]) -> some View {
+        if let measurementError {
+            Section { ErrorAlertBox(message: "Could not measure storage", detail: measurementError).noticeListRow() }
+        }
         Section {
             if measurement != nil {
                 HStack {
@@ -163,9 +164,6 @@ struct ArchivedWorkspacesView: View {
                 Button(storage.isEmpty && measurementError == nil ? "Measure storage" : "Refresh storage") { measure(items) }
                     .disabled(cleaning != nil || !restoring.isEmpty || model.list == nil)
                     .surfaceListRow()
-            }
-            if let measurementError {
-                ErrorAlertBox(message: "Could not measure storage: \(measurementError)")
             }
         } footer: {
             Text("Scans each listed worktree. Estimated reclaimable space is for removing the whole checkout, not for running cleanup.")

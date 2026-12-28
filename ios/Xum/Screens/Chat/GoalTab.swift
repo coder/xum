@@ -425,7 +425,7 @@ private struct UpcomingGoalSheet: View {
         NavigationStack {
             List {
                 if let message = error ?? store.error {
-                    Section { Text(message).textStyle(.callout).foregroundStyle(XumColor.destructive) }
+                    Section { ErrorAlertBox(message: message).noticeListRow() }
                 }
                 Section {
                     TextField(GoalCopy.objectivePlaceholder, text: $objective, axis: .vertical)

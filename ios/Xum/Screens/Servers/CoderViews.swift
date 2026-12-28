@@ -29,9 +29,7 @@ struct CoderStatusPanel: View {
                 HStack(spacing: 10) { actions }.controlSize(.small)
                 if let error { Text(error).textStyle(.caption).foregroundStyle(XumColor.destructive) }
             }
-            .padding(14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .card(stroke: XumColor.borderWarning)
+            .noticeCard(tint: XumColor.warning)
         } else {
             EmptyStateView(title, systemImage: symbol, description: error ?? detail) {
                 actions

@@ -244,7 +244,7 @@ struct AnalyticsView: View {
     @ViewBuilder
     private func breakdownSection<T>(_ load: Load<T>, emptyMessage: String, isEmpty: (T) -> Bool, _ chart: (T) -> some View) -> some View {
         if let failed = load.failedMessage {
-            ErrorAlertBox(message: failed)
+            ErrorAlertBox(message: failed, radius: XumMetrics.tileRadius)
         } else if let value = load.value {
             if isEmpty(value) {
                 emptyBox(emptyMessage)
@@ -627,7 +627,7 @@ struct AnalyticsView: View {
     @ViewBuilder
     private func delegationSection(_ load: Load<DelegationSummary>) -> some View {
         if let failed = load.failedMessage {
-            ErrorAlertBox(message: failed)
+            ErrorAlertBox(message: failed, radius: XumMetrics.tileRadius)
         } else if let summary = load.value {
             if summary.totalChildren == 0 || summary.byAgentType.isEmpty {
                 emptyBox("No delegation data available.")

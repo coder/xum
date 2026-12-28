@@ -30,15 +30,15 @@ struct AnalyticsSavedPanelView: View {
             header
             controls
             if let failed = store.panelResults[query.id]?.failedMessage {
-                ErrorAlertBox(message: failed)
+                ErrorAlertBox(message: failed, radius: XumMetrics.tileRadius)
             }
             // A rerun that kept the older result still tells the user it failed, above what is
             // retained (SavedQueryPanel.tsx renders the per-panel run error the same way).
             if let runError = store.panelRunErrors[query.id], store.panelResults[query.id]?.value != nil {
-                ErrorAlertBox(message: runError)
+                ErrorAlertBox(message: runError, radius: XumMetrics.tileRadius)
             }
             if let actionError {
-                ErrorAlertBox(message: actionError)
+                ErrorAlertBox(message: actionError, radius: XumMetrics.tileRadius)
             }
             resultArea
         }
