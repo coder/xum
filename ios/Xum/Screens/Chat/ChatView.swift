@@ -374,25 +374,25 @@ struct ChatView: View {
             return rendered
         }
 
-        if isCancelled() { return .cancelled }
-        if let message = findMessage() { return .found(message) }
-
-        // The call can be among the steps of a loaded turn that were left out.
-        if anchor.toolCallId != nil, let id = anchor.messageId, messages().contains(where: { $0.id == id }) {
-            while messages().first(where: { $0.id == id })?.earlier != nil {
-                guard await loadEarlier(id) else { return .error }
+        /// The message, also when the call is among the steps of a loaded turn that were left out;
+        /// nil when it is not loaded.
+        func find() async -> TimelineAnchorLoadResult? {
+            while true {
                 if isCancelled() { return .cancelled }
                 if let message = findMessage() { return .found(message) }
+                guard anchor.toolCallId != nil, let turn = messages().first(where: { $0.id == anchor.messageId }), turn.earlier != nil else { return nil }
+                guard await loadEarlier(turn.id) else { return isCancelled() ? .cancelled : .error }
             }
         }
+
+        if let result = await find() { return result }
 
         for _ in 0..<maxPages {
             if isCancelled() { return .cancelled }
             guard hasOlder() else { return .notFound }
             let previousFirst = messages().first?.id
             await loadOlder()
-            if isCancelled() { return .cancelled }
-            if let message = findMessage() { return .found(message) }
+            if let result = await find() { return result }
             if messages().first?.id == previousFirst {
                 return hasOlder() ? .error : .notFound
             }

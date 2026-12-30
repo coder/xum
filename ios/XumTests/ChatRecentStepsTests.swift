@@ -84,6 +84,25 @@ struct ChatRecentStepsTests {
         #expect(s.rows.last?.earlier?.steps == 2)
     }
 
+    /// The transcript's views are keyed by part id.
+    @Test func reconnectingToARunningTurnNamesNoTwoPartsAlike() {
+        func delta(_ s: String) -> JSONValue { ["type": "stream-delta", "messageId": "a1", "delta": .string(s), "timestamp": 1] }
+        func step(_ id: String) -> [JSONValue] {
+            [["type": "tool-call-start", "messageId": "a1", "toolCallId": .string(id), "toolName": "bash", "args": [:]],
+             ["type": "tool-call-end", "messageId": "a1", "toolCallId": .string(id), "toolName": "bash", "result": ["success": true]]]
+        }
+        let start: JSONValue = ["type": "stream-start", "messageId": "a1", "historySequence": 1]
+        let s = store()
+        s.beginReplay()
+        for ev in [start, delta("one")] + step("t1") + [delta("two"), caughtUp] { s.apply(ev) }
+        s.beginReplay()
+        for ev in [start.setting("earlier", earlier("t1", count: 2, steps: 1)), delta("two")] + step("t2") + [caughtUp, delta("three")] { s.apply(ev) }
+        #expect(s.rows.last?.text == "onetwothree")
+        let ids = s.rows.last?.parts.map(\.id) ?? []
+        #expect(ids.count == 5)
+        #expect(Set(ids).count == ids.count)
+    }
+
     @Test func theEndOfAWatchedTurnKeepsWhatWasWatched() {
         let s = store()
         open(s, ["type": "stream-start", "messageId": "a1", "historySequence": 1])
@@ -107,12 +126,18 @@ struct ChatRecentStepsTests {
         #expect(s.todos.map(\.content) == ["Ship"])
     }
 
-    @Test func aFailedPageKeepsTheButtonAndSaysWhy() async {
-        let s = store { _, _ in throw APIError.transport("The network connection was lost.") }
+    /// Null: the server no longer has the call. Taken for the last page, Start Here would save a
+    /// summary that lacks the missing text.
+    @Test(arguments: [nil, .null] as [JSONValue?]) func aFailedPageKeepsTheButtonAndSaysWhy(reply: JSONValue?) async {
+        let s = store { _, _ in
+            guard let reply else { throw APIError.transport("The network connection was lost.") }
+            return reply
+        }
         open(s, row([call("t9")], earlier: earlier("t8", count: 8, steps: 8)))
         #expect(await s.loadEarlier("a1") == false)
         #expect(s.rows.last?.earlier?.steps == 8)
         #expect(s.lastError != nil)
+        #expect(await s.whole(s.rows[0]) == nil)
         #expect(s.loadingEarlier.isEmpty)
     }
 }

@@ -403,6 +403,30 @@ struct WorkspaceTimelineTests {
         #expect(pages.isEmpty)
     }
 
+    /// Older pages are cut as well.
+    @Test func loadAnchorMessageLooksInTheEarlierStepsOfATurnFromAnOlderPage() async throws {
+        func tool(_ id: String) -> ChatPart { .tool(ToolCall(id: id, name: "bash", input: .null, state: .done)) }
+        var shown = [ChatMessage(id: "a9", role: .assistant, parts: [tool("t9")])]
+        let result = await ChatView.loadAnchorMessage(
+            TimelineAnchor(messageId: "a1", toolCallId: "t1"),
+            messages: { shown }, hasOlder: { shown.count == 1 },
+            loadOlder: {
+                var old = ChatMessage(id: "a1", role: .assistant, parts: [tool("t2")])
+                old.earlier = EarlierSteps(through: "t1", count: 1, steps: 1, hasText: false, calls: [])
+                shown.insert(old, at: 0)
+            },
+            loadEarlier: { id in
+                #expect(id == "a1")
+                shown[0].parts.insert(tool("t1"), at: 0)
+                shown[0].earlier = nil
+                return true
+            },
+            isCancelled: { false }
+        )
+        guard case .found(let message) = result else { Issue.record("not found: \(result)"); return }
+        #expect(message.id == "a1")
+    }
+
     @Test func loadAnchorMessageStopsWhenCancelledMidPagination() async throws {
         var loadedPages = 0
         var cancelled = false

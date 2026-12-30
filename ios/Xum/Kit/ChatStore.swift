@@ -127,6 +127,7 @@ extension ChatMessage {
         earlier = held.earlier
         files = held.files + files.filter { !held.files.contains($0) }
         textStartedAt.merge(held.textStartedAt) { own, _ in own }
+        partStampedAt.merge(held.partStampedAt) { own, _ in own }
     }
 }
 
@@ -509,7 +510,7 @@ class ChatReplay {
             mutate(ev["messageId"]?.string, structural: false) { m in
                 if reasoning, m.reasoningStartedAt == nil { m.reasoningStartedAt = date(ev["timestamp"]) ?? Date() }
                 if !reasoning, m.reasoningStartedAt != nil, m.reasoningEndedAt == nil { m.reasoningEndedAt = Date() }
-                if let id = Self.append(ev["delta"]?.string ?? "", reasoning: reasoning, messageId: m.id, index: m.parts.count, to: &m.parts) {
+                if let id = Self.append(ev["delta"]?.string ?? "", reasoning: reasoning, messageId: Self.partsId(m.id, after: m.earlier), index: m.parts.count, to: &m.parts) {
                     m.partStampedAt[id] = ev["timestamp"]?.double
                     if !reasoning { m.textStartedAt[id] = date(ev["timestamp"]) ?? Date() }
                 }
@@ -1404,6 +1405,8 @@ final class ChatStore: ChatReplay {
             let page = try await call("workspace/history/earlierParts", [
                 "workspaceId": .string(workspaceId), "messageId": .string(messageId), "throughToolCallId": .string(cut.through),
             ])
+            // Null: the call the cut was named by is gone. The steps are missing, not loaded.
+            guard !page.isNull else { throw APIError.rejected("These steps are no longer in the chat's history.") }
             return addEarlier(page, to: messageId, before: cut)
         } catch {
             lastError = error.localizedDescription
