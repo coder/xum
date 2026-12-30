@@ -70,7 +70,7 @@ interface MessagePart {
   text?: string;
 }
 
-function trimPart<T extends MessagePart>(part: T): T {
+export function trimPart<T extends MessagePart>(part: T): T {
   if (part.type === "file") {
     return (part.url?.length ?? 0) > TRIM_ABOVE_CHARS ? { ...part, url: "", trimmed: true } : part;
   }

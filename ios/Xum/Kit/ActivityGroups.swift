@@ -61,7 +61,7 @@ struct ActivityGroup: Identifiable, Hashable {
     var running: ToolCall? { events.last?.work.last?.tools.last { $0.state == .running } }
     var isThinking: Bool { running == nil && events.last?.work.last?.isStreaming == true }
     var isLive: Bool { running != nil || isThinking }
-    var stepCount: Int { events.reduce(0) { $0 + $1.tools.count } }
+    var stepCount: Int { events.reduce(0) { $0 + $1.tools.count + $1.earlierSteps } }
 }
 
 struct ActivityEvent: Identifiable, Hashable {
@@ -79,6 +79,8 @@ struct ActivityEvent: Identifiable, Hashable {
     var foldedNudges: [ChatMessage] = []
     var work: [ChatMessage] = []
     var tools: [ToolCall] { work.flatMap(\.tools) }
+    /// Steps of the work that are not loaded.
+    var earlierSteps: Int { work.reduce(0) { $0 + ($1.earlier?.steps ?? 0) } }
     var finishedTools: [ToolCall] { tools.filter { $0.state != .running } }
     let title: String
     let symbol: String
@@ -163,8 +165,9 @@ struct ActivityEvent: Identifiable, Hashable {
         var parts = [source].compactMap { $0 }
         let steps = finishedTools
         if !steps.isEmpty {
-            parts.append(steps.count == 1 ? "Ran 1 step" : "Ran \(steps.count) steps")
-            if let span = steps.stepSpan { parts.append(ChatFormat.duration(span)) }
+            let count = steps.count + earlierSteps
+            parts.append(count == 1 ? "Ran 1 step" : "Ran \(count) steps")
+            if earlierSteps == 0, let span = steps.stepSpan { parts.append(ChatFormat.duration(span)) }
         } else if parts.isEmpty {
             parts.append("Woke the agent")
         }
@@ -176,7 +179,7 @@ struct ActivityEvent: Identifiable, Hashable {
 private extension ChatMessage {
     var isActivityWork: Bool {
         role == .assistant && special == nil && compaction == nil && failure == nil && !isPartial && !hasVisibleText
-            && !tools.contains { $0.name == "propose_plan" || AnsweredQuestions(tool: $0) != nil }
+            && earlier?.hasText != true && !(tools + (earlier?.calls ?? [])).contains { $0.name == "propose_plan" || AnsweredQuestions(tool: $0) != nil }
     }
 }
 

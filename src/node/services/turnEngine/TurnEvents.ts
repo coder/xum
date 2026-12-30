@@ -388,10 +388,25 @@ export class TurnEventEmitter {
     private readonly deps: TurnEventEmitterDeps
   ) {}
 
+  /** Token counts of the parts sent live, by the object that stays in the stream's parts. */
+  private readonly countedTokens = new WeakMap<object, number>();
+
+  /**
+   * A replay never waits for the tokenizer: one worker counts for every chat, and a large output in
+   * another chat held a reconnecting client's transcript back for ten seconds. It repeats the
+   * counts of the live events, and estimates one that is missing.
+   */
+  private async tokensOf(counted: unknown, text: string, isReplay: boolean): Promise<number> {
+    const key = typeof counted === "object" && counted !== null ? counted : undefined;
+    if (isReplay) return (key && this.countedTokens.get(key)) ?? Math.ceil(text.length / 4);
+    const tokens = await this.deps.tokenTracker.countTokens(text);
+    if (key) this.countedTokens.set(key, tokens);
+    return tokens;
+  }
+
   /**
    * Convert a part to an event and emit it.
    * Shared between live streaming and replay to ensure consistent event emission.
-   * This guarantees replay reconstructs the exact stream using the same tokenization logic.
    *
    * @param workspaceId - Workspace identifier
    * @param messageId - Message identifier
@@ -408,7 +423,7 @@ export class TurnEventEmitter {
     const isReplay = options?.replay === true;
 
     if (part.type === "text") {
-      const tokens = await this.deps.tokenTracker.countTokens(part.text);
+      const tokens = await this.tokensOf(part, part.text, isReplay);
       this.turnEvents.emitTurnEvent({
         type: "stream-delta",
         workspaceId: workspaceId as string,
@@ -419,7 +434,7 @@ export class TurnEventEmitter {
         timestamp,
       });
     } else if (part.type === "reasoning") {
-      const tokens = await this.deps.tokenTracker.countTokens(part.text);
+      const tokens = await this.tokensOf(part, part.text, isReplay);
       this.turnEvents.emitTurnEvent({
         type: "reasoning-delta",
         workspaceId: workspaceId as string,
@@ -443,8 +458,8 @@ export class TurnEventEmitter {
     isReplay: boolean,
     timestamp: number
   ): Promise<void> {
-    const inputText = JSON.stringify(part.input);
-    const tokens = await this.deps.tokenTracker.countTokens(inputText);
+    // By the input: the part itself is replaced when the call ends.
+    const tokens = await this.tokensOf(part.input, JSON.stringify(part.input), isReplay);
     this.turnEvents.emitTurnEvent({
       type: "tool-call-start",
       workspaceId: workspaceId as string,
@@ -597,9 +612,6 @@ export class TurnEventEmitter {
   ): Promise<void> {
     const typedWorkspaceId = workspaceId as WorkspaceId;
 
-    // Initialize token tracker for this model (required for tokenization)
-    await this.deps.tokenTracker.setModel(streamInfo.model, streamInfo.metadataModel);
-
     // Emit stream-start event (include mode from initialMetadata if available)
     this.emitStreamStart(typedWorkspaceId, streamInfo, streamInfo.historySequence, {
       replay: true,
@@ -620,12 +632,8 @@ export class TurnEventEmitter {
     // Replay accumulated parts as events using shared emission logic.
     // IMPORTANT: Snapshot the parts array up-front.
     //
-    // streamInfo.parts is mutated while the stream is running. Because emitPartAsEvent() is async
-    // (tokenization happens in worker threads), iterating the live array would keep consuming newly
-    // appended parts and can effectively block until the stream ends.
-    //
-    // That blocks AgentSession.emitHistoricalEvents() from sending "caught-up" on reconnect,
-    // leaving the renderer stuck in "Loading workspace" and suppressing the streaming indicator.
+    // streamInfo.parts is mutated while the stream is running, so iterating the live array could
+    // send a part that its live event sends too.
     const replayParts = streamInfo.parts.slice();
     const afterTimestamp = opts?.afterTimestamp;
     const filteredReplayParts =

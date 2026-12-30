@@ -16,7 +16,6 @@ import { createStreamManagerForTests } from "./streamManager.testHarness";
 import {
   createLiveStreamHarness,
   eventsOfType,
-  type LiveStream,
   toolCallChunk,
   toolResultChunk,
 } from "./streamManager.liveStream.testHarness";
@@ -28,36 +27,29 @@ function isReplay(event: TurnEngineEvent): boolean {
 }
 
 describe("StreamManager - replayStream", () => {
-  test("replayStream snapshots parts so reconnect doesn't block until stream ends", async () => {
-    const liveRef: { current?: LiveStream } = {};
-    let appendDuringReplay = false;
+  test("a reconnect does not wait for a busy tokenizer, and repeats the live token counts", async () => {
+    // One worker counts for every chat: a large output elsewhere held it for ten seconds, and a
+    // client that reconnected to a running turn saw nothing until then.
+    let isBusy = false;
+    const never = new Promise<never>(() => undefined);
     const tokenTracker: StreamManagerTokenTracker = {
-      setModel: () => Promise.resolve(),
-      countTokens: async () => {
-        if (appendDuringReplay && liveRef.current) {
-          appendDuringReplay = false;
-          // While replay is mid-await, the running stream appends another part.
-          await liveRef.current.push({ type: "text-delta", text: "b" });
-        }
-        return 1;
-      },
+      setModel: () => (isBusy ? never : Promise.resolve()),
+      countTokens: (text) => (isBusy ? never : Promise.resolve(100 + text.length)),
     };
     const harness = createLiveStreamHarness({ tokenTracker });
-    const workspaceId = "ws-replay-snapshot";
+    const workspaceId = "ws-replay-busy-tokenizer";
     const live = await harness.start({ workspaceId, messageId: "msg-1" });
-    liveRef.current = live;
-    await live.push({ type: "text-delta", text: "a" });
+    await live.push({ type: "text-delta", text: "a" }, toolCallChunk("t1"), toolResultChunk("t1"));
 
-    appendDuringReplay = true;
+    isBusy = true;
     await harness.streamManager.replayStream(workspaceId);
+    isBusy = false;
 
+    const counts = (events: TurnEngineEvent[]) =>
+      events.flatMap((event) => ("tokens" in event ? [[event.type, event.tokens]] : []));
     const replayed = harness.events.filter(isReplay);
-    expect(replayed[0]?.type).toBe("stream-start");
-    // If replayStream iterates the live array, it would also emit "b".
-    expect(eventsOfType(replayed, "stream-delta").map((event) => event.delta)).toEqual(["a"]);
-    // The live stream did append "b" while the replay was running.
-    const liveDeltas = eventsOfType(harness.events, "stream-delta").filter((e) => !isReplay(e));
-    expect(liveDeltas.map((event) => event.delta)).toEqual(["a", "b"]);
+    expect(replayed.map((event) => event.type)).toContain("tool-call-end");
+    expect(counts(replayed)).toEqual(counts(harness.events.filter((event) => !isReplay(event))));
     await live.finish();
   });
 

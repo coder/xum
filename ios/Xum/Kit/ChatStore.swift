@@ -88,6 +88,8 @@ struct ChatMessage: Identifiable, Hashable, Sendable {
     var editText: String?
     /// Review notes the message carries (`muxMetadata.reviews`), shown as cards, not as its text.
     var reviews: [JSONValue] = []
+    /// Set when `parts` is only the turn's end: `ChatStore.loadEarlier` fetches what is before it.
+    var earlier: EarlierSteps?
 
     var text: String {
         parts.compactMap { if case .text(_, let t) = $0 { return t }; return nil }.joined()
@@ -99,6 +101,33 @@ struct ChatMessage: Identifiable, Hashable, Sendable {
         }
     }
     var tools: [ToolCall] { parts.compactMap { if case .tool(let t) = $0 { return t }; return nil } }
+}
+
+/// What the server left out of a long turn so that a chat opens on its newest steps
+/// (chatRecentSteps.ts): every part up to and including the call `through`.
+struct EarlierSteps: Hashable, Sendable {
+    var through: String
+    /// Parts left out, which file indexes count from.
+    var count: Int
+    var steps: Int
+    var hasText: Bool
+    /// The left-out questions and last todo list, read wherever they are.
+    var calls: [ToolCall]
+}
+
+extension ChatMessage {
+    /// The rest of a turn that was cut later than this client's last copy of it: the reader keeps
+    /// the steps already loaded.
+    mutating func keepEarlier(of held: ChatMessage) {
+        guard let through = earlier?.through, let cut = held.parts.firstIndex(where: { $0.id == through }) else { return }
+        let kept = held.parts[...cut]
+        // Its result is in the server's copy only.
+        guard !kept.contains(where: { if case .tool(let t) = $0 { t.state == .running } else { false } }) else { return }
+        parts = kept + parts
+        earlier = held.earlier
+        files = held.files + files.filter { !held.files.contains($0) }
+        textStartedAt.merge(held.textStartedAt) { own, _ in own }
+    }
 }
 
 struct AttachedFile: Hashable, Sendable {
@@ -118,8 +147,8 @@ extension AttachedFile {
     }
 
     /// A row's files; `whole` has the ones fetched before, by index.
-    static func files(in parts: [JSONValue], whole: (Int) -> String?) -> [AttachedFile] {
-        parts.enumerated().compactMap { i, part in
+    static func files(in parts: [JSONValue], from offset: Int = 0, whole: (Int) -> String?) -> [AttachedFile] {
+        zip(offset..., parts).compactMap { i, part in
             guard var file = AttachedFile(part: part) else { return nil }
             guard part["trimmed"]?.bool == true else { return file }
             file.url = whole(i)
@@ -347,8 +376,16 @@ class ChatReplay {
 
     /// A message's tool calls in order, each bash call followed by the calls it made.
     fileprivate func toolCalls(_ m: ChatMessage) -> [ToolCall] {
-        guard !bridgedCalls.isEmpty else { return m.tools }
-        return m.tools.flatMap { [$0] + (bridgedCalls[BashCallKey(messageId: m.id, toolCallId: $0.id)] ?? []) }
+        let tools = (m.earlier?.calls ?? []) + m.tools
+        guard !bridgedCalls.isEmpty else { return tools }
+        var earlier: [ToolCall] = []
+        if m.earlier != nil {
+            // Their bash calls are among the steps not loaded.
+            let loaded = Set(tools.map(\.id))
+            earlier = bridgedCalls.filter { $0.key.messageId == m.id && !loaded.contains($0.key.toolCallId) }.flatMap(\.value)
+                .sorted { ($0.startedAt ?? .distantPast) < ($1.startedAt ?? .distantPast) }
+        }
+        return earlier + tools.flatMap { [$0] + (bridgedCalls[BashCallKey(messageId: m.id, toolCallId: $0.id)] ?? []) }
     }
 
     /// Keeps a `BridgeCallRecord` once its call has succeeded.
@@ -431,6 +468,12 @@ class ChatReplay {
                 replayFailed = true
                 return
             }
+            if let held = heldTranscript {
+                let cut = rows.indices.filter { rows[$0].earlier != nil }
+                for (i, before) in cut.compactMap({ i in held.last { $0.id == rows[i].id }.map { (i, $0) } }) {
+                    changeRows { $0[i].keepEarlier(of: before) }
+                }
+            }
             caughtUp = true
             heldTranscript = nil
             dropGoneFiles()
@@ -453,6 +496,7 @@ class ChatReplay {
             var m = ChatMessage(id: id, role: .assistant, parts: [], model: ev["model"]?.string, agentId: ev["agentId"]?.string,
                                 timestamp: date(ev["startTime"]), historySequence: ev["historySequence"]?.int)
             m.isStreaming = true
+            m.earlier = Self.earlierSteps(ev["earlier"], messageId: id, forDisplay: forDisplay)
             if m.agentId == "compact" || ev["mode"]?.string == "compact" {
                 m.compaction = .summary(source: autoCompacting ? "auto" : "user")
             }
@@ -526,7 +570,9 @@ class ChatReplay {
                     // Keep the end times measured live; the persisted parts have none.
                     var live: [String: ToolCall] = [:]
                     for case .tool(let t) in m.parts { live[t.id] = t }
-                    var parsed = Self.parseTimedParts(parts, messageId: m.id, forDisplay: forDisplay)
+                    let watched = m
+                    m.earlier = Self.earlierSteps(ev["earlier"], messageId: m.id, forDisplay: forDisplay)
+                    var parsed = Self.parseTimedParts(parts, messageId: Self.partsId(m.id, after: m.earlier), forDisplay: forDisplay)
                     // A payload fetched while the turn ran is not fetched again.
                     parsed.parts = parsed.parts.map { p in
                         guard case .tool(let t) = p, t.isTrimmed, var whole = live[t.id], !whole.isTrimmed, whole.output != nil else { return p }
@@ -541,6 +587,7 @@ class ChatReplay {
                         t.endedAt = l.endedAt
                         return .tool(t)
                     }
+                    m.keepEarlier(of: watched)
                 }
                 m.isStreaming = false
                 m.model = ev["metadata"]?["model"]?.string ?? m.model
@@ -618,11 +665,13 @@ class ChatReplay {
         sentAnswers.subtract(answered)
         let role = ChatRole(rawValue: roleS) ?? .system
         guard role != .system else { return nil }
-        let parsed = Self.parseTimedParts(ev["parts"]?.array ?? [], messageId: id, forDisplay: forDisplay)
+        let earlier = Self.earlierSteps(ev["earlier"], messageId: id, forDisplay: forDisplay)
+        let parsed = Self.parseTimedParts(ev["parts"]?.array ?? [], messageId: Self.partsId(id, after: earlier), forDisplay: forDisplay)
         var m = ChatMessage(id: id, role: role, parts: parsed.parts,
                             model: meta?["model"]?.string, agentId: meta?["agentId"]?.string,
                             timestamp: date(meta?["timestamp"]), historySequence: meta?["historySequence"]?.int)
         m.answersQuestionIds = answered
+        m.earlier = earlier
         if role == .assistant {
             m.isPartial = meta?["partial"]?.bool == true
             if let e = meta?["error"]?.string, !e.isEmpty { m.failure = StreamFailure(message: e, type: meta?["errorType"]?.string ?? "unknown") }
@@ -636,7 +685,7 @@ class ChatReplay {
         }
         guard forDisplay else { return m }
         m.textStartedAt = parsed.textStartedAt
-        m.files = AttachedFile.files(in: ev["parts"]?.array ?? []) { wholeFiles[WholeFile(messageId: id, index: $0)] }
+        m.files = AttachedFile.files(in: ev["parts"]?.array ?? [], from: earlier?.count ?? 0) { wholeFiles[WholeFile(messageId: id, index: $0)] }
         m.muxMetadata = meta?["muxMetadata"]
         if role == .user { m.reviews = m.muxMetadata?["reviews"]?.array ?? [] }
         if role == .assistant, let ctx = meta?["contextUsage"]?["inputTokens"]?.int { contextTokens = ctx }
@@ -756,6 +805,37 @@ class ChatReplay {
     private static func prepareResult(_ tool: inout ToolCall, forDisplay: Bool) {
         if forDisplay { tool.attachmentCards = ToolAttachments.cards(tool.output) }
         else if tool.name != "ask_user_question" { tool.output = nil }
+    }
+
+    /// Text parts are named by their place in what was sent, so each cut names its own.
+    private static func partsId(_ messageId: String, after cut: EarlierSteps?) -> String {
+        cut.map { "\(messageId)>\($0.through)" } ?? messageId
+    }
+
+    private static func earlierSteps(_ json: JSONValue?, messageId: String, forDisplay: Bool) -> EarlierSteps? {
+        guard let through = json?["throughToolCallId"]?.string else { return nil }
+        let calls = parseTimedParts(json?["parts"]?.array ?? [], messageId: messageId, forDisplay: forDisplay).parts
+        return EarlierSteps(through: through, count: json?["count"]?.int ?? 0, steps: json?["steps"]?.int ?? 0,
+                            hasText: json?["hasText"]?.bool == true,
+                            calls: calls.compactMap { if case .tool(let t) = $0 { t } else { nil } })
+    }
+
+    /// Puts a page of `history.earlierParts` in front of the steps it was cut from. False when the
+    /// row has moved on meanwhile.
+    fileprivate func addEarlier(_ page: JSONValue, to messageId: String, before cut: EarlierSteps) -> Bool {
+        guard let i = position(of: messageId), rows[i].earlier == cut else { return false }
+        let raw = page["parts"]?.array ?? []
+        let earlier = Self.earlierSteps(page["earlier"], messageId: messageId, forDisplay: forDisplay)
+        let parsed = Self.parseTimedParts(raw, messageId: "\(messageId)<\(cut.through)", forDisplay: forDisplay)
+        let files = AttachedFile.files(in: raw, from: earlier?.count ?? 0) { wholeFiles[WholeFile(messageId: messageId, index: $0)] }
+        changeRows { rows in
+            // A call still marked running among them was cut short: the turn has gone on since.
+            rows[i].parts.insert(contentsOf: Self.interruptingRunningTools(parsed.parts), at: 0)
+            rows[i].files.insert(contentsOf: files, at: 0)
+            rows[i].textStartedAt.merge(parsed.textStartedAt) { own, _ in own }
+            rows[i].earlier = earlier
+        }
+        return true
     }
 
     static func parseTimedParts(_ parts: [JSONValue], messageId: String, forDisplay: Bool = true) -> (parts: [ChatPart], textStartedAt: [String: Date]) {
@@ -1049,8 +1129,8 @@ final class ChatStore: ChatReplay {
                 return Resume(cursor: cursor, rows: rows.filter { ($0.historySequence ?? anchor) < anchor }, evidence: older, hasOlder: hasOlder)
             }
         }
-        // Servers without `batchReplay` and `detail` ignore them.
-        return ["workspaceId": .string(workspaceId), "batchReplay": true, "detail": "trimmed",
+        // Servers without `batchReplay`, `detail` and `recentSteps` ignore them.
+        return ["workspaceId": .string(workspaceId), "batchReplay": true, "detail": "trimmed", "recentSteps": true,
                 "mode": resume.map { ["type": "since", "cursor": ["history": $0.cursor]] } ?? ["type": "full"]]
     }
 
@@ -1071,8 +1151,11 @@ final class ChatStore: ChatReplay {
     /// Ends a subscription that has been silent for longer than the server's heartbeats allow,
     /// so the run reconnects and replays what it missed. Runs every `StreamWatchdog.checkInterval`
     /// and when the app returns to the foreground, where the wait would otherwise still be ahead.
+    ///
+    /// An attempt that never received a byte is dead whatever the server supports: the first one
+    /// made on a path that was down waited forever, also after the network was back.
     func checkStream() {
-        stream.endIfSilent()
+        stream.endIfSilent(expectingHeartbeats: !stream.hasReceived)
     }
 
     /// The connection dock's Try Now: ends the wait before the next attempt.
@@ -1186,7 +1269,7 @@ final class ChatStore: ChatReplay {
             autoRetry = AutoRetryStatus(event: ev)
         case "stream-start":
             guard let id = ev["messageId"]?.string else { return }
-            evidence.streamStarted(id: id, historySequence: ev["historySequence"])
+            evidence.streamStarted(id: id, historySequence: ev["historySequence"], earlier: ev["earlier"])
             startingSendArrived()
             awaitingStart = false
             runtimeDetail = nil
@@ -1283,7 +1366,7 @@ final class ChatStore: ChatReplay {
         do {
             let res = try await call("workspace/history/loadMore", [
                 "workspaceId": .string(workspaceId),
-                "cursor": ["beforeHistorySequence": .number(Double(seq)), "beforeMessageId": .string(first.id)], "detail": "trimmed",
+                "cursor": ["beforeHistorySequence": .number(Double(seq)), "beforeMessageId": .string(first.id)], "detail": "trimmed", "recentSteps": true,
             ])
             // A replay that began meanwhile rebuilt the rows: this page no longer joins the oldest one.
             guard rows.first?.id == first.id else { return }
@@ -1299,6 +1382,41 @@ final class ChatStore: ChatReplay {
         } catch {
             lastError = error.localizedDescription
         }
+    }
+
+    /// The pages of earlier steps on their way, by message id: whoever asks meanwhile shares one.
+    private var earlierLoads: [String: Task<Bool, Never>] = [:]
+    var loadingEarlier: Set<String> { Set(earlierLoads.keys) }
+
+    /// Loads the page of steps before the oldest loaded one of a long turn. False when nothing came.
+    @discardableResult
+    func loadEarlier(_ messageId: String) async -> Bool {
+        if let load = earlierLoads[messageId] { return await load.value }
+        guard caughtUp, let i = position(of: messageId), let cut = rows[i].earlier else { return false }
+        let load = Task { await fetchEarlier(messageId, before: cut) }
+        earlierLoads[messageId] = load
+        defer { earlierLoads[messageId] = nil }
+        return await load.value
+    }
+
+    private func fetchEarlier(_ messageId: String, before cut: EarlierSteps) async -> Bool {
+        do {
+            let page = try await call("workspace/history/earlierParts", [
+                "workspaceId": .string(workspaceId), "messageId": .string(messageId), "throughToolCallId": .string(cut.through),
+            ])
+            return addEarlier(page, to: messageId, before: cut)
+        } catch {
+            lastError = error.localizedDescription
+            return false
+        }
+    }
+
+    /// A message with all its steps, for what reads the whole turn; nil when they could not be loaded.
+    func whole(_ m: ChatMessage) async -> ChatMessage? {
+        while let i = position(of: m.id), rows[i].earlier != nil {
+            guard await loadEarlier(m.id) else { return nil }
+        }
+        return position(of: m.id).map { rows[$0] } ?? (m.earlier == nil ? m : nil)
     }
 
     // MARK: - Actions
@@ -2435,6 +2553,7 @@ final class ChatStore: ChatReplay {
     /// that later requests start from; the history before it stays.
     func startHere(from m: ChatMessage) async throws {
         guard caughtUp else { throw APIError.rejected(Self.transcriptLoading) }
+        guard let m = await whole(m) else { throw APIError.rejected("The message's earlier steps could not be loaded. Try again.") }
         let id = "start-here-\(Int(Date().timeIntervalSince1970 * 1000))-\(UUID().uuidString.prefix(9).lowercased())"
         var meta: [String: JSONValue] = ["timestamp": .number(Date().timeIntervalSince1970 * 1000), "compacted": "user"]
         if let a = m.agentId { meta["agentId"] = .string(a) }

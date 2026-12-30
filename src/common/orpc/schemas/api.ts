@@ -2530,6 +2530,7 @@ export const workspace = {
         windowed: z.boolean().optional(),
         // As in onChat, for the page's rows.
         detail: ChatEventDetailSchema.optional(),
+        recentSteps: z.boolean().optional(),
       }),
       output: z.object({
         messages: z.array(WorkspaceChatMessageSchema),
@@ -2565,6 +2566,18 @@ export const workspace = {
           .max(1000),
       }),
       output: z.array(z.unknown()),
+    },
+    /**
+     * The page of one row's parts that ends with `throughToolCallId`, where `recentSteps` cut the
+     * row (its `earlier`), with large payloads trimmed; null when that call is gone.
+     */
+    earlierParts: {
+      input: z.object({
+        workspaceId: z.string(),
+        messageId: z.string(),
+        throughToolCallId: z.string(),
+      }),
+      output: z.object({ parts: z.array(z.unknown()), earlier: z.unknown().optional() }).nullable(),
     },
     /**
      * `historyEditPrecondition` for an edit of this message as history stands now, for a client
@@ -2659,6 +2672,10 @@ export const workspace = {
       replayWindow: z.boolean().optional(),
       // For a client on a slow link (chatEventDetail.ts). Servers without it send whole events.
       detail: ChatEventDetailSchema.optional(),
+      // Only the newest steps of the replay and of a finished turn (chatRecentSteps.ts): a row that
+      // was cut has `earlier`, for history.earlierParts. A flag rather than another `detail`, which
+      // servers without it would refuse.
+      recentSteps: z.boolean().optional(),
     }),
     output: eventIterator(OnChatEventSchema), // Stream event (with onChat-only batches)
   },
