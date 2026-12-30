@@ -105,28 +105,39 @@ export function withRecentSteps<T extends { messages: OnChatEvent[] }>(
 }
 
 type StreamStart = Extract<OnChatEvent, { type: "stream-start" }>;
-type ToolStart = Extract<OnChatEvent, { type: "tool-call-start" }>;
 type ToolEnd = Extract<OnChatEvent, { type: "tool-call-end" }>;
 
-/** The events that build one part, or say more about it. */
-const PART_EVENTS = new Set<OnChatEvent["type"]>([
-  "stream-delta",
-  "reasoning-delta",
-  "reasoning-end",
-  "tool-call-start",
-  "tool-call-delta",
-  "tool-call-execution-start",
-  "tool-call-end",
-  "workflow-run-attached",
-  "bash-output",
-]);
+/** The running turn's part that `event` begins, as history would hold it. */
+function partOf(event: OnChatEvent, ends: ReadonlyMap<string, ToolEnd>): Part | undefined {
+  switch (event.type) {
+    case "stream-delta":
+      return { type: "text", text: event.delta };
+    case "reasoning-delta":
+      return { type: "reasoning", text: event.delta };
+    case "tool-call-start": {
+      const { toolCallId, toolName, args: input, timestamp } = event;
+      const end = ends.get(toolCallId);
+      const state = end ? "output-available" : "input-available";
+      const call = { type: "dynamic-tool", toolCallId, toolName, input, timestamp, state };
+      return end ? Object.assign(call, { output: end.result }) : call;
+    }
+    default:
+      return undefined;
+  }
+}
 
-function callPart(start: ToolStart, end: ToolEnd | undefined): unknown {
-  const { toolCallId, toolName, args: input, timestamp } = start;
-  const call = { type: "dynamic-tool", toolCallId, toolName, input, timestamp };
-  return end
-    ? { ...call, state: "output-available", output: end.result }
-    : { ...call, state: "input-available" };
+/** `recentParts` of a running turn: a call that still runs stays, with all after it. */
+function recentRunningParts(
+  parts: readonly Part[],
+  ends: ReadonlyMap<string, ToolEnd>,
+  budget: number
+) {
+  // Its result comes as a live event.
+  const running = parts.findIndex((p) => p.toolCallId !== undefined && !ends.has(p.toolCallId));
+  const settled = running < 0 ? parts.length : running;
+  const runningChars = parts.slice(settled).reduce((sum, part) => sum + sizeOf(part), 0);
+  const { earlier, chars } = recentParts(parts.slice(0, settled), budget - runningChars);
+  return { earlier, chars: chars + runningChars };
 }
 
 /** The same cut in the events a replay rebuilds the running turn from. */
@@ -134,57 +145,26 @@ function recentStream(
   events: readonly OnChatEvent[],
   start: StreamStart,
   budget: number
-): { events: OnChatEvent[]; chars: number } {
-  const ofTurn = (event: OnChatEvent) =>
-    PART_EVENTS.has(event.type) && "messageId" in event && event.messageId === start.messageId;
-  const callOf = (event: OnChatEvent) => ("toolCallId" in event ? event.toolCallId : undefined);
-  const sizes = new Map<string, number>();
-  const ends = new Map<string, ToolEnd>();
-  for (const event of events) {
-    const id = callOf(event);
-    if (id === undefined) continue;
-    sizes.set(id, (sizes.get(id) ?? 0) + sizeOf(event));
-    if (event.type === "tool-call-end") ends.set(id, event);
-  }
-  // A call that still runs stays, with all after it: its result comes as a live event.
-  const isRunning = (event: OnChatEvent) =>
-    event.type === "tool-call-start" && ofTurn(event) && !ends.has(event.toolCallId);
-  const firstRunning = events.findIndex(isRunning);
-  let chars = 0;
-  for (let i = events.length - 1; i >= 0; i -= 1) {
-    const event = events[i];
-    if (!ofTurn(event)) continue;
-    if (event.type !== "tool-call-start") {
-      if (callOf(event) === undefined) chars += sizeOf(event);
-      continue;
-    }
-    const size = sizes.get(event.toolCallId) ?? 0;
-    const isBeforeRunning = firstRunning < 0 || i < firstRunning;
-    if (chars === 0 || chars + size <= budget || !isBeforeRunning) {
-      chars += size;
-      continue;
-    }
-    const before = events.slice(0, i + 1).filter(ofTurn);
-    const calls = before.filter((e): e is ToolStart => e.type === "tool-call-start");
-    const left = new Set(calls.map((call) => call.toolCallId));
-    const earlier: EarlierParts = {
-      throughToolCallId: event.toolCallId,
-      count: before.filter((e) => e.type.endsWith("-delta") || e.type === "tool-call-start").length,
-      steps: calls.length,
-      hasText: before.some((e) => e.type === "stream-delta" && e.delta.trim() !== ""),
-      parts: outliving(calls, (call) => call.toolName).map((call) =>
-        callPart(call, ends.get(call.toolCallId))
-      ),
-    };
-    const kept = events.flatMap((e, at) => {
-      if (e === start) return [{ ...start, earlier }];
-      if (!ofTurn(e)) return [e];
-      const id = callOf(e);
-      return (id === undefined ? at <= i : left.has(id)) ? [] : [e];
-    });
-    return { events: kept, chars };
-  }
-  return { events: [...events], chars };
+): { events: readonly OnChatEvent[]; chars: number } {
+  const ofTurn = events.filter((e) => "messageId" in e && e.messageId === start.messageId);
+  const ends = new Map(
+    ofTurn.flatMap((e) => (e.type === "tool-call-end" ? [[e.toolCallId, e] as const] : []))
+  );
+  const begun = ofTurn.flatMap((event) => {
+    const part = partOf(event, ends);
+    return part ? [{ event, part }] : [];
+  });
+  const parts = begun.map(({ part }) => part);
+  const { earlier, chars } = recentRunningParts(parts, ends, budget);
+  if (!earlier) return { events, chars };
+
+  const left = begun.slice(0, earlier.count);
+  const leftCalls = new Set(left.map(({ part }) => part.toolCallId));
+  const leftEvents = new Set(left.map(({ event }) => event));
+  const kept = events
+    .filter((e) => !leftEvents.has(e) && !("toolCallId" in e && leftCalls.has(e.toolCallId)))
+    .map((e) => (e === start ? { ...start, earlier } : e));
+  return { events: kept, chars };
 }
 
 /**
@@ -205,6 +185,30 @@ function recentReplay(events: readonly OnChatEvent[]): OnChatEvent[] {
   return recentRows(recentBridgeCalls(rows), Math.max(0, RECENT_STEPS_CHARS - (turn?.chars ?? 0)));
 }
 
+/** A finished turn repeats all its parts, which the client mostly watched. */
+function recentLive(event: OnChatEvent): OnChatEvent {
+  if (event.type !== "stream-end") return event;
+  const { parts, earlier } = recentParts(event.parts, RECENT_STEPS_CHARS);
+  return earlier ? Object.assign({ ...event, parts }, { earlier }) : event;
+}
+
+async function* recentEvents(events: AsyncGenerator<OnChatEvent>): AsyncGenerator<OnChatEvent> {
+  const replay: OnChatEvent[] = [];
+  let isReplaying = true;
+  for await (const event of events) {
+    if (!isReplaying || event.type === "heartbeat") {
+      yield recentLive(event);
+      continue;
+    }
+    replay.push(event);
+    if (event.type !== "caught-up") continue;
+    isReplaying = false;
+    yield* recentReplay(replay.splice(0));
+  }
+  // Ended before `caught-up`: what came is still true.
+  yield* replay;
+}
+
 /**
  * An onChat stream with its newest steps only. The replay is held until it is complete, because
  * its rows come oldest first and the newest decide what fits; heartbeats pass meanwhile. After
@@ -214,24 +218,5 @@ export function atRecentSteps(
   events: AsyncGenerator<OnChatEvent>,
   recentSteps: boolean | undefined
 ): AsyncGenerator<OnChatEvent> {
-  if (recentSteps !== true) return events;
-  return (async function* () {
-    let replay: OnChatEvent[] | undefined = [];
-    for await (const event of events) {
-      if (replay && event.type !== "heartbeat") {
-        replay.push(event);
-        if (event.type !== "caught-up") continue;
-        yield* recentReplay(replay);
-        replay = undefined;
-      } else if (event.type === "stream-end") {
-        // It repeats the whole turn, which the client mostly watched.
-        const { parts, earlier } = recentParts(event.parts, RECENT_STEPS_CHARS);
-        yield earlier ? { ...event, parts, earlier } : event;
-      } else {
-        yield event;
-      }
-    }
-    // Ended before `caught-up`: what came is still true.
-    if (replay) yield* replay;
-  })();
+  return recentSteps === true ? recentEvents(events) : events;
 }
