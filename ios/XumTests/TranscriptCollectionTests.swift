@@ -71,6 +71,34 @@ struct TranscriptCollectionTests {
         #expect(abs(cell - laidOut) < 0.5, "cell \(cell) pt, row laid out at \(laidOut) pt")
     }
 
+    /// Earlier steps go into the top of a turn's row. With the prompt on screen above it, the
+    /// steps being read moved down by a whole page.
+    @Test(arguments: [0, 900]) func earlierStepsLoadAboveWhatIsRead(scrolledDown: CGFloat) async throws {
+        func steps(_ range: Range<Int>) -> String { range.map { "Step \($0): " + String(repeating: "lorem ipsum ", count: 6) }.joined(separator: "\n\n") }
+        func rows(from first: Int, startsAfter: String?) -> [TranscriptRow] {
+            [TranscriptRow(id: "prompt", value: "Do the long job")]
+                + (startsAfter == nil ? [] : [TranscriptRow(id: TranscriptRow.earlierID("turn"), value: "\(first) earlier steps")])
+                + [TranscriptRow(id: "turn", value: steps(first..<60), startsAfter: startsAfter)]
+        }
+        let host = HostedTranscript(rows: rows(from: 30, startsAfter: "t29"))
+        defer { host.close() }
+        try await Task.sleep(for: .seconds(0.5))
+        let cv = try #require(host.controller.view as? UICollectionView)
+        cv.contentOffset.y = -cv.adjustedContentInset.top + scrolledDown
+        host.controller.holdPlace()
+        try await Task.sleep(for: .seconds(0.3))
+
+        for (first, cut) in [(15, "t14"), (0, nil)] as [(Int, String?)] {
+            let before = try #require(host.cellFrame(cv.numberOfItems(inSection: 0) - 1))
+            let end = before.maxY - cv.contentOffset.y
+            host.controller.apply(rows(from: first, startsAfter: cut))
+            try await Task.sleep(for: .seconds(0.4))
+            let after = try #require(host.cellFrame(cv.numberOfItems(inSection: 0) - 1))
+            #expect(after.height > before.height + 300)
+            #expect(abs(after.maxY - cv.contentOffset.y - end) < 2, "moved by \(after.maxY - cv.contentOffset.y - end)")
+        }
+    }
+
     @Test func animatedRevealReanchorsAtDestinationAcrossLaterLayoutChanges() async throws {
         // Long transcript so row 0 starts well above the bottom viewport.
         let texts = (0..<24).map { "Row \($0): " + String(repeating: "lorem ipsum dolor sit amet ", count: 8) }

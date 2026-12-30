@@ -350,6 +350,7 @@ struct ChatView: View {
         messages: () -> [ChatMessage],
         hasOlder: () -> Bool,
         loadOlder: () async -> Void,
+        loadEarlier: (String) async -> Bool = { _ in false },
         isCancelled: () -> Bool,
         maxPages: Int = 10
     ) async -> TimelineAnchorLoadResult {
@@ -373,16 +374,25 @@ struct ChatView: View {
             return rendered
         }
 
-        if isCancelled() { return .cancelled }
-        if let message = findMessage() { return .found(message) }
+        /// The message, also when the call is among the steps of a loaded turn that were left out;
+        /// nil when it is not loaded.
+        func find() async -> TimelineAnchorLoadResult? {
+            while true {
+                if isCancelled() { return .cancelled }
+                if let message = findMessage() { return .found(message) }
+                guard anchor.toolCallId != nil, let turn = messages().first(where: { $0.id == anchor.messageId }), turn.earlier != nil else { return nil }
+                guard await loadEarlier(turn.id) else { return isCancelled() ? .cancelled : .error }
+            }
+        }
+
+        if let result = await find() { return result }
 
         for _ in 0..<maxPages {
             if isCancelled() { return .cancelled }
             guard hasOlder() else { return .notFound }
             let previousFirst = messages().first?.id
             await loadOlder()
-            if isCancelled() { return .cancelled }
-            if let message = findMessage() { return .found(message) }
+            if let result = await find() { return result }
             if messages().first?.id == previousFirst {
                 return hasOlder() ? .error : .notFound
             }
@@ -413,6 +423,7 @@ struct ChatView: View {
             messages: { store.messages },
             hasOlder: { store.hasOlder },
             loadOlder: { await store.loadOlder() },
+            loadEarlier: { await store.loadEarlier($0) },
             isCancelled: { Task.isCancelled || revealGeneration != generation }
         )
 
@@ -703,6 +714,13 @@ struct ChatView: View {
         var unconfirmed = false
     }
 
+    /// Above a long turn whose first steps are not loaded.
+    private struct EarlierRow: Hashable {
+        var messageId: String
+        var steps: Int
+        var loading: Bool
+    }
+
     /// The rows that are not messages: error cards, the Interrupted line, the status line.
     private enum ExtraRow: Hashable {
         case error(StreamFailure, retry: AutoRetryStatus?, actionable: Bool, busy: Bool, retryError: String?)
@@ -794,11 +812,15 @@ struct ChatView: View {
             }
             let m = messages[i]
             if Self.showsRow(m) {
+                if let earlier = m.earlier {
+                    rows.append(TranscriptRow(id: TranscriptRow.earlierID(m.id),
+                                              value: EarlierRow(messageId: m.id, steps: earlier.steps, loading: store.loadingEarlier.contains(m.id))))
+                }
                 let value = RowValue(message: m, footer: Self.showFooter(at: i, in: messages), context: context,
                                      showSource: sourceShown.contains(m.id), startHereDisabled: !store.caughtUp || store.isStreaming || startingHere,
                                      workBundleExpanded: workBundleExpanded[m.id],
                                      unconfirmed: m.sendingId.map(store.draft.isUnconfirmed) ?? false)
-                rows.append(TranscriptRow(id: m.id, value: value, isLive: m.isStreaming))
+                rows.append(TranscriptRow(id: m.id, value: value, isLive: m.isStreaming, startsAfter: m.earlier?.through))
             }
             let tail = m.id == tailId
             if let failure = m.failure {
@@ -824,15 +846,24 @@ struct ChatView: View {
                 bottomSafeArea: bottomSafeArea,
                 onTap: { composerFocus.blur() },
                 onJumpToEndChange: { offersJumpToEnd = $0 },
-                onUserDrag: { revealGeneration += 1 }
+                onUserDrag: { revealGeneration += 1 },
+                onReachLoader: { id in
+                    if id == TranscriptRow.olderID {
+                        loadOlder(store)
+                    } else if let row = rows.first(where: { $0.id == id })?.value.base as? EarlierRow {
+                        loadEarlier(row.messageId, store)
+                    }
+                }
             ) { row in
                 if row.id == TranscriptRow.olderID {
                     LoadOlderButton(loading: store.loadingOlder) { loadOlder(store) }
+                } else if let earlier = row.value.base as? EarlierRow {
+                    earlierButton(earlier, store)
                 } else if let value = row.value.base as? RowValue {
                     messageRow(value, store: store)
                         .environment(\.trimmedToolStore, store)
                 } else if let group = row.activity {
-                    activityRow(group, replayVersion: store.replayVersion)
+                    activityRow(group, store: store)
                         .environment(\.trimmedToolStore, store)
                 } else if let extra = row.value.base as? ExtraRow {
                     extraRow(extra, store: store)
@@ -922,7 +953,28 @@ struct ChatView: View {
         return a
     }
 
+    private func earlierButton(_ row: EarlierRow, _ store: ChatStore) -> some View {
+        LoadOlderButton(title: row.steps == 1 ? "1 earlier step" : "\(row.steps) earlier steps", loading: row.loading) {
+            loadEarlier(row.messageId, store)
+        }
+    }
+
+    private func loadEarlier(_ messageId: String, _ store: ChatStore) {
+        guard !store.loadingEarlier.contains(messageId) else { return }
+        transcript.holdPlace()
+        Task { await store.loadEarlier(messageId) }
+    }
+
+    private func copyReply(_ m: ChatMessage, _ store: ChatStore) {
+        guard m.earlier != nil else { return UIPasteboard.general.string = m.text }
+        Task {
+            guard let whole = await store.whole(m) else { return store.report("The reply's earlier steps could not be loaded. Try again.") }
+            UIPasteboard.general.string = whole.text
+        }
+    }
+
     private func loadOlder(_ store: ChatStore) {
+        guard !store.loadingOlder else { return }
         // The rows being read stay put while the older page lands above them.
         transcript.holdPlace()
         Task { await store.loadOlder() }
@@ -932,7 +984,7 @@ struct ChatView: View {
         selectedToolId = tool.id
     }
 
-    private func activityRow(_ row: ActivityGroupRow, replayVersion: Int) -> some View {
+    private func activityRow(_ row: ActivityGroupRow, store: ChatStore) -> some View {
         ActivityGroupView(row: row, toggleGroup: {
             activityExpansion.groups[row.group.id] = !row.expanded
         }, toggleEvent: { id in
@@ -940,11 +992,14 @@ struct ChatView: View {
         }, inspect: inspectTool) { event, compact in
             ActivityDetails(event: event) {
                 ForEach(event.work) { message in
+                    if let earlier = message.earlier {
+                        earlierButton(EarlierRow(messageId: message.id, steps: earlier.steps, loading: store.loadingEarlier.contains(message.id)), store)
+                    }
                     ForEach(bodyElements(message)) { element in
                         switch element.kind {
                         case .reasoning(let text, let live):
                             ThinkingBlock(text: text, startedAt: message.reasoningStartedAt, endedAt: message.reasoningEndedAt,
-                                          isStreaming: live, replayVersion: replayVersion, inActivity: true)
+                                          isStreaming: live, replayVersion: store.replayVersion, inActivity: true)
                         case .tools(let tools):
                             ToolGroupCard(tools: tools, revealedTool: row.revealedTool,
                                           activityCompact: compact, bashSummaryMode: row.bashSummaryMode, onTap: inspectTool)
@@ -1018,7 +1073,7 @@ struct ChatView: View {
                                 revealedTool: value.context.revealedTool, store: store)
                 }
                 if value.footer {
-                    MessageFooter(message: m, onFork: workspace?.isScratch == true ? nil : { fork(from: m) },
+                    MessageFooter(message: m, onCopy: { copyReply(m, store) }, onFork: workspace?.isScratch == true ? nil : { fork(from: m) },
                                   forkDisabled: !store.caughtUp || forking,
                                   onStartHere: { startHereTarget = m }, startHereDisabled: value.startHereDisabled,
                                   showSource: Binding(get: { sourceShown.contains(m.id) }, set: { on in

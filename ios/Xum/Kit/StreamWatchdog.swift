@@ -64,6 +64,7 @@ enum StreamWatchdog {
 final class WatchedStream {
     private let clock: StreamClock
     private let liveness = Liveness()
+    private var generation = 0
     private var current: AsyncThrowingStream<JSONValue, Error>.Continuation?
 
     init(clock: StreamClock) { self.clock = clock }
@@ -72,7 +73,8 @@ final class WatchedStream {
     func attach(_ upstream: AsyncThrowingStream<JSONValue, Error>) -> AsyncThrowingStream<JSONValue, Error> {
         let (events, relay) = AsyncThrowingStream<JSONValue, Error>.makeStream()
         let liveness = liveness, now = clock.now
-        liveness.record(nil, at: now())
+        liveness.begin(at: now())
+        generation = APIClient.connectionGeneration
         let pump = Task.detached {
             do {
                 for try await ev in upstream {
@@ -98,6 +100,9 @@ final class WatchedStream {
     /// The attempt is over: nothing to end until the next `attach`.
     func detach() { current = nil }
 
+    /// The current attempt got something from the server.
+    var hasReceived: Bool { liveness.seen.received }
+
     /// This server sends heartbeats: only then does silence mean anything.
     var hasHeartbeats: Bool { liveness.seen.heartbeats }
 
@@ -107,6 +112,7 @@ final class WatchedStream {
     func endIfSilent(expectingHeartbeats: Bool = false) -> Bool {
         let seen = liveness.seen
         guard seen.heartbeats || expectingHeartbeats, clock.now().timeIntervalSince(seen.last) >= StreamWatchdog.timeout else { return false }
+        APIClient.leaveConnections(of: generation)
         return end()
     }
 
@@ -124,18 +130,26 @@ final class WatchedStream {
 /// it: that loop can be busy for longer than the timeout (the workspace list awaits the chat
 /// replay of each finished turn) while healthy heartbeats wait in the relay.
 nonisolated private final class Liveness: Sendable {
-    private let state = Mutex((last: Date.distantPast, heartbeats: false))
+    private let state = Mutex((last: Date.distantPast, heartbeats: false, received: false))
 
-    /// `nil` marks a new attempt, or bytes of an event that is not complete yet. Only a stream
+    func begin(at date: Date) {
+        state.withLock {
+            $0.last = date
+            $0.received = false
+        }
+    }
+
+    /// `nil` marks bytes of an event that is not complete yet. Only a stream
     /// that has carried a heartbeat counts its silence (a server that sends none would otherwise
     /// be reconnected every `StreamWatchdog.timeout`).
     func record(_ ev: JSONValue?, at date: Date) {
         let beat = ev?["type"]?.string == "heartbeat"
         state.withLock {
             $0.last = date
+            $0.received = true
             if beat { $0.heartbeats = true }
         }
     }
 
-    var seen: (last: Date, heartbeats: Bool) { state.withLock { $0 } }
+    var seen: (last: Date, heartbeats: Bool, received: Bool) { state.withLock { $0 } }
 }

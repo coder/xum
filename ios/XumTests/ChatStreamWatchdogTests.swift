@@ -82,6 +82,29 @@ struct ChatStreamWatchdogTests {
         }
     }
 
+    /// Opened while the network was down: the request hangs, also once the network is back.
+    @Test func aFirstAttemptThatNeverAnswersIsMadeAgain() async {
+        let streams = ChatStreams()
+        let clock = ManualClock()
+        let s = store(streams, clock)
+        s.start()
+        await until { streams.opened == 1 }
+        let connections = APIClient.connectionGeneration
+        await pass(10, clock)
+        #expect(streams.opened == 1)
+        await pass(5, clock)
+        await until { streams.closed == 1 }
+        // Over HTTP/2 a retry on the same connections would reach the dead one again.
+        #expect(APIClient.connectionGeneration > connections)
+        clock.advance(1)
+        await until { streams.opened == 2 }
+        #expect(streams.opened == 2)
+        streams.send(row("u0", "user", "earlier", seq: 0), ["type": "caught-up"])
+        await until { s.caughtUp }
+        #expect(s.messages.map(\.text) == ["earlier"])
+        s.stop()
+    }
+
     @Test func aStalledStreamReconnectsAndReplaysWhatItMissedKeepingTheSendingRow() async throws {
         let streams = ChatStreams()
         let clock = ManualClock()

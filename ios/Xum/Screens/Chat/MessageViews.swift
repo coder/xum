@@ -225,6 +225,7 @@ struct ThinkingBlock: View {
 /// Markdown source), then `model · time` (AssistantMessage.tsx's buttons).
 struct MessageFooter: View {
     let message: ChatMessage
+    let onCopy: () -> Void
     /// AssistantMessage's response fork; nil where the web hides it (scratch chats).
     var onFork: (() -> Void)?
     var forkDisabled = false
@@ -234,7 +235,7 @@ struct MessageFooter: View {
 
     var body: some View {
         HStack(spacing: 4) {
-            iconButton("doc.on.doc", "Copy reply") { UIPasteboard.general.string = message.text }
+            iconButton("doc.on.doc", "Copy reply", action: onCopy)
             if let onFork {
                 iconButton("arrow.triangle.branch", "Fork from here", action: onFork)
                     .accessibilityHint("Fork a new workspace from this response")
@@ -387,6 +388,7 @@ struct CompactionCard: View {
 
 /// Top-of-transcript control for the rows before the oldest loaded one.
 struct LoadOlderButton: View {
+    var title = "Earlier messages"
     let loading: Bool
     let action: () -> Void
 
@@ -394,7 +396,7 @@ struct LoadOlderButton: View {
         Button(action: action) {
             HStack(spacing: 6) {
                 if loading { ProgressView().controlSize(.mini) } else { Image(systemName: "clock.arrow.circlepath") }
-                Text(loading ? "Loading…" : "Earlier messages")
+                Text(loading ? "Loading…" : title).monospacedDigit()
             }
             .textStyle(.caption)
             .foregroundStyle(XumColor.contentSecondary)

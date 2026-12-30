@@ -6,11 +6,16 @@ import UIKit
 struct TranscriptRow: Equatable {
     /// The older-messages button's row, which never anchors the reader's place.
     static let olderID = "transcript.older"
+    /// The same for the steps before the loaded part of a long turn.
+    static func earlierID(_ messageId: String) -> String { "transcript.earlier." + messageId }
+    static func isLoader(_ id: String) -> Bool { id == olderID || id.hasPrefix("transcript.earlier.") }
 
     var id: String
     var value: AnyHashable
     /// The streaming answer, which grows only at its end.
     var isLive = false
+    /// Where the row's content starts (`EarlierSteps.through`): when it changes, the row grew at its top.
+    var startsAfter: String?
     var activity: ActivityGroupRow? { value.base as? ActivityGroupRow }
 }
 
@@ -79,6 +84,8 @@ struct TranscriptCollection<Content: View>: UIViewControllerRepresentable {
     let onTap: () -> Void
     var onJumpToEndChange: (Bool) -> Void = { _ in }
     var onUserDrag: () -> Void = {}
+    /// The reader scrolled up to a row that loads what is before it.
+    var onReachLoader: (String) -> Void = { _ in }
     @ViewBuilder let content: (TranscriptRow) -> Content
 
     func makeUIViewController(context: Context) -> TranscriptViewController {
@@ -93,6 +100,7 @@ struct TranscriptCollection<Content: View>: UIViewControllerRepresentable {
         viewController.onTap = onTap
         viewController.onJumpToEndChange = onJumpToEndChange
         viewController.onUserDrag = onUserDrag
+        viewController.onReachLoader = onReachLoader
         viewController.topSafeArea = topSafeArea
         viewController.bottomSafeArea = bottomSafeArea
         viewController.apply(rows)
@@ -154,6 +162,7 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
     var onTap: () -> Void = {}
     var onJumpToEndChange: (Bool) -> Void = { _ in }
     var onUserDrag: () -> Void = {}
+    var onReachLoader: (String) -> Void = { _ in }
     var topSafeArea: CGFloat = 0 {
         didSet { if topSafeArea != oldValue { updateInsets() } }
     }
@@ -317,6 +326,12 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
            let frame = frame(ofItem: id),
            let replacement = newRows.first(where: { $0.activity?.group.triggerRowIDs.contains(id) == true }) {
             prepended = (replacement.id, frame.maxY - geometry.offset)
+        } else if case .reading = scroller.mode,
+                  let id = ids.first(where: { id in rows[id]?.startsAfter.map { $0 != byID[id]?.startsAfter } ?? false }),
+                  let frame = frame(ofItem: id), frame.minY < geometry.visibleTop + geometry.visibleHeight {
+            // It grew at its top, on screen or above: what the reader sees of it is held by its end,
+            // also when the row that keeps the place is one before it.
+            prepended = (id, frame.maxY - geometry.offset)
         }
         let changed = ids.filter { id in rows[id].map { $0 != byID[id] } ?? false }
         for id in changed { toolFramesInRow.removeValue(forKey: id) }
@@ -691,7 +706,7 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
     func laidOutItems() -> [(id: String, frame: CGRect)] {
         collectionView.indexPathsForVisibleItems
             .compactMap { indexPath -> (id: String, frame: CGRect)? in
-                guard let id = dataSource.itemIdentifier(for: indexPath), id != TranscriptRow.olderID,
+                guard let id = dataSource.itemIdentifier(for: indexPath), !TranscriptRow.isLoader(id),
                       let frame = collectionView.layoutAttributesForItem(at: indexPath)?.frame else { return nil }
                 return (id, frame)
             }
@@ -730,10 +745,20 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
             } else {
                 scroller.userDidScroll(from: lastOffset, isDragging: scrollView.isTracking)
             }
+            if scrollView.contentOffset.y < lastOffset { reportReachedLoader() }
         }
         lastOffset = scrollView.contentOffset.y
         reportScrolled()
         dismissKeyboardIfDraggingToOlder(scrollView)
+    }
+
+    /// The lowest one on screen: what is before it comes next.
+    private func reportReachedLoader() {
+        let top = geometry.visibleTop
+        let reached = collectionView.indexPathsForVisibleItems.sorted().reversed().lazy
+            .compactMap { self.dataSource.itemIdentifier(for: $0) }
+            .first { TranscriptRow.isLoader($0) && (self.frame(ofItem: $0)?.maxY ?? 0) > top }
+        if let reached { onReachLoader(reached) }
     }
 
     private func dismissKeyboardIfDraggingToOlder(_ scrollView: UIScrollView) {

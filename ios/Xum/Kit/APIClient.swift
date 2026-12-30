@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 typealias RPCCall = @MainActor (String, JSONValue?) async throws -> JSONValue
 typealias RPCSubscribe = @MainActor (String, JSONValue?) -> AsyncThrowingStream<JSONValue, Error>
@@ -88,8 +89,6 @@ struct HTTPTransport: Sendable {
         self.send = send
         self.stream = stream
     }
-
-    static func session(_ s: URLSession) -> HTTPTransport { HTTPTransport { try await s.data(for: $0) } }
 }
 
 /// "iPhone" or "iPad", for copy and for the User-Agent the server labels sessions from.
@@ -157,12 +156,34 @@ struct APIClient: RPCClient, Sendable {
 
     nonisolated static var probeSession: URLSession { session }
 
-    nonisolated private static let session: URLSession = {
+    /// The sessions in use. HTTP/2 sends every request to a host over one connection, so when that
+    /// one goes silent each retry went to it too, until the system gave it up minutes later (and
+    /// `URLSession.flush` does not leave it). New sessions open new connections.
+    private struct Sessions {
+        var plain = makeSession(), turn = makeTurnSession(), stream = makeStreamSession()
+        var generation = 0
+    }
+    nonisolated private static let sessions = Mutex(Sessions())
+    nonisolated private static var session: URLSession { sessions.withLock { $0.plain } }
+    nonisolated private static var turnSession: URLSession { sessions.withLock { $0.turn } }
+    nonisolated private static var streamSession: URLSession { sessions.withLock { $0.stream } }
+
+    /// Names the connections a stream was opened on, for `leaveConnections`.
+    nonisolated static var connectionGeneration: Int { sessions.withLock { $0.generation } }
+
+    /// Makes later requests open new connections; what already runs is left to end by itself.
+    /// Does nothing when another stream already left the connections of `generation`.
+    nonisolated static func leaveConnections(of generation: Int) {
+        // Not invalidated: a request that took a session just before would raise when it starts.
+        sessions.withLock { if $0.generation == generation { $0 = Sessions(generation: generation + 1) } }
+    }
+
+    nonisolated private static func makeSession() -> URLSession {
         let c = configuration()
         c.timeoutIntervalForRequest = 20
         c.waitsForConnectivity = false
         return URLSession(configuration: c)
-    }()
+    }
 
     /// `sendMessage` and `resumeStream` answer only when the turn ends, with nothing before that.
     /// Their reply is not what decides a send (ComposerDraft asks the backend for the send id), but
@@ -184,15 +205,15 @@ struct APIClient: RPCClient, Sendable {
         // These wait on a remote repository or an MCP server before answering.
         "backup/validate", "backup/preview", "backup/push", "backup/restore", "mcp/test",
     ]
-    nonisolated private static let turnSession: URLSession = {
+    nonisolated private static func makeTurnSession() -> URLSession {
         let c = configuration()
         c.timeoutIntervalForRequest = 24 * 3600
         c.timeoutIntervalForResource = 24 * 3600
         c.waitsForConnectivity = false
         return URLSession(configuration: c)
-    }()
+    }
 
-    nonisolated private static let streamSession: URLSession = {
+    nonisolated private static func makeStreamSession() -> URLSession {
         let c = configuration()
         c.timeoutIntervalForRequest = 24 * 3600
         c.timeoutIntervalForResource = 7 * 24 * 3600
@@ -201,7 +222,7 @@ struct APIClient: RPCClient, Sendable {
         // its draft), and the next chat's replay then waits forever for a free connection.
         c.httpMaximumConnectionsPerHost = 32
         return URLSession(configuration: c)
-    }()
+    }
 
     func url(_ procedure: String) -> URL {
         baseURL.appending(path: "api/" + procedure)
@@ -301,9 +322,9 @@ struct APIClient: RPCClient, Sendable {
     }
 
     /// A Coder app's requests refuse redirects, so the gate sees Coder's sign-in redirect.
-    nonisolated static func live(_ session: URLSession, followRedirects: Bool) -> @Sendable (URLRequest) async throws -> (Data, URLResponse) {
+    nonisolated static func live(_ session: @autoclosure @escaping @Sendable () -> URLSession, followRedirects: Bool) -> @Sendable (URLRequest) async throws -> (Data, URLResponse) {
         let delegate: NoRedirect? = followRedirects ? nil : .shared
-        return { @Sendable r in try await session.data(for: r, delegate: delegate) }
+        return { @Sendable r in try await session().data(for: r, delegate: delegate) }
     }
 
     /// The stream session's body in chunks of up to a line, for a transport that wraps the stream.
@@ -425,7 +446,7 @@ struct APIClient: RPCClient, Sendable {
         try await revokeSession(id: current.id)
     }
 
-    static let liveTransport = HTTPTransport.session(session)
+    static let liveTransport = HTTPTransport { try await session.data(for: $0) }
 
     /// For requests made outside a saved server's client (address and sign-in checks): the live
     /// transport, except that the demo's reserved host is refused here and never looked up.

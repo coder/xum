@@ -115,7 +115,7 @@ nonisolated struct HistoryEvidence {
     func isTrimmed(from sequence: Int?) -> Bool {
         rows.values.contains { row in
             (HistoryEdit.sequence(row) ?? -1) >= (sequence ?? 0)
-                && (row["parts"]?.array ?? []).contains { $0["trimmed"]?.bool == true }
+                && (row["earlier"] != nil || (row["parts"]?.array ?? []).contains { $0["trimmed"]?.bool == true })
         }
     }
 
@@ -127,10 +127,11 @@ nonisolated struct HistoryEvidence {
         rows[id] = row
     }
 
-    mutating func streamStarted(id: String, historySequence: JSONValue?) {
+    mutating func streamStarted(id: String, historySequence: JSONValue?, earlier: JSONValue? = nil) {
         var meta = rows[id]?["metadata"]?.object ?? [:]
         if let historySequence { meta["historySequence"] = historySequence }
         rows[id] = ["id": .string(id), "role": "assistant", "parts": rows[id]?["parts"] ?? [], "metadata": .object(meta)]
+        if let earlier { rows[id] = rows[id]?.setting("earlier", earlier) }
     }
 
     /// stream-end and stream-abort: the final parts (when sent) and the end metadata. An aborted
@@ -142,7 +143,10 @@ nonisolated struct HistoryEvidence {
         if aborted { meta["partial"] = true }
         for (k, v) in ev["metadata"]?.object ?? [:] { meta[k] = v }
         row["metadata"] = .object(meta)
-        if let parts = ev["parts"] { row["parts"] = parts }
+        if let parts = ev["parts"] {
+            row["parts"] = parts
+            row["earlier"] = ev["earlier"]
+        }
         rows[id] = .object(row)
     }
 

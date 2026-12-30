@@ -202,8 +202,9 @@ import {
   type MCPSettingsReadSnapshot,
 } from "@/common/utils/mcpSettings";
 import { searchModelCatalog } from "@/common/utils/tokens/modelCatalogSearch";
-import { readChatParts } from "@/node/services/chatPartReader";
+import { readChatParts, readRowParts } from "@/node/services/chatPartReader";
 import { atDetail, withPageDetail } from "@/node/orpc/chatEventDetail";
+import { atRecentSteps, earlierParts, withRecentSteps } from "@/node/orpc/chatRecentSteps";
 import { readWorkspaceViewTail } from "@/node/services/workspaceViewTail";
 
 /**
@@ -2448,9 +2449,12 @@ export const router = (authToken?: string) => {
         .input(schemas.workspace.onChat.input)
         .output(schemas.workspace.onChat.output)
         .handler(({ context, input, signal }) =>
-          atDetail(
-            subscribeWorkspaceChat(context, input, signal, { validateOutput: true }),
-            input.detail
+          atRecentSteps(
+            atDetail(
+              subscribeWorkspaceChat(context, input, signal, { validateOutput: true }),
+              input.detail
+            ),
+            input.recentSteps
           )
         ),
       // Self-validated like onChat: the replay's rows are the wire schema's parse output, and the
@@ -2489,21 +2493,30 @@ export const router = (authToken?: string) => {
           .input(schemas.workspace.history.loadMore.input)
           .output(schemas.workspace.history.loadMore.output)
           .handler(async ({ context, input }) =>
-            withPageDetail(
-              schemas.workspace.history.loadMore.output.parse(
-                await context.workspaceService.getHistoryLoadMoreWithBridgeCalls(
-                  input.workspaceId,
-                  input.cursor,
-                  { windowed: input.windowed === true }
-                )
+            withRecentSteps(
+              withPageDetail(
+                schemas.workspace.history.loadMore.output.parse(
+                  await context.workspaceService.getHistoryLoadMoreWithBridgeCalls(
+                    input.workspaceId,
+                    input.cursor,
+                    { windowed: input.windowed === true }
+                  )
+                ),
+                input.detail
               ),
-              input.detail
+              input.recentSteps
             )
           ),
         getParts: t
           .input(schemas.workspace.history.getParts.input)
           .output(schemas.workspace.history.getParts.output)
           .handler(({ context, input }) => readChatParts(context, input)),
+        earlierParts: t
+          .input(schemas.workspace.history.earlierParts.input)
+          .output(schemas.workspace.history.earlierParts.output)
+          .handler(async ({ context, input }) =>
+            earlierParts(await readRowParts(context, input), input.throughToolCallId)
+          ),
         editFence: t
           .input(schemas.workspace.history.editFence.input)
           .output(schemas.workspace.history.editFence.output)
