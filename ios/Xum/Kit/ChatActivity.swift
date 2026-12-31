@@ -72,6 +72,8 @@ struct StreamFailure: Hashable, Sendable {
 /// What the status line at the end of the transcript says while a turn runs (docs/02 §4.1).
 struct ChatActivity: Equatable {
     var turnActive = false
+    /// The transcript shown is from before the connection.
+    var catchingUp = false
     var reconnecting = false
     var interrupting = false
     var compacting = false
@@ -86,6 +88,7 @@ struct ChatActivity: Equatable {
 
     /// Takes priority over both the status line and a background group’s running tool.
     var lifecyclePhrase: String? {
+        if catchingUp { return "Catching up…" }
         guard turnActive else { return nil }
         if reconnecting { return "Reconnecting…" }
         if interrupting { return "Stopping…" }
@@ -95,8 +98,8 @@ struct ChatActivity: Equatable {
     }
 
     var phrase: String? {
-        guard turnActive else { return nil }
         if let lifecyclePhrase { return lifecyclePhrase }
+        guard turnActive else { return nil }
         if let tool = runningToolName { return workspaceStatusMessage ?? "Running \(tool)" }
         if isReasoning { return "Thinking…" }
         if isStreamingText { return "Writing…" }

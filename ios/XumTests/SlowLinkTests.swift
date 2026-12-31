@@ -4,7 +4,7 @@ import Testing
 
 /// Event streams the test writes to, with the request that opened each. None ends on its own.
 @MainActor
-private final class RecordedStreams {
+final class RecordedStreams {
     private(set) var requests: [(procedure: String, body: JSONValue)] = []
     private var streams: [AsyncThrowingStream<Data, Error>.Continuation] = []
     private(set) var closed = 0

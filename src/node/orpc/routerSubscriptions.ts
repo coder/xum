@@ -30,6 +30,7 @@ import { WorkspaceChatMessageSchema } from "@/common/orpc/schemas";
 import type { ORPCContext } from "./context";
 import { getRpcPath } from "./inFlightProcedures";
 import { wantsChatEvent, withChatDetail } from "./chatEventDetail";
+import { recentReplay } from "./chatRecentSteps";
 import { subscriptionIterable, type SubscriptionStreamOptions } from "./streamBridge";
 import { createReplayBufferedStreamMessageRelay } from "@/node/services/replayBufferedStreamMessageRelay";
 import { maybeRecordWorkspaceChat } from "@/node/services/sessionTapes/sessionTapeRecorder";
@@ -553,22 +554,25 @@ export function subscribeWorkspaceChat(
 const WAITS_CONCURRENCY = 4;
 
 type ChatWaitsEvent =
-  | { type: "replay"; workspaceId: string; events: OnChatEvent[] }
+  | { type: "replay"; workspaceId: string; events: OnChatEvent[]; recentSteps?: true }
   | { type: "heartbeat" };
 
 /** `workspace.readWaits`: see its schema. */
 export function subscribeChatWaits(
   context: ORPCContext,
-  workspaceIds: readonly string[],
+  input: { workspaceIds: readonly string[]; recentSteps?: boolean },
   signal?: AbortSignal
 ): AsyncGenerator<ChatWaitsEvent> {
+  const isRecent = input.recentSteps === true;
+  const detail = isRecent ? "trimmed" : "waits";
   const read = async (workspaceId: string): Promise<OnChatEvent[]> => {
     const events: OnChatEvent[] = [];
     const session = context.workspaceService.getOrCreateSession(workspaceId);
-    await session.replayHistory(({ message }) => {
-      if (wantsChatEvent(message, "waits")) events.push(withChatDetail(message, "waits"));
+    await session.replayHistory(({ message, wireMessage }) => {
+      const event = wireMessage ?? message;
+      if (wantsChatEvent(event, detail)) events.push(withChatDetail(event, detail));
     });
-    return events;
+    return isRecent ? recentReplay(events) : events;
   };
   return runtimeSubscription<ChatWaitsEvent>(context, {
     signal,
@@ -578,12 +582,16 @@ export function subscribeChatWaits(
     initialize: async (emit) => {
       // A client's list can be older than the config: a session must not be made for a chat that
       // is gone.
-      const pending = [...new Set(workspaceIds)].filter((id) => context.config.findWorkspace(id));
+      const pending = [...new Set(input.workspaceIds)].filter((id) =>
+        context.config.findWorkspace(id)
+      );
       const work = async () => {
         for (let id = pending.shift(); id !== undefined; id = pending.shift()) {
           if (signal?.aborted) return;
           try {
-            emit.push({ type: "replay", workspaceId: id, events: await read(id) });
+            const events = await read(id);
+            const flags = isRecent ? { recentSteps: true as const } : {};
+            emit.push({ type: "replay", workspaceId: id, events, ...flags });
           } catch (error) {
             // The client counts a chat without an answer as not read, and asks again later.
             log.warn("readWaits: could not replay a chat", {

@@ -934,6 +934,7 @@ struct ChatView: View {
         let runningTool = streaming?.tools.last(where: { $0.state == .running })
         var a = ChatActivity()
         a.turnActive = store.isStreaming || store.autoCompacting
+        a.catchingUp = store.isCatchingUp && store.hasLoaded
         a.reconnecting = store.reconnectAttempt > 0
         a.interrupting = store.interrupting
         a.compacting = store.autoCompacting || streaming?.compaction != nil

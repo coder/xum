@@ -395,6 +395,7 @@ struct APIClient: RPCClient, Sendable {
                             throw APIError.unauthorized
                         }
                         guard (200..<300).contains(code) else { throw APIError.http(code, "") }
+                        progress?()
                         await opened?()
                     }
                     if let open {

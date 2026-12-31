@@ -82,6 +82,35 @@ struct ChatStreamWatchdogTests {
         }
     }
 
+    /// No answer at all, not even that the request was taken: the reader is waiting, so the
+    /// retry comes sooner, and each attempt gets longer in case the link is only slow.
+    @Test func aRequestWithoutAnAnswerIsMadeAgainSooner() async {
+        var asked = 0
+        let transport = HTTPTransport(stream: { _ in
+            await MainActor.run { asked += 1 }
+            try await Task.sleep(for: .seconds(60))
+            throw URLError(.timedOut)
+        }, send: { _ in throw URLError(.notConnectedToInternet) })
+        let clock = ManualClock()
+        let s = ChatStore(workspaceId: "ws", client: APIClient(baseURL: URL(string: "http://127.0.0.1:1")!, credential: .token("t"), transport: transport),
+                          call: { _, _ in .null }, clock: clock.clock)
+        s.start()
+        await until { asked == 1 }
+        await pass(4, clock, every: 1)
+        #expect(s.reconnectAttempt == 0)
+        await pass(1, clock, every: 1)
+        await until { s.reconnectAttempt == 1 }
+        #expect(s.reconnectAttempt == 1)
+        await pass(1, clock, every: 1)
+        await until { asked == 2 }
+        await pass(9, clock, every: 1)
+        #expect(s.reconnectAttempt == 1)
+        await pass(1, clock, every: 1)
+        await until { s.reconnectAttempt == 2 }
+        #expect(s.reconnectAttempt == 2)
+        s.stop()
+    }
+
     /// Opened while the network was down: the request hangs, also once the network is back.
     @Test func aFirstAttemptThatNeverAnswersIsMadeAgain() async {
         let streams = ChatStreams()

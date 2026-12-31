@@ -177,7 +177,8 @@ function recentBridgeCalls(events: readonly OnChatEvent[]): OnChatEvent[] {
   return events.filter((event) => event.type !== "bridge-call" || kept.has(event));
 }
 
-function recentReplay(events: readonly OnChatEvent[]): OnChatEvent[] {
+/** A whole replay, up to its `caught-up`, with its newest steps only. */
+export function recentReplay(events: readonly OnChatEvent[]): OnChatEvent[] {
   const start = events.findLast((event): event is StreamStart => event.type === "stream-start");
   // The running turn is the newest: it takes from the budget first.
   const turn = start && recentStream(events, start, RECENT_STEPS_CHARS);
