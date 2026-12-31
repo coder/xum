@@ -858,6 +858,7 @@ final class AppModel {
     @ObservationIgnored private var recentSteps: RecentSteps?
 
     func chatStore(_ workspaceId: String) -> ChatStore? {
+        recentSteps?.standAside()
         chatOrder.removeAll { $0 == workspaceId }
         chatOrder.append(workspaceId)
         evictChats(over: Self.keptChatLimit)

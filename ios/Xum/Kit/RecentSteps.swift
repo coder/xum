@@ -14,7 +14,6 @@ final class RecentSteps {
     private static let savedLimit = 40
     /// A chat whose text alone is this large is not worth the wait to parse it as it opens.
     private static let maxBytes = 1 << 20
-    private static let timeout: Duration = .seconds(20)
 
     private let client: APIClient
     private let directory: URL
@@ -22,8 +21,12 @@ final class RecentSteps {
     private let isBusy: () -> Bool
     private var wanted: [(id: String, recency: Double)] = []
     private var task: Task<Void, Never>?
-    /// Chats that changed without new activity: a running turn that stopped to ask.
-    private var outdated: Set<String> = []
+    /// Chats that changed without new activity (a running turn that stopped to ask), each with the
+    /// count of its last change. A mark stays until a replay asked for after it is saved.
+    private var outdated: [String: Int] = [:]
+    private var changes = 0
+    private var current: WatchedStream?
+    private var stoodAside = false
     /// False once this server answered without `recentSteps`: it is older than that.
     private var isSupported = true
 
@@ -56,12 +59,25 @@ final class RecentSteps {
         return Saved(events: events, savedAt: savedAt)
     }
 
-    func remove(_ id: String) { try? FileManager.default.removeItem(at: file(id)) }
+    /// The chat is gone: a reply still on its way must not bring its file back.
+    func remove(_ id: String) {
+        wanted.removeAll { $0.id == id }
+        outdated[id] = nil
+        try? FileManager.default.removeItem(at: file(id))
+    }
 
     func stop() {
         wanted = []
         task?.cancel()
         task = nil
+        current?.end()
+    }
+
+    /// A chat is being opened: the rest is asked for once that has loaded.
+    func standAside() {
+        guard let current else { return }
+        stoodAside = true
+        current.end()
     }
 
     /// Fetches those of `chats` (most likely first) that changed since they were saved, in place
@@ -71,39 +87,45 @@ final class RecentSteps {
         wanted = chats.prefix(Self.aheadLimit).filter { !isCurrent($0.id, $0.recency) }
         guard task == nil, !wanted.isEmpty else { return }
         task = Task { [weak self] in
-            // One at a time, so a chat that is opened meanwhile waits for one at most.
-            while let self, !Task.isCancelled, let next = wanted.first {
-                if isBusy() {
+            while let self, !Task.isCancelled, !wanted.isEmpty {
+                if stoodAside || isBusy() {
+                    stoodAside = false
                     try? await Task.sleep(for: .milliseconds(300))
                     continue
                 }
-                wanted.removeFirst()
-                outdated.remove(next.id)
                 // Unreachable: the next change or reconnect asks again.
-                guard await fetch(next.id, next.recency) else { break }
+                guard await fetchWanted() else { break }
             }
             if !Task.isCancelled { self?.task = nil }
         }
     }
 
-    func outdate(_ id: String) { outdated.insert(id) }
+    func outdate(_ id: String) {
+        changes += 1
+        outdated[id] = changes
+    }
 
     /// The file's date is the activity it was saved at.
     private func isCurrent(_ id: String, _ recency: Double) -> Bool {
-        guard !outdated.contains(id), let date = try? file(id).resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate else { return false }
+        guard outdated[id] == nil, let date = try? file(id).resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate else { return false }
         return abs(date.timeIntervalSince1970 * 1000 - recency) < 1
     }
 
-    private func fetch(_ id: String, _ recency: Double) async -> Bool {
+    /// Asks for all wanted chats at once and saves each as it arrives. False when the server
+    /// cannot be reached or is too old.
+    private func fetchWanted() async -> Bool {
+        let asked = Dictionary(wanted.map { ($0.id, $0.recency) }, uniquingKeysWith: { first, _ in first })
+        let marks = outdated
         let stream = WatchedStream(clock: .live)
-        let events = stream.attach(client.subscribe("workspace/readWaits", ["workspaceIds": [.string(id)], "recentSteps": true], progress: stream.progress))
-        let limit = Task {
-            try? await Task.sleep(for: Self.timeout)
-            if !Task.isCancelled { stream.end() }
-        }
+        current = stream
+        let events = stream.attach(client.subscribe("workspace/readWaits", [
+            "workspaceIds": .array(wanted.map { .string($0.id) }), "recentSteps": true,
+        ], progress: stream.progress))
+        let watchdog = StreamClock.live.watchdog { stream.endIfSilent(expectingHeartbeats: true) }
         defer {
-            limit.cancel()
+            watchdog.cancel()
             stream.end()
+            current = nil
         }
         do {
             for try await ev in events where ev["type"]?.string == "replay" {
@@ -111,17 +133,25 @@ final class RecentSteps {
                     isSupported = false
                     return false
                 }
-                guard !Task.isCancelled else { return false }
-                save(id, ev["events"]?.array ?? [], recency)
-                return true
+                // Not wanted any more: removed, or the server changed.
+                guard !Task.isCancelled, let id = ev["workspaceId"]?.string, let recency = asked[id], wanted.contains(where: { $0.id == id }) else { continue }
+                let isSaved = save(id, ev["events"]?.array ?? [], recency)
+                // It can have changed again since it was asked for.
+                guard outdated[id] == marks[id] else { continue }
+                if isSaved { outdated[id] = nil }
+                wanted.removeAll { $0.id == id && $0.recency == recency }
             }
-            // The chat is gone from the server.
-            return !Task.isCancelled && stream.hasReceived
         } catch { return false }
+        if stoodAside { return true }
+        // The server is done: what it left out it cannot read now.
+        wanted.removeAll { asked[$0.id] == $0.recency && outdated[$0.id] == marks[$0.id] }
+        return !Task.isCancelled && stream.hasEvent
     }
 
-    private func save(_ id: String, _ events: [JSONValue], _ recency: Double) {
-        guard events.last?["historyReplayStatus"]?.string == "complete", let data = try? JSONEncoder().encode(events), data.count <= Self.maxBytes else { return }
+    private func save(_ id: String, _ events: [JSONValue], _ recency: Double) -> Bool {
+        guard events.last?["historyReplayStatus"]?.string == "complete", var data = try? JSONEncoder().encode(events) else { return false }
+        // Saved as nothing to show, so it is not downloaded again until it changes.
+        if data.count > Self.maxBytes { data = Data("[]".utf8) }
         let files = FileManager.default
         var url = file(id)
         do {
@@ -135,8 +165,9 @@ final class RecentSteps {
             values = URLResourceValues()
             values.creationDate = Date()
             try url.setResourceValues(values)
-        } catch { return }
+        } catch { return false }
         prune()
+        return true
     }
 
     private func prune() {

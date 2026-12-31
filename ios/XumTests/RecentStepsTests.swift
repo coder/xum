@@ -32,38 +32,109 @@ struct RecentStepsTests {
         RecentSteps(client: streams.client, serverID: "s1", root: root, isBusy: busy)
     }
 
-    private func asked(_ streams: RecordedStreams) -> [String?] {
-        streams.bodies("workspace/readWaits").map { $0["workspaceIds"]?[0]?.string }
+    private func asked(_ streams: RecordedStreams) -> [[String]] {
+        streams.bodies("workspace/readWaits").map { ($0["workspaceIds"]?.array ?? []).compactMap(\.string) }
     }
 
-    @Test func fetchesInOrderAndOnlyWhatChanged() async {
+    @Test func asksOnceForAllThatChangedMostLikelyFirst() async {
         let streams = RecordedStreams()
         let steps = ahead(streams)
         steps.fetchAhead([("w1", 1000), ("w2", 2000)])
         await eventually { streams.opened == 1 }
         streams.send(answer("w1", [row("a", "assistant", "one", seq: 0)]))
-        await eventually { streams.opened == 2 }
+        // Each is there as it arrives, not when all have.
+        await eventually { steps.saved("w1") != nil }
         streams.send(answer("w2", [row("b", "assistant", "two", seq: 0)]))
         await eventually { steps.saved("w2") != nil }
-        #expect(asked(streams) == ["w1", "w2"])
+        streams.drop()
+        #expect(asked(streams) == [["w1", "w2"]])
 
         // A later launch reads the same files; only the chat with new activity is asked for.
         let next = ahead(streams)
         next.fetchAhead([("w1", 1000), ("w2", 2500)])
-        await eventually { streams.opened == 3 }
-        #expect(asked(streams).last == "w2")
+        await eventually { streams.opened == 2 }
+        #expect(asked(streams).last == ["w2"])
         streams.send(answer("w2", [row("b", "assistant", "newer", seq: 0)]))
         await eventually { next.saved("w2")?.events.first?["parts"]?[0]?["text"]?.string == "newer" }
         #expect(abs(next.saved("w2")?.savedAt.timeIntervalSinceNow ?? 99) < 10)
 
-        // A running turn that stops to ask has no new activity.
-        next.outdate("w1")
-        next.fetchAhead([("w1", 1000)])
-        await eventually { streams.opened == 4 }
-        #expect(asked(streams).last == "w1")
-
         RecentSteps.removeAll(serverID: "s1", root: root)
         #expect(next.saved("w2") == nil)
+    }
+
+    /// A running turn that stops to ask has no new activity: until its question is saved, the old
+    /// file must not pass for current, also after a failed try.
+    @Test func aChatStaysOutdatedUntilItIsSaved() async {
+        let streams = RecordedStreams()
+        let steps = ahead(streams)
+        steps.fetchAhead([("w1", 1000)])
+        await eventually { streams.opened == 1 }
+        streams.send(answer("w1", [row("a", "assistant", "working", seq: 0)]))
+        streams.drop()
+        await eventually { steps.saved("w1") != nil }
+        try? await Task.sleep(for: .milliseconds(50))
+
+        steps.outdate("w1")
+        steps.fetchAhead([("w1", 1000)])
+        await eventually { streams.opened == 2 }
+        streams.fail()
+        try? await Task.sleep(for: .milliseconds(50))
+        steps.fetchAhead([("w1", 1000)])
+        await eventually { streams.opened == 3 }
+        streams.send(answer("w1", [row("a", "assistant", "asking", seq: 0, [question])]))
+        streams.drop()
+        await eventually { steps.saved("w1")?.events.first?["parts"]?[0]?["text"]?.string == "asking" }
+        try? await Task.sleep(for: .milliseconds(50))
+        steps.fetchAhead([("w1", 1000)])
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(streams.opened == 3)
+    }
+
+    /// It is not worth the wait to parse it as the chat opens, nor a download at every change elsewhere.
+    @Test func aHugeChatIsNeitherShownNorFetchedAgain() async {
+        let streams = RecordedStreams()
+        let steps = ahead(streams)
+        steps.fetchAhead([("w1", 1000)])
+        await eventually { streams.opened == 1 }
+        streams.send(answer("w1", [row("a", "user", String(repeating: "x", count: 1 << 20), seq: 0)]))
+        streams.drop()
+        await eventually { steps.saved("w1") != nil }
+        try? await Task.sleep(for: .milliseconds(50))
+        steps.fetchAhead([("w1", 1000)])
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(streams.opened == 1)
+        let s = chat(streams)
+        if let saved = steps.saved("w1") { s.open(on: saved) }
+        #expect(!s.hasLoaded)
+    }
+
+    @Test func aRemovedChatIsNotSavedByALateReply() async {
+        let streams = RecordedStreams()
+        let steps = ahead(streams)
+        steps.fetchAhead([("w1", 1000), ("w2", 2000)])
+        await eventually { streams.opened == 1 }
+        steps.remove("w1")
+        streams.send(answer("w1", [row("a", "assistant", "gone", seq: 0)]), answer("w2", [row("b", "assistant", "two", seq: 0)]))
+        await eventually { steps.saved("w2") != nil }
+        #expect(steps.saved("w1") == nil)
+    }
+
+    @Test func openingAChatInterruptsTheRestUntilItHasLoaded() async {
+        let streams = RecordedStreams()
+        var busy = false
+        let steps = ahead(streams) { busy }
+        steps.fetchAhead([("w1", 1000), ("w2", 2000)])
+        await eventually { streams.opened == 1 }
+        streams.send(answer("w1", [row("a", "assistant", "one", seq: 0)]))
+        await eventually { steps.saved("w1") != nil }
+        busy = true
+        steps.standAside()
+        await eventually { streams.closed == 1 }
+        try? await Task.sleep(for: .milliseconds(500))
+        #expect(streams.opened == 1)
+        busy = false
+        await eventually { streams.opened == 2 }
+        #expect(asked(streams).last == ["w2"])
     }
 
     /// The turn runs on while it waits for an answer, so no activity says the chat has changed.
@@ -86,18 +157,6 @@ struct RecentStepsTests {
         await eventually { told.count == 2 }
         #expect(told == ["asked w1", "likely w1"])
         list.stop()
-    }
-
-    @Test func anOpenChatThatIsLoadingGoesFirst() async {
-        let streams = RecordedStreams()
-        var busy = true
-        ahead(streams) { busy }.fetchAhead([("w1", 1000)])
-        let steps = ahead(streams) { busy }
-        steps.fetchAhead([("w1", 1000)])
-        try? await Task.sleep(for: .milliseconds(100))
-        #expect(streams.opened == 0)
-        busy = false
-        await eventually { streams.opened >= 1 }
     }
 
     /// It drops the flag and answers with replays cut down to what a chat waits for.
