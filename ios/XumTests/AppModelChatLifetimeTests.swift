@@ -129,7 +129,7 @@ struct AppModelChatLifetimeTests {
         backend.setDown(true)
         first.draft.setText("typed")
         await first.draft.flush()
-        for id in ["w2", "w3", "w4"] { _ = m.chatStore(id) }
+        for n in 0..<AppModel.keptChatLimit { _ = m.chatStore("other\(n)") }
         backend.setDown(false)
         let next = try await openLoaded(m, "w1")
         #expect(next !== first)
@@ -144,7 +144,7 @@ struct AppModelChatLifetimeTests {
         let image = DraftAttachment(kind: .pendingFile(dataBase64: "aGk=", sizeBytes: 2), mediaType: "image/png", filename: "a.png")
         first.draft.addAttachments([image])
         await first.draft.flush()
-        for id in ["w2", "w3", "w4"] { _ = m.chatStore(id) }
+        for n in 0..<AppModel.keptChatLimit { _ = m.chatStore("other\(n)") }
         backend.setDown(false)
         let next = try await openLoaded(m, "w1")
         #expect(next !== first)

@@ -554,6 +554,7 @@ final class WorkspaceListStore {
             // App.tsx: a turn that completes while its chat is visible counts as read.
             if isOnScreen(id) { markRead(id) }
             await scan(id, live: true, compaction: before?.isCompaction == true)
+            offerLikely()
         }
     }
 
@@ -581,6 +582,7 @@ final class WorkspaceListStore {
         for (id, a) in act where a.streaming { startWatch(id, live: false) }
         // What changed while disconnected is a snapshot: it is not alerted.
         await scanAll(finished.compactMap(workspace))
+        if scanComplete { offerLikely() }
         return true
     }
 
@@ -636,6 +638,21 @@ final class WorkspaceListStore {
         await scanAll(ordered) { self.scanPending = max(0, self.scanPending - 1) }
         scanPending = 0
         scanComplete = true
+        offerLikely()
+    }
+
+    /// Told the chats most likely to be opened next, whenever that or their activity changes:
+    /// those that wait for the user, then the most recent.
+    @ObservationIgnored var onLikely: (([(id: String, recency: Double)]) -> Void)?
+
+    /// Told each chat whose running turn stopped for the user, which no activity event says.
+    @ObservationIgnored var onAsked: (String) -> Void = { _ in }
+
+    private func offerLikely() {
+        guard let onLikely else { return }
+        let waiting = { (w: Workspace) in self.attention[w.id]?.isWaiting == true }
+        let recent = visibleWorkspaces.filter { activity[$0.id]?.recency != nil }.sorted { recencyKey($0.id) > recencyKey($1.id) }
+        onLikely((recent.filter(waiting) + recent.filter { !waiting($0) }).map { ($0.id, recencyKey($0.id)) })
     }
 
     @ObservationIgnored private var scanning: Set<String> = []
@@ -842,6 +859,10 @@ final class WorkspaceListStore {
                 let now = WorkspaceObservation(attention: waiting)
                 guard now != last, workspaceIds.contains(id) else { continue }
                 if waiting != nil || attention[id]?.isWaiting == true { setAttention(id, waiting) }
+                if waiting != nil {
+                    onAsked(id)
+                    offerLikely()
+                }
                 if live || last != nil { alert(id, now, turnEnded: false) } else { tracker.snapshot(id, waiting) }
                 last = now
             }

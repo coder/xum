@@ -575,6 +575,8 @@ final class AppModel {
 
     func connectCurrent() {
         list?.stop()
+        recentSteps?.stop()
+        recentSteps = nil
         configTasks.forEach { $0.cancel() }
         configTasks.removeAll()
         modelsTask?.cancel()
@@ -609,8 +611,18 @@ final class AppModel {
         // An open chat whose workspace is gone would keep offering sends the server refuses.
         l.onRemoved = { [weak self] id in
             self?.composerChoices.picks[id] = nil
+            self?.recentSteps?.remove(id)
             self?.path.removeAll { $0 == id }
             if self?.selectedWorkspaceId == id { self?.selectedWorkspaceId = nil }
+        }
+        if let serverId, !inDemo {
+            let ahead = RecentSteps(client: c, serverID: serverId, isBusy: { [weak self] in
+                guard let self, let id = visibleChatId, let chat = chatStores[id] else { return false }
+                return !chat.caughtUp && !chat.replayFailed
+            })
+            l.onLikely = { ahead.fetchAhead($0) }
+            l.onAsked = { ahead.outdate($0) }
+            recentSteps = ahead
         }
         list = l
         l.start()
@@ -827,22 +839,37 @@ final class AppModel {
         sheet = .analytics
     }
 
-    /// Live chats, most recent last. Each holds an SSE stream and a transcript, so only the
-    /// last few stay open; an evicted one replays again when it is reopened.
+    /// Visited chats, most recent last. Each keeps its transcript, so going back to one shows it
+    /// at once (only a chat on screen has a stream); an evicted one opens on its saved steps.
     private var chatOrder: [String] = []
-    private static let liveChatLimit = 3
+    static let keptChatLimit = 10
+    private static let keptChatLimitLowMemory = 2
 
-    func chatStore(_ workspaceId: String) -> ChatStore? {
-        chatOrder.removeAll { $0 == workspaceId }
-        chatOrder.append(workspaceId)
-        while chatOrder.count > Self.liveChatLimit {
+    private func evictChats(over limit: Int) {
+        while chatOrder.count > limit {
             let old = chatOrder.removeFirst()
             if let s = chatStores.removeValue(forKey: old) { close(s, of: old) }
         }
-        if let s = chatStores[workspaceId] { return s }
+    }
+
+    func memoryRunsLow() { evictChats(over: Self.keptChatLimitLowMemory) }
+
+    /// The steps fetched ahead for the current server's chats.
+    @ObservationIgnored private var recentSteps: RecentSteps?
+
+    func chatStore(_ workspaceId: String) -> ChatStore? {
+        recentSteps?.standAside()
+        chatOrder.removeAll { $0 == workspaceId }
+        chatOrder.append(workspaceId)
+        evictChats(over: Self.keptChatLimit)
+        if let s = chatStores[workspaceId] {
+            if let saved = recentSteps?.saved(workspaceId) { s.open(on: saved) }
+            return s
+        }
         guard let c = servers.currentClient else { return nil }
         let s = ChatStore(workspaceId: workspaceId, client: c)
         chatStores[workspaceId] = s
+        if let saved = recentSteps?.saved(workspaceId) { s.open(on: saved) }
         if let u = unsavedDrafts[workspaceId], u.serverID == servers.currentID {
             unsavedDrafts[workspaceId] = nil
             s.draft.carryOver(u.draft)

@@ -2462,9 +2462,7 @@ export const router = (authToken?: string) => {
       readWaits: tSelfValidatedOutput
         .input(schemas.workspace.readWaits.input)
         .output(schemas.workspace.readWaits.output)
-        .handler(({ context, input, signal }) =>
-          subscribeChatWaits(context, input.workspaceIds, signal)
-        ),
+        .handler(({ context, input, signal }) => subscribeChatWaits(context, input, signal)),
       onMetadata: t
         .input(schemas.workspace.onMetadata.input)
         .output(schemas.workspace.onMetadata.output)

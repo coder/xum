@@ -365,6 +365,7 @@ final class ServerStore {
     func clearCredential(_ id: String) {
         guard let i = servers.firstIndex(where: { $0.id == id }) else { return }
         secrets.delete(id)
+        RecentSteps.removeAll(serverID: id)
         servers[i].credentialHint = nil
         servers[i].sessionCreatedAt = nil
         if servers[i].credentialKind == .githubSession { servers[i].credentialKind = .token }
@@ -430,6 +431,7 @@ final class ServerStore {
 
     func forget(_ id: String) {
         if server(id)?.isDemo != true { secrets.delete(id) }
+        RecentSteps.removeAll(serverID: id)
         servers.removeAll { $0.id == id }
         status[id] = nil
         activeURL[id] = nil

@@ -281,4 +281,22 @@ describe("chat event detail", () => {
       { toolName: "ask_user_question", input: question },
     ]);
   });
+
+  test("readWaits with recentSteps answers what onChat opens a chat on", async () => {
+    const client = await createClient();
+    const opened = await replay(
+      await client.workspace.onChat({ workspaceId, detail: "trimmed", recentSteps: true })
+    );
+    const replays = [];
+    for await (const event of await client.workspace.readWaits({
+      workspaceIds: [workspaceId],
+      recentSteps: true,
+    })) {
+      if (event.type === "replay") replays.push(event);
+    }
+    expect(replays).toHaveLength(1);
+    expect(replays[0]).toMatchObject({ workspaceId, recentSteps: true });
+    expect(rowsOf(replays[0].events)).toEqual(rowsOf(opened));
+    expect(replays[0].events.at(-1)?.type).toBe("caught-up");
+  });
 });

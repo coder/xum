@@ -41,6 +41,7 @@ struct RootView: View {
         .onChange(of: scenePhase, initial: true) { _, phase in
             if phase == .active { model.appBecameActive() }
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in model.memoryRunsLow() }
     }
 
     /// Closing a server sheet drops the screens pushed in it (`AppModel.sheet`), so it opens on

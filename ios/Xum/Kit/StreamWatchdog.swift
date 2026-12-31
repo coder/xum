@@ -57,6 +57,10 @@ struct StreamClock {
 enum StreamWatchdog {
     static let timeout: TimeInterval = 15
     static let checkInterval: Duration = .seconds(5)
+
+    /// How long a request may go without any answer. Longer each time: a very slow link needs
+    /// seconds to set a connection up.
+    static func openTimeout(attempt: Int) -> Duration { .seconds(min(5 * (attempt + 1), 15)) }
 }
 
 /// One subscription attempt after another, each read through a relay this can end: a connection
@@ -100,8 +104,10 @@ final class WatchedStream {
     /// The attempt is over: nothing to end until the next `attach`.
     func detach() { current = nil }
 
-    /// The current attempt got something from the server.
+    /// The server answered the current attempt, maybe with no event yet.
     var hasReceived: Bool { liveness.seen.received }
+    /// The current attempt carried an event.
+    var hasEvent: Bool { liveness.seen.event }
 
     /// This server sends heartbeats: only then does silence mean anything.
     var hasHeartbeats: Bool { liveness.seen.heartbeats }
@@ -112,6 +118,12 @@ final class WatchedStream {
     func endIfSilent(expectingHeartbeats: Bool = false) -> Bool {
         let seen = liveness.seen
         guard seen.heartbeats || expectingHeartbeats, clock.now().timeIntervalSince(seen.last) >= StreamWatchdog.timeout else { return false }
+        return leave()
+    }
+
+    /// Ends the attempt and the connections it was made on; false when none is running.
+    @discardableResult
+    func leave() -> Bool {
         APIClient.leaveConnections(of: generation)
         return end()
     }
@@ -130,12 +142,13 @@ final class WatchedStream {
 /// it: that loop can be busy for longer than the timeout (the workspace list awaits the chat
 /// replay of each finished turn) while healthy heartbeats wait in the relay.
 nonisolated private final class Liveness: Sendable {
-    private let state = Mutex((last: Date.distantPast, heartbeats: false, received: false))
+    private let state = Mutex((last: Date.distantPast, heartbeats: false, received: false, event: false))
 
     func begin(at date: Date) {
         state.withLock {
             $0.last = date
             $0.received = false
+            $0.event = false
         }
     }
 
@@ -147,9 +160,10 @@ nonisolated private final class Liveness: Sendable {
         state.withLock {
             $0.last = date
             $0.received = true
+            if ev != nil { $0.event = true }
             if beat { $0.heartbeats = true }
         }
     }
 
-    var seen: (last: Date, heartbeats: Bool, received: Bool) { state.withLock { $0 } }
+    var seen: (last: Date, heartbeats: Bool, received: Bool, event: Bool) { state.withLock { $0 } }
 }

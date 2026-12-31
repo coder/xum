@@ -453,6 +453,28 @@ class ChatReplay {
         streamingMessageId = nil
     }
 
+    /// Shows a saved replay until the server's own has caught up. False when it holds nothing.
+    fileprivate func holdSaved(_ events: [JSONValue]) -> Bool {
+        let saved = ChatReplay(forDisplay: true)
+        for ev in events { saved.applyEvent(ev) }
+        guard saved.caughtUp, !saved.rows.isEmpty else { return false }
+        let current = messages
+        let held = saved.rows.map { row in
+            var row = row
+            if row.earlier != nil, let before = current.last(where: { $0.id == row.id }) { row.keepEarlier(of: before) }
+            // Whether it still runs is not known yet.
+            row.isStreaming = false
+            return row
+        }
+        bridgedCalls.merge(saved.bridgedCalls) { _, new in new }
+        heldAnsweredQuestionIds = saved.answeredQuestionIds.union(sentAnswers)
+        heldTranscript = held
+        // What acts on the rows waits for the server's own.
+        caughtUp = false
+        structureVersion &+= 1
+        return true
+    }
+
     func applyEvent(_ ev: JSONValue) {
         let type = ev["type"]?.string
         if type == nil || type == "message", ev["role"] != nil {
@@ -1049,7 +1071,29 @@ final class ChatStore: ChatReplay {
         if viewers == 0 { stop() }
     }
 
+    /// When the transcript was last live.
+    @ObservationIgnored private var leftAt: Date?
+
+    /// Opens on the steps that were fetched ahead, when they are newer than what this store shows.
+    func open(on saved: RecentSteps.Saved) {
+        guard task == nil, leftAt.map({ $0 < saved.savedAt }) ?? true else { return }
+        prepareResume()
+        _ = holdSaved(saved.events)
+    }
+
+    /// What is shown is from before the connection, and the server has been silent for a while.
+    private(set) var isCatchingUp = false
+    static let catchUpNotice: Duration = .seconds(1)
+
+    private func noticeCatchingUp() async {
+        let before = catchUps
+        await clock.sleep(Self.catchUpNotice)
+        if !Task.isCancelled, catchUps == before, !replayFailed { isCatchingUp = true }
+    }
+
     func stop() {
+        if caughtUp, task != nil { leftAt = Date() }
+        isCatchingUp = false
         task?.cancel()
         task = nil
         flushDeltas()
@@ -1066,9 +1110,18 @@ final class ChatStore: ChatReplay {
 
     private func run() async {
         let watchdog = clock.watchdog { [weak self] in self?.checkStream() }
-        defer { watchdog.cancel() }
+        let notice = Task { [weak self] in _ = await self?.noticeCatchingUp() }
+        defer {
+            watchdog.cancel()
+            notice.cancel()
+        }
         while !Task.isCancelled {
             var fresh = true
+            let opening = Task { [weak self, clock, attempt = reconnectAttempt] in
+                await clock.sleep(StreamWatchdog.openTimeout(attempt: attempt))
+                if !Task.isCancelled { self?.checkOpened() }
+            }
+            defer { opening.cancel() }
             do {
                 for try await ev in stream.attach(client.subscribe("workspace/onChat", replayRequest(), progress: stream.progress)) {
                     // Reset on the first event, not before subscribing: while the server is away
@@ -1082,6 +1135,7 @@ final class ChatStore: ChatReplay {
                     if reconnectAttempt != 0 { reconnectAttempt = 0 }
                     if nextAttemptAt != nil { nextAttemptAt = nil }
                     receive(ev)
+                    if isCatchingUp, caughtUp || replayFailed { isCatchingUp = false }
                     if replayFailed { break }
                 }
                 if replayFailed {
@@ -1121,15 +1175,18 @@ final class ChatStore: ChatReplay {
     }
     @ObservationIgnored private var resume: Resume?
 
-    private func replayRequest() -> JSONValue {
-        if caughtUp {
-            resume = historyCursor.flatMap { cursor in
-                guard let anchor = cursor["historySequence"]?.int else { return nil }
-                var older = evidence
-                older.keep(below: anchor)
-                return Resume(cursor: cursor, rows: rows.filter { ($0.historySequence ?? anchor) < anchor }, evidence: older, hasOlder: hasOlder)
-            }
+    private func prepareResume() {
+        guard caughtUp else { return }
+        resume = historyCursor.flatMap { cursor in
+            guard let anchor = cursor["historySequence"]?.int else { return nil }
+            var older = evidence
+            older.keep(below: anchor)
+            return Resume(cursor: cursor, rows: rows.filter { ($0.historySequence ?? anchor) < anchor }, evidence: older, hasOlder: hasOlder)
         }
+    }
+
+    private func replayRequest() -> JSONValue {
+        prepareResume()
         // Servers without `batchReplay`, `detail` and `recentSteps` ignore them.
         return ["workspaceId": .string(workspaceId), "batchReplay": true, "detail": "trimmed", "recentSteps": true,
                 "mode": resume.map { ["type": "since", "cursor": ["history": $0.cursor]] } ?? ["type": "full"]]
@@ -1153,10 +1210,17 @@ final class ChatStore: ChatReplay {
     /// so the run reconnects and replays what it missed. Runs every `StreamWatchdog.checkInterval`
     /// and when the app returns to the foreground, where the wait would otherwise still be ahead.
     ///
-    /// An attempt that never received a byte is dead whatever the server supports: the first one
+    /// An attempt that never carried an event is dead whatever the server supports: the first one
     /// made on a path that was down waited forever, also after the network was back.
     func checkStream() {
-        stream.endIfSilent(expectingHeartbeats: !stream.hasReceived)
+        stream.endIfSilent(expectingHeartbeats: !stream.hasEvent)
+    }
+
+    /// The server answers a request at once, before it has read the chat. Nothing yet: the
+    /// connection is dead, and the reader is waiting.
+    private func checkOpened() {
+        guard !stream.hasReceived else { return }
+        stream.leave()
     }
 
     /// The connection dock's Try Now: ends the wait before the next attempt.

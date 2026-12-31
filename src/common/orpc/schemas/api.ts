@@ -2685,13 +2685,19 @@ export const workspace = {
    * it only reads: it schedules no startup recovery. Ends after the last chat.
    */
   readWaits: {
-    input: z.object({ workspaceIds: z.array(z.string().min(1)).max(1000) }),
+    input: z.object({
+      workspaceIds: z.array(z.string().min(1)).max(1000),
+      // The replays that onChat sends at `trimmed` detail with `recentSteps` instead, for a client
+      // that keeps them to open a chat on. An answer that is one says so: older servers send waits.
+      recentSteps: z.boolean().optional(),
+    }),
     output: eventIterator(
       z.union([
         z.object({
           type: z.literal("replay"),
           workspaceId: z.string(),
           events: z.array(OnChatEventSchema),
+          recentSteps: z.literal(true).optional(),
         }),
         HeartbeatEventSchema,
       ])
