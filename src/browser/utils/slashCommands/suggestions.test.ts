@@ -53,7 +53,7 @@ describe("getSlashCommandSuggestions", () => {
 
   it("finds subcommands by name or by a description word", () => {
     const byName = getSlashCommandSuggestions("/plan op", { variant: "workspace" });
-    const byDescription = getSlashCommandSuggestions("/plan ext", { variant: "workspace" });
+    const byDescription = getSlashCommandSuggestions("/plan side", { variant: "workspace" });
 
     for (const suggestions of [byName, byDescription]) {
       expect(suggestions.map((s) => s.replacement)).toEqual(["/plan open"]);

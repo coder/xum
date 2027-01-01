@@ -119,7 +119,6 @@ nonisolated enum SlashCommands {
     /// HEARTBEAT_MIN_INTERVAL_MS and HEARTBEAT_MAX_INTERVAL_MS, in minutes.
     static let heartbeatMinutes = 5...1440
     static let unavailableNote = "Not available in the iOS app"
-    static let planOpenRefusal = "/plan open opens the plan in your computer's editor, so it is not available in the iOS app. Send /plan to view the plan here."
 
     /// matchesNameBySegmentPrefix: a case-insensitive prefix of the name or of one of its
     /// `-`/`:` segments; an empty partial matches everything.
@@ -337,9 +336,8 @@ nonisolated enum SlashCommands {
             if args.count > 1 { return unknown("model", args[1]) }
             return ModelIdentity.normalizeModelInput(token).map { .modelSet($0) } ?? .invalid(invalidModelFormat)
         case "plan":
-            // Like /vim, a desktop action: the web opens the plan file in the computer's editor.
-            if args.first == "open" { return .unavailable(planOpenRefusal) }
-            return args.isEmpty ? .planShow : unknown("plan", args[0])
+            // The web opens its Plan tab for `/plan open`; the phone's plan reader is that place.
+            return args.isEmpty || args[0] == "open" ? .planShow : unknown("plan", args[0])
         case "fork", "new":
             let message = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             return key == "fork" ? .fork(startMessage: message.isEmpty ? nil : message) : .new(startMessage: message.isEmpty ? nil : message)

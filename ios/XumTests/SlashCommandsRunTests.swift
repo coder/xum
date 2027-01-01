@@ -47,14 +47,10 @@ struct SlashCommandsRunTests {
         }
     }
 
-    /// /plan open edits the plan in the computer's editor, so the phone refuses it instead of
-    /// showing the plan or calling it an unknown command; plain /plan still shows it.
-    @Test func planOpenIsRefusedWhilePlanShowsThePlan() {
-        guard case .unavailable? = parse("/plan open") else {
-            Issue.record("/plan open parsed as \(String(describing: parse("/plan open")))")
-            return
-        }
+    /// `/plan open` opens the web's Plan tab; the phone shows the plan in its reader, as `/plan` does.
+    @Test func planAndPlanOpenShowThePlan() {
         #expect(parse("/plan") == .planShow)
+        #expect(parse("/plan open") == .planShow)
         #expect(parse("/plan edit") == .invalid("Unknown command: /plan edit"))
     }
 
