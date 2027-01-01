@@ -62,14 +62,7 @@ struct ServerSettingsPage<Content: View>: View {
 /// below the row that failed, and the iOS-native display for a failed action is an alert.
 extension View {
     func saveErrorAlert(_ store: ServerSettingsStore) -> some View {
-        alert("Couldn't Save Setting", isPresented: Binding(
-            get: { store.saveError != nil },
-            set: { if !$0 { store.saveError = nil } }
-        ), actions: {
-            Button("OK") { store.saveError = nil }
-        }, message: {
-            Text(store.saveError ?? "")
-        })
+        saveErrorAlertBinding(Bindable(store).saveError)
     }
 
     /// The same alert for a view whose failed write keeps its own `@State` error.

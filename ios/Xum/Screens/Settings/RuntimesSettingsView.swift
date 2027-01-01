@@ -11,7 +11,6 @@ struct RuntimesSettingsView: View {
     @State private var coderInfo: JSONValue?
     @State private var defaultDir: String?
     @State private var defaultDirFailed = false
-    @State private var actionError: String?
     /// Runtime writes not yet read back, per scope ("" is All), like the web's override cache.
     /// Every request sends the whole enablement map, so a toggle made while an earlier one saves
     /// must build on it, or it sends the old value back.
@@ -54,7 +53,6 @@ struct RuntimesSettingsView: View {
                     }
                 }
             }
-            if let actionError { Section { SettingsFooter(actionError).foregroundStyle(XumColor.destructive) } }
             defaultIsolationSection(projectPath: projectPath, effective: effective, current: effectiveDefault, disabled: rowsDisabled)
             rowsSection("Project isolation", "Where workspaces run. Local is always available.", RuntimeSettings.projectRows,
                         anchor: .projectIsolation,
@@ -94,8 +92,8 @@ struct RuntimesSettingsView: View {
             }
             SettingPicker(title: "Workspace",
                           options: RuntimeSettings.workspaceIsolations.filter { RuntimeSettings.workspaceEnabled(effective, $0) }.map { w in
-                              let reason = RuntimeSettings.unsupportedReason(.init(project: shown.project, workspace: w))
-                              return SettingOption(value: w, label: (RuntimeSettings.workspaceLabels[w] ?? w) + (reason == nil ? "" : " (not yet supported)"))
+                              let supported = RuntimeSettings.isSupported(.init(project: shown.project, workspace: w))
+                              return SettingOption(value: w, label: (RuntimeSettings.workspaceLabels[w] ?? w) + (supported ? "" : " (not yet supported)"))
                           },
                           selection: shown.workspace) { v in
                 await write(RuntimeSettings.defaultIsolationChange(.init(project: shown.project, workspace: v), projectPath: projectPath, effective: effective))
@@ -129,7 +127,7 @@ struct RuntimesSettingsView: View {
                                          value: RuntimeSettings.lastRuntimeConfig(s.preferences, projectPath)?[mode]?[option.field]?.string ?? "") { v in
                             let patch = RuntimeSettings.optionPatch(s.preferences, projectPath: projectPath, mode: mode, field: option.field,
                                                                     value: v.trimmed.isEmpty ? .null : .string(v.trimmed))
-                            await s.send(SettingsCalls.preferences(patch)) { c in c = c.mergePatched(with: ["userPreferences": patch]) }
+                            await s.send(SettingsCalls.preferences(patch), patch: ["userPreferences": patch])
                         }
                     }
                 }
@@ -159,17 +157,13 @@ struct RuntimesSettingsView: View {
             SettingPicker(title: "Coder workspace on archive",
                           detail: "Action to take on dedicated Coder workspaces when archiving a chat. Delete is permanent.",
                           options: RuntimeSettings.coderArchiveOptions, selection: coder) { v in
-                await s.send(RuntimeCalls.archiveBehavior(coder: v, worktree: worktree)) { c in
-                    c = c.mergePatched(with: ["coderWorkspaceArchiveBehavior": .string(v)])
-                }
+                await s.send(RuntimeCalls.archiveBehavior(coder: v, worktree: worktree), patch: ["coderWorkspaceArchiveBehavior": .string(v)])
             }
             .settingsAnchor(.coderArchive)
             SettingPicker(title: "Worktree archive behavior",
                           detail: "Control whether archived xum-managed worktrees stay on disk, are deleted, or are snapshotted so they can be restored on unarchive.",
                           options: RuntimeSettings.worktreeArchiveOptions, selection: worktree) { v in
-                await s.send(RuntimeCalls.archiveBehavior(coder: coder, worktree: v)) { c in
-                    c = c.mergePatched(with: ["worktreeArchiveBehavior": .string(v)])
-                }
+                await s.send(RuntimeCalls.archiveBehavior(coder: coder, worktree: v), patch: ["worktreeArchiveBehavior": .string(v)])
             }
             .settingsAnchor(.worktreeArchive)
         } header: { SettingsHeader("Archiving") } footer: { SettingsFooter("Applies to every project.") }
@@ -226,7 +220,6 @@ struct RuntimesSettingsView: View {
             held = (scope, pendingToken)
         }
         await s.send(call)
-        actionError = nil
         if let p = try? await s.perform(RuntimeCalls.listProjects) { projects = p }
         // Only the last write of a scope clears it: an earlier one reads back before the rest saved.
         if let held, pending[held.scope]?.token == held.token { pending[held.scope] = nil }
@@ -387,6 +380,6 @@ struct CoderDefaultsSection: View {
 
     private func save(_ next: RuntimeSettings.CoderConfig) async {
         let patch = RuntimeSettings.optionPatch(s.preferences, projectPath: projectPath, mode: "ssh", field: "coderConfig", value: .object(next.json))
-        await s.send(SettingsCalls.preferences(patch)) { c in c = c.mergePatched(with: ["userPreferences": patch]) }
+        await s.send(SettingsCalls.preferences(patch), patch: ["userPreferences": patch])
     }
 }

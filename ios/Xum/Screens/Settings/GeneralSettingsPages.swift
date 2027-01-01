@@ -20,16 +20,10 @@ struct ServerAppearanceSettingsView: View {
         ServerSettingsPage(title: "Appearance") { s in
             Section {
                 // ThemeContext.tsx:38
-                SettingPicker(title: "Theme", detail: "Choose your preferred theme", options: Self.themes,
-                              selection: s.preference(["appearance", "theme"])?.string ?? "auto") {
-                    await s.setPreference(["appearance", "theme"], .string($0))
-                }
+                prefPicker(s, "Theme", "Choose your preferred theme", Self.themes, ["appearance", "theme"], "auto")
                 .settingsAnchor(.theme)
                 // GeneralSection.tsx:120
-                SettingPicker(title: "Launch behavior", detail: "What to show when Xum starts", options: Self.launch,
-                              selection: s.preference(["navigation", "launchBehavior"])?.string ?? "dashboard") {
-                    await s.setPreference(["navigation", "launchBehavior"], .string($0))
-                }
+                prefPicker(s, "Launch behavior", "What to show when Xum starts", Self.launch, ["navigation", "launchBehavior"], "dashboard")
                 .settingsAnchor(.launchBehavior)
             } footer: {
                 SettingsFooter("Applies to Xum on the computer, in browsers and on this iPhone. This iPhone > Appearance can override the theme here.")
@@ -55,20 +49,14 @@ struct ServerAppearanceSettingsView: View {
                               isOn: s.bool(.chatTranscriptFullWidth)) { await s.setToggle(.chatTranscriptFullWidth, $0) }
                 .settingsAnchor(.fullWidthTranscript)
                 // useTranscriptDensity.ts:5
-                SettingPicker(title: "Transcript density",
-                              detail: "Control how much detail the transcript shows. Hyper collapses completed work into expandable summaries.",
-                              options: Self.density,
-                              selection: s.preference(["appearance", "transcriptDensity"])?.string ?? "normal") {
-                    await s.setPreference(["appearance", "transcriptDensity"], .string($0))
-                }
+                prefPicker(s, "Transcript density",
+                           "Control how much detail the transcript shows. Hyper collapses completed work into expandable summaries.",
+                           Self.density, ["appearance", "transcriptDensity"], "normal")
                 .settingsAnchor(.transcriptDensity)
                 // GeneralSection.tsx:196
-                SettingPicker(title: "Collapsed bash summaries",
-                              detail: "Choose whether collapsed bash tools show the raw command, the model's intent, or both.",
-                              options: Self.bashSummary,
-                              selection: s.preference(["appearance", "bashCollapsedSummaryMode"])?.string ?? "intent-command") {
-                    await s.setPreference(["appearance", "bashCollapsedSummaryMode"], .string($0))
-                }
+                prefPicker(s, "Collapsed bash summaries",
+                           "Choose whether collapsed bash tools show the raw command, the model's intent, or both.",
+                           Self.bashSummary, ["appearance", "bashCollapsedSummaryMode"], "intent-command")
                 .settingsAnchor(.collapsedBashSummary)
             } header: { SettingsHeader("Transcript") }
         }
@@ -77,6 +65,13 @@ struct ServerAppearanceSettingsView: View {
     private func prefSwitch(_ s: ServerSettingsStore, _ title: String, _ detail: String, _ path: [String], _ fallback: Bool) -> some View {
         SettingSwitch(title: title, detail: detail, isOn: s.preference(path)?.bool ?? fallback) {
             await s.setPreference(path, .bool($0))
+        }
+    }
+
+    private func prefPicker(_ s: ServerSettingsStore, _ title: String, _ detail: String, _ options: [SettingOption],
+                            _ path: [String], _ fallback: String) -> some View {
+        SettingPicker(title: title, detail: detail, options: options, selection: s.preference(path)?.string ?? fallback) {
+            await s.setPreference(path, .string($0))
         }
     }
 }
@@ -112,7 +107,7 @@ struct TerminalEditorSettingsView: View {
                 .settingsAnchor(.terminalFont)
                 // :130, positive values only.
                 SettingTextField(title: "Terminal Font Size", detail: "Font size for the integrated terminal", placeholder: "13",
-                                 value: font?["fontSize"]?.double.map { Self.number($0) } ?? "13", keyboard: .decimalPad) { v in
+                                 value: font?["fontSize"]?.double.map(SettingsNumbers.text) ?? "13", keyboard: .decimalPad) { v in
                     guard let n = Double(v), n.isFinite, n > 0 else { return }
                     await s.setPreference(["appearance", "terminalFontConfig", "fontSize"], .number(n))
                 }
@@ -138,7 +133,7 @@ struct TerminalEditorSettingsView: View {
                     }
                     .settingsAnchor(.terminalBadge)
                     SettingTextField(title: "Terminal Badge Font Size", detail: "Font size for the badge text",
-                                     value: Self.number(badge.fontSize), keyboard: .decimalPad) { v in
+                                     value: SettingsNumbers.text(badge.fontSize), keyboard: .decimalPad) { v in
                         guard let n = Double(v), n.isFinite, n > 0 else { return }
                         await setBadge(s, badge) { $0.fontSize = n }
                     }
@@ -151,9 +146,8 @@ struct TerminalEditorSettingsView: View {
                 let custom = editor?["customCommand"]?.string
                 // :313
                 SettingPicker(title: "Editor", detail: "Editor to open files in", options: Self.editors, selection: kind) { v in
-                    await s.send(SettingsCalls.editor(v, customCommand: custom)) {
-                        $0 = $0.mergePatched(with: ["userPreferences": ["appearance": ["editorConfig": ["editor": .string(v)]]]])
-                    }
+                    await s.send(SettingsCalls.editor(v, customCommand: custom),
+                                 patch: ["userPreferences": ["appearance": ["editorConfig": ["editor": .string(v)]]]])
                 }
                 .settingsAnchor(.editor)
                 if kind == "custom" {
@@ -182,15 +176,11 @@ struct TerminalEditorSettingsView: View {
         }
     }
 
-    static func number(_ d: Double) -> String { SettingsNumbers.text(d) }
-
     private func setBadge(_ s: ServerSettingsStore, _ current: TerminalBadge, _ edit: (inout TerminalBadge) -> Void) async {
         var next = current
         edit(&next)
         let call = SettingsCalls.terminalBadge(next)
-        await s.send(call) { c in
-            if let patch = call.body?["patches"]?[0] { c = c.mergePatched(with: ["userPreferences": patch]) }
-        }
+        await s.send(call, patch: ["userPreferences": call.body?["patches"]?[0] ?? [:]])
     }
 
     private func loadSSHHost() async {
@@ -267,9 +257,7 @@ struct BehaviorSettingsView: View {
         var next = current
         edit(&next)
         let call = SettingsCalls.taskSettings(next)
-        await s.send(call) { c in
-            if let t = call.body?["taskSettings"] { c = c.mergePatched(with: ["taskSettings": t]) }
-        }
+        await s.send(call, patch: ["taskSettings": call.body?["taskSettings"] ?? [:]])
     }
 
     private func loadAgents() async {

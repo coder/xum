@@ -40,22 +40,22 @@ enum MemoryDreamSettings {
     static let invalidTimeout = "Enter whole minutes from 0 to 1440, or leave empty for 5."
 
     /// MemoryDreamCostCeilingSetting.tsx `parseCeiling`: empty is no ceiling (nil); rounded to cents.
-    static func parseCeiling(_ draft: String) -> Result<Double?, ParseError> {
+    static func parseCeiling(_ draft: String) -> Result<Double?, SettingInputError> {
         let t = draft.trimmingCharacters(in: .whitespaces)
         if t.isEmpty { return .success(nil) }
-        if t.wholeMatch(of: /\d*[1-9]\d*,\d{3}/) != nil { return .failure(ParseError(ambiguousCeiling)) }
+        if t.wholeMatch(of: /\d*[1-9]\d*,\d{3}/) != nil { return .failure(SettingInputError(ambiguousCeiling)) }
         guard t.wholeMatch(of: /\d+([.,]\d*)?|[.,]\d+/) != nil, let n = Double(t.replacingOccurrences(of: ",", with: ".")) else {
-            return .failure(ParseError(invalidCeiling))
+            return .failure(SettingInputError(invalidCeiling))
         }
         let usd = (n * 100).rounded() / 100
-        return usd >= ceilingMin && usd <= ceilingMax ? .success(usd) : .failure(ParseError(invalidCeiling))
+        return usd >= ceilingMin && usd <= ceilingMax ? .success(usd) : .failure(SettingInputError(invalidCeiling))
     }
 
     /// `parseWholeNumberDraft`: digits only, up to `max`; empty gives `empty`.
-    static func parseWhole(_ draft: String, max: Int, empty: Int?, error: String) -> Result<Int?, ParseError> {
+    static func parseWhole(_ draft: String, max: Int, empty: Int?, error: String) -> Result<Int?, SettingInputError> {
         let t = draft.trimmingCharacters(in: .whitespaces)
         if t.isEmpty { return .success(empty) }
-        guard t.wholeMatch(of: /\d+/) != nil, let n = Int(t), n <= max else { return .failure(ParseError(error)) }
+        guard t.wholeMatch(of: /\d+/) != nil, let n = Int(t), n <= max else { return .failure(SettingInputError(error)) }
         return .success(n)
     }
 
@@ -77,11 +77,6 @@ enum MemoryDreamSettings {
         guard case .success(let v) = parseWhole(draft, max: timeoutMax, empty: nil, error: invalidTimeout),
               (v ?? timeoutDefault) != (saved ?? timeoutDefault) else { return nil }
         return v.map { .number(Double($0)) } ?? .null
-    }
-
-    struct ParseError: Error, Equatable {
-        let message: String
-        init(_ m: String) { message = m }
     }
 }
 
@@ -120,8 +115,6 @@ enum MemoryCalls {
 
 /// Instructions page (InstructionsSection.tsx:80 via ProjectContext.tsx:607).
 enum InstructionsCalls {
-    static let listProjects = SettingsCall("projects/list")
-
     static func set(projectPath: String, _ text: String) -> SettingsCall {
         SettingsCall("projects/setCustomInstructions", ["projectPath": .string(projectPath),
                                                          "customInstructions": .optional(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text)])

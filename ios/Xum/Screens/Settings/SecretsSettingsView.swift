@@ -183,18 +183,21 @@ struct SecretsSettingsView: View {
             guard version == loadVersion else { return }
             loaded = list
             secrets = list
-            guard let path else { return }
-            do {
-                let keys = try await s.perform(SecretCalls.injectedGlobals(path))
-                guard version == loadVersion else { return }
-                injected = keys.array?.compactMap(\.string) ?? []
-            } catch {
-                guard version == loadVersion else { return }
-                self.error = "Secrets loaded, but failed to load injected globals: \(error.localizedDescription)"
-            }
+            if let path { await loadInjected(path, version, failure: "Secrets loaded, but failed to load injected globals") }
         } catch {
             guard version == loadVersion, !APIClient.isCancellation(error) else { return }
             self.error = error.localizedDescription
+        }
+    }
+
+    private func loadInjected(_ path: String, _ version: Int, failure: String) async {
+        do {
+            let keys = try await s.perform(SecretCalls.injectedGlobals(path))
+            guard version == loadVersion else { return }
+            injected = keys.array?.compactMap(\.string) ?? []
+        } catch {
+            guard version == loadVersion else { return }
+            self.error = "\(failure): \(error.localizedDescription)"
         }
     }
 
@@ -222,14 +225,7 @@ struct SecretsSettingsView: View {
         secrets = valid
         visible = []
         if let path {
-            do {
-                let keys = try await s.perform(SecretCalls.injectedGlobals(path)).array?.compactMap(\.string) ?? []
-                guard version == loadVersion else { return }
-                injected = keys
-            } catch {
-                guard version == loadVersion else { return }
-                self.error = "Secrets saved, but failed to refresh injected globals: \(error.localizedDescription)"
-            }
+            await loadInjected(path, version, failure: "Secrets saved, but failed to refresh injected globals")
         } else {
             globalKeys = valid.map(\.key)
         }

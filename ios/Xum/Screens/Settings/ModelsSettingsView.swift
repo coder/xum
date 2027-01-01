@@ -3,9 +3,7 @@ import SwiftUI
 extension View {
     /// The list chrome of a page pushed from a server settings page.
     func settingsSubpage(_ title: String) -> some View {
-        listStyle(.insetGrouped)
-            .scrollContentBackground(.hidden)
-            .background(XumColor.surfacePrimary.ignoresSafeArea())
+        surfaceList()
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
     }
@@ -194,7 +192,7 @@ struct ModelDetailView: View {
         let hidden = ModelSettings.hiddenModels(config)
         Button {
             Task {
-                let saved = await s.send(ModelCalls.setDefault(fullId)) { c in c = c.mergePatched(with: ["defaultModel": .string(fullId)]) }
+                let saved = await s.send(ModelCalls.setDefault(fullId), patch: ["defaultModel": .string(fullId)])
                 if saved { model.defaultModel = fullId }
             }
         } label: {
@@ -204,7 +202,7 @@ struct ModelDetailView: View {
         .surfaceListRow()
         SettingSwitch(title: "Show in model selector", isOn: !hidden.contains(fullId)) { _ in
             let next = ModelSettings.togglingHidden(hidden, fullId)
-            await s.send(ModelCalls.setHidden(next)) { c in c = c.mergePatched(with: ["hiddenModels": .array(next.map { .string($0) })]) }
+            await s.send(ModelCalls.setHidden(next), patch: ["hiddenModels": .array(next.map { .string($0) })])
         }
         contextRow(row)
         routeRow()
@@ -215,9 +213,7 @@ struct ModelDetailView: View {
                           options: levels.map { SettingOption(value: $0.rawValue, label: ThinkingPolicy.optionLabel($0, model: label)) },
                           selection: ModelSettings.minFloor(fullId, map, p).rawValue) { v in
                 let next = ModelSettings.settingMinThinking(map, fullId, ThinkingLevel(rawValue: v), p)
-                await s.send(ModelCalls.minThinking(next)) { c in
-                    c = c.mergePatched(with: ["minThinkingLevelByModel": .null]).mergePatched(with: ["minThinkingLevelByModel": .object(next.mapValues { .string($0) })])
-                }
+                await s.send(ModelCalls.minThinking(next), replacing: "minThinkingLevelByModel", with: .object(next.mapValues { .string($0) }))
             }
         }
     }
@@ -246,9 +242,8 @@ struct ModelDetailView: View {
                           selection: resolved.isAuto ? "auto" : resolved.route) { v in
                 let priority = routing.routePriority
                 let overrides = ModelSettings.settingOverride(routing.routeOverrides, fullId, v == "auto" ? nil : v)
-                await s.send(ProviderCalls.routePreferences(priority: priority, overrides: overrides)) { c in
-                    c = c.mergePatched(with: ["routeOverrides": .null]).mergePatched(with: ["routeOverrides": .object(overrides.mapValues { .string($0) })])
-                }
+                await s.send(ProviderCalls.routePreferences(priority: priority, overrides: overrides),
+                             replacing: "routeOverrides", with: .object(overrides.mapValues { .string($0) }))
             }
         } else {
             LabeledContent("Route", value: resolved.displayName).surfaceListRow()
@@ -478,6 +473,16 @@ struct AddModelView: View {
     }
 }
 
+private extension Array {
+    /// The elements at `i` and `j` exchanged; the same array when either is out of range.
+    func swapped(_ i: Int, _ j: Int) -> Self {
+        guard indices.contains(i), indices.contains(j) else { return self }
+        var next = self
+        next.swapAt(i, j)
+        return next
+    }
+}
+
 /// Model Fallbacks (ModelFallbacksEditor.tsx).
 struct ModelFallbacksView: View {
     @Environment(AppModel.self) private var model
@@ -520,8 +525,8 @@ struct ModelFallbacksView: View {
                     Text("\(i + 1). \(m)").textStyle(.code, size: 14).lineLimit(1)
                     Spacer()
                     Menu {
-                        Button("Move earlier") { set(source, Self.swapped(chain, i, i - 1)) }.disabled(i == 0)
-                        Button("Move later") { set(source, Self.swapped(chain, i, i + 1)) }.disabled(i == chain.count - 1)
+                        Button("Move earlier") { set(source, chain.swapped(i, i - 1)) }.disabled(i == 0)
+                        Button("Move later") { set(source, chain.swapped(i, i + 1)) }.disabled(i == chain.count - 1)
                         Button("Remove", role: .destructive) { set(source, chain.enumerated().filter { $0.offset != i }.map(\.element)) }
                     } label: { Image(systemName: "ellipsis.circle").accessibilityLabel("Actions for \(m)") }
                 }
@@ -548,20 +553,9 @@ struct ModelFallbacksView: View {
         }
     }
 
-    static func swapped(_ chain: [String], _ i: Int, _ j: Int) -> [String] {
-        guard chain.indices.contains(i), chain.indices.contains(j) else { return chain }
-        var c = chain
-        c.swapAt(i, j)
-        return c
-    }
-
     private func set(_ source: String, _ models: [String]) {
         guard let next = ModelFallbackSettings.settingChain(ModelFallbackSettings.map(s.config), source, models) else { return }
-        Task {
-            await s.send(ModelCalls.fallbacks(next)) { c in
-                c = c.mergePatched(with: ["modelFallbacks": .null]).mergePatched(with: ["modelFallbacks": .object(next)])
-            }
-        }
+        Task { await s.send(ModelCalls.fallbacks(next), replacing: "modelFallbacks", with: .object(next)) }
     }
 }
 
@@ -648,8 +642,8 @@ struct AutoRoutingView: View {
                 update(tier.id) { $0.thinkingLevel = ThinkingLevel(rawValue: v)?.rawValue }
             }
             HStack {
-                Button("Move up") { move(index, -1, tiers) }.disabled(index == 0)
-                Button("Move down") { move(index, 1, tiers) }.disabled(index == tiers.count - 1)
+                Button("Move up") { replace(tiers.swapped(index, index - 1)) }.disabled(index == 0)
+                Button("Move down") { replace(tiers.swapped(index, index + 1)) }.disabled(index == tiers.count - 1)
                 Spacer()
                 Button("Remove", role: .destructive) { replace(tiers.filter { $0.id != tier.id }) }
                     .disabled(tiers.count <= AutoRouting.minTiers)
@@ -711,14 +705,6 @@ struct AutoRoutingView: View {
         })
     }
 
-    private func move(_ index: Int, _ delta: Int, _ tiers: [AutoRouting.Tier]) {
-        let target = index + delta
-        guard tiers.indices.contains(target) else { return }
-        var next = tiers
-        next.swapAt(index, target)
-        replace(next)
-    }
-
     private func replace(_ tiers: [AutoRouting.Tier]) {
         var next = config
         next.tiers = tiers
@@ -726,7 +712,7 @@ struct AutoRoutingView: View {
     }
 
     private func save(_ next: AutoRouting.Config) {
-        Task { await s.send(ModelCalls.autoRouting(next)) { c in c = c.mergePatched(with: ["autoModelRouting": next.json]) } }
+        Task { await s.send(ModelCalls.autoRouting(next), patch: ["autoModelRouting": next.json]) }
     }
 
     private func classify(_ cfg: AutoRouting.Config) async {

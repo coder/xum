@@ -125,11 +125,6 @@ enum SandboxSettings {
 
     static func limitsJSON(_ l: Limits) -> JSONValue { .object(l.mapValues { .number($0) }) }
 
-    /// JavaScript's String(number) for the values the web shows.
-    static func format(_ n: Double) -> String {
-        n == n.rounded() && abs(n) < 1e15 ? String(Int(n)) : String(n)
-    }
-
     enum ParsedLimit: Equatable {
         case empty
         case value(Double)
@@ -151,7 +146,7 @@ enum SandboxSettings {
         for f in limitFields {
             switch parse(f, drafts[f.field] ?? "") {
             case .invalid:
-                errors.append("\(f.label) must be from \(format(f.range.lowerBound)) to \(format(f.range.upperBound)) \(f.unit), or empty for no limit.")
+                errors.append("\(f.label) must be from \(SettingsNumbers.text(f.range.lowerBound)) to \(SettingsNumbers.text(f.range.upperBound)) \(f.unit), or empty for no limit.")
             case let .value(n): limits[f.field] = n
             case .empty: break
             }
@@ -191,7 +186,7 @@ enum SandboxSettings {
 
         func drafts(_ projectPath: String?) -> [String: String] {
             let l = scoped(projectPath)
-            return Dictionary(uniqueKeysWithValues: limitFields.map { ($0.field, l[$0.field].map(SandboxSettings.format) ?? "") })
+            return Dictionary(uniqueKeysWithValues: limitFields.map { ($0.field, l[$0.field].map(SettingsNumbers.text) ?? "") })
         }
 
         /// The switch stays usable while on, so limits turned on elsewhere can be turned off.
@@ -201,8 +196,8 @@ enum SandboxSettings {
     /// describeActiveLimits.
     static func describeActive(_ l: Limits) -> String {
         var parts: [String] = []
-        if let c = l["cpuCores"] { parts.append("\(format(c)) CPU \(c == 1 ? "core" : "cores")") }
-        if let m = l["memoryGiB"] { parts.append("\(format(m)) GiB of memory") }
+        if let c = l["cpuCores"] { parts.append("\(SettingsNumbers.text(c)) CPU \(c == 1 ? "core" : "cores")") }
+        if let m = l["memoryGiB"] { parts.append("\(SettingsNumbers.text(m)) GiB of memory") }
         return parts.joined(separator: " and ")
     }
 
@@ -239,7 +234,7 @@ enum SandboxSettings {
                 let own = s.projects[project.path]?.limits ?? [:]
                 let notes = limitFields.compactMap { f -> String? in
                     guard let shared = s.limits[f.field], let mine = own[f.field], mine > shared else { return nil }
-                    return "The limit for all projects is \(format(shared)) \(f.unit)."
+                    return "The limit for all projects is \(SettingsNumbers.text(shared)) \(f.unit)."
                 }
                 if !notes.isEmpty { lines.append(.note(notes.joined(separator: " ") + " The lower limit applies.", warning: true)) }
                 return lines

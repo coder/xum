@@ -91,7 +91,7 @@ struct InstructionsSettingsView: View {
     }
 
     private func load() async {
-        guard let res = try? await model.serverSettings.perform(InstructionsCalls.listProjects) else { return }
+        guard let res = try? await model.serverSettings.perform(RuntimeCalls.listProjects) else { return }
         projects = InstructionsCalls.projects(res)
         if selected == nil || !projects.contains(where: { $0.path == selected }) { selected = projects.first?.path }
     }
@@ -153,7 +153,7 @@ struct MemorySettingsView: View {
         Section {
             // MemoryDreamCostCeilingSetting.tsx:57
             DreamField(title: "Dream cost ceiling", detail: "Spending limit for a memory consolidation run, in US dollars. Leave empty for no ceiling.",
-                       placeholder: "None", value: mem?["dreamCostCeilingUsd"]?.double.map { TerminalEditorSettingsView.number($0) } ?? "",
+                       placeholder: "None", value: mem?["dreamCostCeilingUsd"]?.double.map(SettingsNumbers.text) ?? "",
                        keyboard: .decimalPad,
                        error: { if case .failure(let e) = MemoryDreamSettings.parseCeiling($0) { e.message } else { nil } }) { d in
                 if let p = MemoryDreamSettings.ceilingPatch(d, saved: mem?["dreamCostCeilingUsd"]?.double) {
@@ -286,9 +286,7 @@ struct MemoryFileView: View {
                 ProgressView().frame(maxWidth: .infinity)
             }
         }
-        .surfaceList()
-        .navigationTitle(file.name)
-        .navigationBarTitleDisplayMode(.inline)
+        .settingsSubpage(file.name)
         .toolbar {
             if inNavigationStack {
                 ToolbarItem(placement: .confirmationAction) {

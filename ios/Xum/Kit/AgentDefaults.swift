@@ -93,11 +93,7 @@ enum AgentDefaults {
 
     /// The Exec card's delegated speed; the calling chat's speed is unknown, so off means inherit.
     static func setSubagentServiceTier(_ defaults: JSONValue?, _ tier: String) -> JSONValue {
-        updated(defaults, "exec") { e in
-            var p = e["subagent"]?.object ?? [:]
-            if tier == "default" { p.removeValue(forKey: "serviceTier") } else { p["serviceTier"] = .string(tier) }
-            if p.isEmpty { e.removeValue(forKey: "subagent") } else { e["subagent"] = .object(p) }
-        }
+        setSubagent(defaults, field: "serviceTier", tier == "default" ? inherit : tier)
     }
 
     /// TasksSection.tsx inheritedAgentSpeed: each declared base's chat speed for a chat field,
@@ -133,8 +129,8 @@ enum AgentDefaults {
 
     /// The Exec card's delegated-run profile (`entry.subagent`); its Standard stays explicit
     /// because the calling chat's mode is unknown here.
-    static func setSubagent(_ defaults: JSONValue?, _ agentId: String, field: String, _ value: String) -> JSONValue {
-        updated(defaults, agentId) { e in
+    static func setSubagent(_ defaults: JSONValue?, field: String, _ value: String) -> JSONValue {
+        updated(defaults, "exec") { e in
             var p = e["subagent"]?.object ?? [:]
             if value == inherit {
                 p.removeValue(forKey: field)

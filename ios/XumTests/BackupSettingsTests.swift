@@ -298,7 +298,7 @@ struct BackupSettingsTests {
         let r = B.PluginRow(Self.row("git@github.com:o/r.git", subpath: "plugins/x"))
         #expect(r?.location == "github.com/o/r/plugins/x")
         #expect(r?.pin == "main · aaaaaaaaaaaa")
-        #expect(B.displayRepoURL("https://github.com/o/r.git") == "github.com/o/r")
+        #expect(PluginSettings.displayRepoUrl("https://github.com/o/r.git") == "github.com/o/r")
         #expect(B.PluginRow(Self.row("https://x/y", status: "bogus")) == nil)
     }
 

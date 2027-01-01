@@ -119,18 +119,13 @@ enum ModelSettings {
     }
 
     /// parseContextWindowTokensInput: nil for empty (inherit), .failure for a bad number.
-    static func parseContextWindow(_ text: String) -> Result<Int?, EditError> {
+    static func parseContextWindow(_ text: String) -> Result<Int?, SettingInputError> {
         let t = text.trimmingCharacters(in: .whitespaces)
         if t.isEmpty { return .success(nil) }
         guard let d = Double(t), d.isFinite, d == d.rounded(), d > 0, d < Double(Int.max) else {
-            return .failure(EditError("Context window must be a positive integer"))
+            return .failure(SettingInputError("Context window must be a positive integer"))
         }
         return .success(Int(d))
-    }
-
-    struct EditError: Error, Equatable {
-        let message: String
-        init(_ message: String) { self.message = message }
     }
 
     /// buildProviderModelEntry.
@@ -145,15 +140,15 @@ enum ModelSettings {
     /// handleSaveEdit: validates the edit and returns the provider's replacement list, with the
     /// edited entry in the original's place (appended when the original is gone).
     static func savingEdit(_ providers: JSONValue?, provider: String, originalId: String, newId: String,
-                           context: String, mappedTo: String) -> Result<[JSONValue], EditError> {
+                           context: String, mappedTo: String) -> Result<[JSONValue], SettingInputError> {
         let id = newId.trimmingCharacters(in: .whitespacesAndNewlines)
-        if id.isEmpty { return .failure(EditError("Model ID cannot be empty")) }
+        if id.isEmpty { return .failure(SettingInputError("Model ID cannot be empty")) }
         let ctx: Int?
         switch parseContextWindow(context) {
         case .success(let c): ctx = c
         case .failure(let e): return .failure(e)
         }
-        if id != originalId, let e = addError(providers, provider, id) { return .failure(EditError(e)) }
+        if id != originalId, let e = addError(providers, provider, id) { return .failure(SettingInputError(e)) }
         let mapped = mappedTo.trimmingCharacters(in: .whitespacesAndNewlines)
         let replacement = entry(id, contextWindowTokens: ctx, mappedToModel: mapped.isEmpty ? nil : mapped)
         var replaced = false
@@ -201,9 +196,9 @@ enum ModelSettings {
 
     /// useRouting resolveAutoRoute: the priority walk alone.
     static func resolveAutoRoute(_ fullId: String, _ routing: ProviderRouting) -> RouteChoice {
-        let r = routing.resolveRouteProvider(ModelIdentity.normalizeToCanonical(fullId), overrides: [:])
-        let route = r.provider == r.origin ? "direct" : r.provider
-        return RouteChoice(route: route, isAuto: true, displayName: ProviderSettings.routeDisplayName(route))
+        var auto = routing
+        auto.routeOverrides = [:]
+        return resolveRoute(fullId, auto)
     }
 
     /// setRouteOverride: nil clears the canonical key.
@@ -530,14 +525,9 @@ enum AutoRouting {
         Tier(id: "extreme", label: "Extreme", description: "Architecture or design work, ambiguous requirements, or large cross-cutting changes"),
     ]
 
-    /// models.ts isValidModelFormat: `provider:model` with both parts non-empty.
-    static func isValidModel(_ s: String) -> Bool {
-        guard let i = s.firstIndex(of: ":") else { return false }
-        return i != s.startIndex && s.index(after: i) != s.endIndex
-    }
-
+    /// `provider:model` with both parts non-empty (models.ts isValidModelFormat) and a provider that can evaluate.
     static func isEvaluationModel(_ s: String) -> Bool {
-        isValidModel(s) && evaluationProviders.contains(String(s[..<s.firstIndex(of: ":")!]))
+        ModelIdentity.splitColon(s).map { evaluationProviders.contains($0.0) } == true
     }
 
     /// The config the server returns is already normalized; this only reads it, falling back to

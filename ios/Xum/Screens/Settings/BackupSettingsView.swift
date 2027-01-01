@@ -482,46 +482,35 @@ struct BackupSettingsView: View {
     }
 
     /// One repository action at a time, on the saved settings as just re-read.
-    private func run(_ kind: Action, _ body: (BackupSettings.Draft) async throws -> Void) async {
+    private func run(_ kind: Action, begin: (inout BackupFlow) -> Void = { $0.begin() }, call: (BackupSettings.Draft) -> SettingsCall,
+                     failed: (inout BackupFlow, BackupSettings.OperationError) -> Void = { $0.actionError = $1.text },
+                     succeeded: (inout BackupFlow, JSONValue) -> Void) async {
         guard action == nil, !reading else { return }
         action = kind
         defer { action = nil }
         guard await ensureReady() else { return }
+        let request = saved.request(artifactsEnabled: s.experiment(Experiment.artifacts))
+        begin(&flow)
         do {
-            try await body(saved.request(artifactsEnabled: s.experiment(Experiment.artifacts)))
+            switch BackupSettings.result(try await s.performResult(call(request))) {
+            case let .failure(e): failed(&flow, e)
+            case let .success(data): succeeded(&flow, data)
+            }
         } catch {
             flow.actionError = error.localizedDescription
         }
     }
 
     private func validate() async {
-        await run(.validate) { request in
-            flow.beginValidate()
-            switch BackupSettings.result(try await s.performResult(BackupCalls.validate(request))) {
-            case let .failure(e): flow.actionError = e.text
-            case let .success(data): flow.validated(data)
-            }
-        }
+        await run(.validate, begin: { $0.beginValidate() }, call: { BackupCalls.validate($0) }) { $0.validated($1) }
     }
 
     private func preview() async {
-        await run(.preview) { request in
-            flow.beginPreview()
-            switch BackupSettings.result(try await s.performResult(BackupCalls.preview(request))) {
-            case let .failure(e): flow.actionError = e.text
-            case let .success(data): flow.previewed(BackupSettings.Preview(data))
-            }
-        }
+        await run(.preview, begin: { $0.beginPreview() }, call: { BackupCalls.preview($0) }) { $0.previewed(BackupSettings.Preview($1)) }
     }
 
     private func push() async {
-        await run(.push) { request in
-            flow.begin()
-            switch BackupSettings.result(try await s.performResult(flow.pushCall(request))) {
-            case let .failure(e): flow.pushFailed(e)
-            case let .success(data): flow.pushed(BackupSettings.PushResult(data))
-            }
-        }
+        await run(.push, call: { flow.pushCall($0) }, failed: { $0.pushFailed($1) }) { $0.pushed(BackupSettings.PushResult($1)) }
     }
 
     private func confirmRemoval() async {
@@ -536,12 +525,6 @@ struct BackupSettingsView: View {
     }
 
     private func restore() async {
-        await run(.restore) { request in
-            flow.begin()
-            switch BackupSettings.result(try await s.performResult(flow.restoreCall(request))) {
-            case let .failure(e): flow.restoreFailed(e)
-            case let .success(data): flow.restored(BackupSettings.RestoreResult(data))
-            }
-        }
+        await run(.restore, call: { flow.restoreCall($0) }, failed: { $0.restoreFailed($1) }) { $0.restored(BackupSettings.RestoreResult($1)) }
     }
 }

@@ -28,11 +28,10 @@ struct PluginPreviewRequest: Equatable {
     let input: String
     let ref: String?
     let subpath: String?
-    let method: PluginInstallMethod?
 
     var call: SettingsCall {
         SettingsCall("agentPlugins/preview", [
-            "input": .string(input), "ref": .optional(ref), "subpath": .optional(subpath), "method": method?.json ?? .null,
+            "input": .string(input), "ref": .optional(ref), "subpath": .optional(subpath), "method": .null,
         ])
     }
 }
@@ -47,7 +46,7 @@ enum PluginBackupReview {
     /// sign in with the user's SSH agent to a host the repository-controlled list names.
     static func previewRequest(_ entry: PluginBackupEntry) -> PluginPreviewRequest? {
         guard let input = BackupSettings.reviewURL(of: entry.source.url) else { return nil }
-        return PluginPreviewRequest(input: input, ref: entry.lockedSha, subpath: entry.source.subpath, method: nil)
+        return PluginPreviewRequest(input: input, ref: entry.lockedSha, subpath: entry.source.subpath)
     }
 
     /// What the panel says for an entry that is not previewed: it stays skippable, nothing is fetched.

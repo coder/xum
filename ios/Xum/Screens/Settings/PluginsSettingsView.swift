@@ -259,9 +259,7 @@ struct PluginDetailView: View {
                 ContentUnavailableView("Plugin removed", systemImage: "puzzlepiece.extension")
             }
         }
-        .surfaceList()
-        .navigationTitle(plugins.item(id)?.name ?? "Plugin")
-        .navigationBarTitleDisplayMode(.inline)
+        .settingsSubpage(plugins.item(id)?.name ?? "Plugin")
     }
 
     @ViewBuilder private func content(_ item: PluginListItem) -> some View {
@@ -497,9 +495,7 @@ struct PluginHooksView: View {
                 }
             }
         }
-        .surfaceList()
-        .navigationTitle("Hooks")
-        .navigationBarTitleDisplayMode(.inline)
+        .settingsSubpage("Hooks")
         .task { await hooks.load(model.serverSettings) }
     }
 }
@@ -635,9 +631,7 @@ struct PluginComponentsView: View {
                 }
             }
         }
-        .surfaceList()
-        .navigationTitle("Manage components")
-        .navigationBarTitleDisplayMode(.inline)
+        .settingsSubpage("Manage components")
         .navigationBarBackButtonHidden(components.busy)
         .task { await components.load(s) }
     }
@@ -794,9 +788,7 @@ struct AddPluginView: View {
                 sourceForm(s)
             }
         }
-        .surfaceList()
-        .navigationTitle("Add plugin")
-        .navigationBarTitleDisplayMode(.inline)
+        .settingsSubpage("Add plugin")
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
                 Button("Cancel") { if let onCancel { onCancel() } else { dismiss() } }.disabled(add.busy)
@@ -1358,7 +1350,7 @@ private struct PluginNotice: View {
     }
 }
 
-private struct ProgressLabel: View {
+struct ProgressLabel: View {
     let title: String
     let systemImage: String
     let busy: Bool

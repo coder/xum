@@ -77,7 +77,7 @@ final class MCPSettingsModel {
         var closedByUser = false
         actionError = nil
         do {
-            let start = try await s.perform(MCPCalls.startServerFlow(name: server.name, flowId: flowId, pending: nil))
+            let start = try await s.perform(MCPCalls.startServerFlow(name: server.name, flowId: flowId))
             guard let url = start["data"]?["authorizeUrl"]?.string.flatMap(URL.init(string:)) else { throw APIError.decoding }
             open(url) {
                 closedByUser = true

@@ -383,7 +383,7 @@ enum BackupSettings {
             }
         }
 
-        var location: String { BackupSettings.displayRepoURL(url) + (subpath.map { "/\($0)" } ?? "") }
+        var location: String { PluginSettings.displayRepoUrl(url) + PluginSettings.subpathSuffix(subpath) }
         var pin: String { "\(ref) · \(lockedSha.prefix(12))" }
     }
 
@@ -448,16 +448,6 @@ enum BackupSettings {
         }
     }
 
-    /// displayRepoUrl (src/common/utils/agentPluginSource.ts).
-    static func displayRepoURL(_ url: String) -> String {
-        var s = url
-        if s.hasPrefix("https://") { s.removeFirst(8) }
-        s = replacing(sshDisplay, in: s, with: "$1/")
-        if s.hasSuffix(".git") { s.removeLast(4) }
-        return s
-    }
-
-    private static let sshDisplay = regex("^git@([^:]+):")
     private static let sshURL = regex("^ssh://(?:[^@/?#\\s]+@)?(\\[[^\\]\\s]+\\]|[^:/?#\\s@\\[\\]]+)(?::\\d+)?(/[^?#\\s]+)$", caseInsensitive: true)
     private static let scpURL = regex("^(?:[^@/\\s:]+@)?(\\[[^\\]\\s]+\\]|[A-Za-z0-9._-]{2,}):(?!:|//)/?([^\\s/]\\S*)$")
     private static let plainHTTPS = regex("^https://([A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)*)(?::([0-9]{1,5}))?/[A-Za-z0-9._~/-]+$")

@@ -22,12 +22,12 @@ struct SettingsNumbersTests {
     }
 
     @Test func aContextWindowOfTwoToThe63IsRejected() {
-        #expect(ModelSettings.parseContextWindow("9223372036854775808") == .failure(ModelSettings.EditError("Context window must be a positive integer")))
+        #expect(ModelSettings.parseContextWindow("9223372036854775808") == .failure(SettingInputError("Context window must be a positive integer")))
         #expect(ModelSettings.parseContextWindow("200000") == .success(200_000))
     }
 
     @Test func hugeSavedNumbersShowWithoutTrapping() {
-        #expect(TerminalEditorSettingsView.number(1e20) == "1e+20")
-        #expect(TerminalEditorSettingsView.number(13) == "13")
+        #expect(SettingsNumbers.text(1e20) == "1e+20")
+        #expect(SettingsNumbers.text(13) == "13")
     }
 }

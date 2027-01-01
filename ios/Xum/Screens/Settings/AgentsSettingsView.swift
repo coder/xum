@@ -124,12 +124,12 @@ struct AgentDefaultsDetailView: View {
                 }
             }
             Section {
-                SettingPicker(title: "Model", options: modelOptions(auto: autoOn, current: model),
+                SettingPicker(title: "Model", options: AgentDefaults.modelOptions(self.model.modelChoices, auto: autoOn, current: model),
                               selection: e["autoModelRouting"]?.bool == true ? AgentDefaults.auto : model ?? AgentDefaults.inherit) { v in
                     await save(AgentDefaults.setModel(defaults, agentId, v))
                 }
                 if agentId != "status_page" {
-                    SettingPicker(title: "Reasoning", options: thinkingOptions(auto: autoOn, model: effective),
+                    SettingPicker(title: "Reasoning", options: AgentDefaults.thinkingOptions(model: effective, auto: autoOn),
                                   selection: e["autoThinkingLevel"]?.bool == true ? AgentDefaults.auto : e["thinkingLevel"]?.string ?? AgentDefaults.inherit) { v in
                         await save(AgentDefaults.setThinking(defaults, agentId, v))
                     }
@@ -163,9 +163,7 @@ struct AgentDefaultsDetailView: View {
                 }
             }
         }
-        .surfaceList()
-        .navigationTitle(agent?.name ?? agentId)
-        .navigationBarTitleDisplayMode(.inline)
+        .settingsSubpage(agent?.name ?? agentId)
         .saveErrorAlert(s)
     }
 
@@ -184,18 +182,8 @@ struct AgentDefaultsDetailView: View {
             + (modes.cyber ? [SettingOption(value: "cyber", label: "Cyber")] : [])
     }
 
-    private func modelOptions(auto: Bool, current: String?) -> [SettingOption] {
-        AgentDefaults.modelOptions(model.modelChoices, auto: auto, current: current)
-    }
-
-    private func thinkingOptions(auto: Bool, model: String?) -> [SettingOption] {
-        AgentDefaults.thinkingOptions(model: model, auto: auto)
-    }
-
     private func save(_ next: JSONValue) async {
-        await s.send(AgentDefaults.saveCall(next)) { c in
-            c = c.mergePatched(with: ["agentAiDefaults": .null]).mergePatched(with: ["agentAiDefaults": next])
-        }
+        await s.send(AgentDefaults.saveCall(next), replacing: "agentAiDefaults", with: next)
     }
 }
 
@@ -214,11 +202,11 @@ struct SubagentDefaultsView: View {
                               options: [SettingOption(value: AgentDefaults.inherit, label: "Use calling chat's Exec")]
                                   + AgentDefaults.modelOptions(model.modelChoices, auto: false, current: p?["modelString"]?.string).dropFirst(),
                               selection: p?["modelString"]?.string ?? AgentDefaults.inherit) { v in
-                    await save(AgentDefaults.setSubagent(defaults, "exec", field: "modelString", v))
+                    await save(AgentDefaults.setSubagent(defaults, field: "modelString", v))
                 }
                 SettingPicker(title: "Reasoning", options: AgentDefaults.thinkingOptions(model: p?["modelString"]?.string, auto: false),
                               selection: p?["thinkingLevel"]?.string ?? AgentDefaults.inherit) { v in
-                    await save(AgentDefaults.setSubagent(defaults, "exec", field: "thinkingLevel", v))
+                    await save(AgentDefaults.setSubagent(defaults, field: "thinkingLevel", v))
                 }
                 // An unset model defers capabilities to launch (TasksSection.tsx:1300).
                 let routing = ProviderRouting(providers: providers, config: s.config)
@@ -230,7 +218,7 @@ struct SubagentDefaultsView: View {
                                       + AgentDefaultsDetailView.modeOptions(modes),
                                   selection: mode == nil ? AgentDefaults.inherit
                                       : (mode == "pro" && modes.pro) || (mode == "cyber" && modes.cyber) ? mode! : "standard") { v in
-                        await save(AgentDefaults.setSubagent(defaults, "exec", field: "reasoningMode", v))
+                        await save(AgentDefaults.setSubagent(defaults, field: "reasoningMode", v))
                     }
                 }
                 if let ultrafast = AgentDefaultsDetailView.ultrafastOffer(model: p?["modelString"]?.string, routing: routing) {
@@ -242,21 +230,17 @@ struct SubagentDefaultsView: View {
                 // TasksSection.tsx getCacheTtlProps("exec", agent, "subagent")
                 SettingPicker(title: "Prompt cache", detail: "Anthropic models only", options: AgentDefaults.cacheTTLOptions,
                               selection: p?["cacheTtl"]?.string ?? AgentDefaults.inherit) { v in
-                    await save(AgentDefaults.setSubagent(defaults, "exec", field: "cacheTtl", v))
+                    await save(AgentDefaults.setSubagent(defaults, field: "cacheTtl", v))
                 }
             } footer: {
                 SettingsFooter("Inherit follows the calling chat's Exec settings.")
             }
         }
-        .surfaceList()
-        .navigationTitle("Exec sub-agents")
-        .navigationBarTitleDisplayMode(.inline)
+        .settingsSubpage("Exec sub-agents")
         .saveErrorAlert(s)
     }
 
     private func save(_ next: JSONValue) async {
-        await s.send(AgentDefaults.saveCall(next)) { c in
-            c = c.mergePatched(with: ["agentAiDefaults": .null]).mergePatched(with: ["agentAiDefaults": next])
-        }
+        await s.send(AgentDefaults.saveCall(next), replacing: "agentAiDefaults", with: next)
     }
 }

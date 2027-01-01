@@ -92,9 +92,8 @@ nonisolated enum ModelIdentity {
     /// models.ts getExplicitGatewayPrefix.
     static func explicitGatewayPrefix(_ model: String) -> String? {
         let t = model.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let i = t.firstIndex(of: ":"), i != t.startIndex, t.index(after: i) != t.endIndex else { return nil }
-        let p = String(t[..<i])
-        return ProviderDefinitions.all[p]?.kind == .gateway ? p : nil
+        guard let (provider, _) = splitColon(t) else { return nil }
+        return ProviderDefinitions.all[provider]?.kind == .gateway ? provider : nil
     }
 
     /// normalizeModelInput.ts: alias, then canonical unless an explicit gateway; nil when invalid.
@@ -103,8 +102,7 @@ nonisolated enum ModelIdentity {
         guard !trimmed.isEmpty else { return nil }
         let resolved = resolveAlias(trimmed).trimmingCharacters(in: .whitespacesAndNewlines)
         let selected = explicitGatewayPrefix(resolved) != nil ? resolved : normalizeToCanonical(resolved)
-        guard let i = selected.firstIndex(of: ":"), i != selected.startIndex, selected.index(after: i) != selected.endIndex,
-              selected[selected.index(after: i)] != ":" else { return nil }
+        guard let (_, modelId) = splitColon(selected), modelId.first != ":" else { return nil }
         return selected
     }
 
@@ -335,9 +333,9 @@ nonisolated struct ProviderRouting {
     }
 
     /// findActiveRouteContext's route provider, or nil when nothing configured serves the model.
-    private func findActive(_ p: Parsed, overrides: [String: String]) -> String? {
+    private func findActive(_ p: Parsed) -> String? {
         if let g = p.explicitGateway, let id = p.explicitGatewayModelId, isConfigured(g), isGatewayModelAccessible(g, id) { return g }
-        let override = overrides["\(p.origin):\(p.originModelId)"]
+        let override = routeOverrides["\(p.origin):\(p.originModelId)"]
         if override == "direct" || override == p.origin, let d = direct(p) { return d }
         if let override, let g = viaGateway(p, override) { return g }
         for route in routePriority {
@@ -351,9 +349,9 @@ nonisolated struct ProviderRouting {
     }
 
     /// resolve.ts resolveRoute's routeProvider (the origin when nothing is configured).
-    func resolveRouteProvider(_ model: String, overrides: [String: String]? = nil) -> (provider: String, origin: String) {
+    func resolveRouteProvider(_ model: String) -> (provider: String, origin: String) {
         let p = Self.parse(model)
-        return (findActive(p, overrides: overrides ?? routeOverrides) ?? p.origin, p.origin)
+        return (findActive(p) ?? p.origin, p.origin)
     }
 
     /// useRouting.resolveEffectiveRoute: "direct" or the gateway that serves the raw selection.

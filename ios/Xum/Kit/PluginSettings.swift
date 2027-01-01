@@ -48,27 +48,17 @@ struct PluginGitSource: Equatable {
     let refType: String
     let subpath: String?
 
-    init(type: String, url: String, ref: String, refType: String, subpath: String?) {
-        self.type = type
-        self.url = url
-        self.ref = ref
-        self.refType = refType
-        self.subpath = subpath
-    }
-
-    init?(json: JSONValue?) {
-        guard let url = json?["url"]?.string, let ref = json?["ref"]?.string else { return nil }
-        type = json?["type"]?.string ?? "git"
-        self.url = url
-        self.ref = ref
-        refType = json?["refType"]?.string ?? "branch"
-        subpath = json?["subpath"]?.string
-    }
-
     var json: JSONValue {
         var o: [String: JSONValue] = ["type": .string(type), "url": .string(url), "ref": .string(ref), "refType": .string(refType)]
         if let subpath { o["subpath"] = .string(subpath) }
         return .object(o)
+    }
+}
+
+extension PluginGitSource {
+    init?(json: JSONValue?) {
+        guard let url = json?["url"]?.string, let ref = json?["ref"]?.string else { return nil }
+        self.init(type: json?["type"]?.string ?? "git", url: url, ref: ref, refType: json?["refType"]?.string ?? "branch", subpath: json?["subpath"]?.string)
     }
 }
 
@@ -264,21 +254,9 @@ struct PluginUpdateReview: Identifiable, Equatable {
 
     /// The component references the review showed; confirming sends exactly these (#6498).
     var reviewed: [PluginComponentRef] { changes.compactMap(\.component) }
-}
 
-/// Ties an update confirmation to the exact trees the user reviewed (`AgentPluginUpdateConsentSchema`).
-struct PluginUpdateConsent: Equatable {
-    let fromSha: String
-    let toSha: String
-    let reviewed: [PluginComponentRef]
-
-    init(review: PluginUpdateReview) {
-        fromSha = review.fromSha
-        toSha = review.toSha
-        reviewed = review.reviewed
-    }
-
-    var json: JSONValue {
+    /// Ties an update confirmation to the exact trees the user reviewed (`AgentPluginUpdateConsentSchema`).
+    var consent: JSONValue {
         ["fromSha": .string(fromSha), "toSha": .string(toSha), "reviewed": .array(reviewed.map(\.json))]
     }
 }
@@ -705,8 +683,8 @@ enum PluginCalls {
     static func previewUpdate(_ name: String) -> SettingsCall { SettingsCall("agentPlugins/previewUpdate", ["name": .string(name)]) }
 
     /// The per-plugin Update: `consent` is null for an update without capability changes.
-    static func update(_ name: String, consent: PluginUpdateConsent?) -> SettingsCall {
-        SettingsCall("agentPlugins/update", ["name": .string(name), "consent": consent?.json ?? .null])
+    static func update(_ name: String, reviewed: PluginUpdateReview?) -> SettingsCall {
+        SettingsCall("agentPlugins/update", ["name": .string(name), "consent": reviewed?.consent ?? .null])
     }
 
     /// Update all sends no consent at all: it applies only updates whose review has no changes.
@@ -720,21 +698,6 @@ enum PluginCalls {
         SettingsCall("agentPlugins/confirmComponentReview", [
             "name": .string(review.name), "expectedLockedSha": .string(review.fromSha), "reviewed": .array(review.reviewed.map(\.json)),
         ])
-    }
-}
-
-/// A Result route's answer: its value, or the error of a `{success: false}` refusal.
-enum PluginOutcome {
-    case ok(JSONValue)
-    case refused(String)
-
-    /// APIClient throws a refusal as `.rejected`; a transport failure still throws.
-    static func of(_ perform: (SettingsCall) async throws -> JSONValue, _ call: SettingsCall) async throws -> PluginOutcome {
-        do {
-            return .ok(try await perform(call))
-        } catch APIError.rejected(let message) {
-            return .refused(message)
-        }
     }
 }
 
@@ -794,10 +757,7 @@ enum PluginSettings {
     static func displayRepoUrl(_ url: String) -> String {
         var s = url
         if s.hasPrefix("https://") { s.removeFirst("https://".count) }
-        if let r = s.range(of: "^git@([^:]+):", options: .regularExpression) {
-            let host = s[r].dropFirst("git@".count).dropLast()
-            s.replaceSubrange(r, with: host + "/")
-        }
+        s = s.replacingOccurrences(of: "^git@([^:]+):", with: "$1/", options: .regularExpression)
         if s.hasSuffix(".git") { s.removeLast(4) }
         return s
     }
@@ -1089,18 +1049,12 @@ enum PluginSettings {
         for name in names(.updateAvailable) {
             onProgress(name)
             do {
-                switch try await PluginOutcome.of(perform, PluginCalls.previewUpdate(name)) {
-                case .refused(let error):
-                    result.failures.append(.init(name: name, error: error))
-                case .ok(let json):
-                    guard let review = PluginUpdateReview(json: json["data"]) else { throw APIError.decoding }
-                    if !review.changes.isEmpty {
-                        result.reviews.append(review)
-                    } else if case .refused(let error) = try await PluginOutcome.of(perform, PluginCalls.updateWithoutConsent(name)) {
-                        result.failures.append(.init(name: name, error: error))
-                    } else {
-                        result.updated.append(name)
-                    }
+                guard let review = PluginUpdateReview(json: try await perform(PluginCalls.previewUpdate(name))["data"]) else { throw APIError.decoding }
+                if review.changes.isEmpty {
+                    _ = try await perform(PluginCalls.updateWithoutConsent(name))
+                    result.updated.append(name)
+                } else {
+                    result.reviews.append(review)
                 }
             } catch {
                 result.failures.append(.init(name: name, error: error.localizedDescription))

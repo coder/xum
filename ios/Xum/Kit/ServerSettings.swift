@@ -18,6 +18,12 @@ struct SettingOption: Hashable {
     let label: String
 }
 
+/// Why typed text is not a value a setting takes.
+struct SettingInputError: Error, Equatable {
+    let message: String
+    init(_ message: String) { self.message = message }
+}
+
 nonisolated extension JSONValue {
     /// RFC 7386 merge patch, as the server applies `config.updateUserPreferences` patches: objects
     /// merge key by key, `null` removes a key, anything else replaces.
@@ -442,6 +448,18 @@ final class ServerSettingsStore: RPCClient {
         await send([call], from: origin, optimistic: optimistic)
     }
 
+    /// `send` with a merge patch of the config as its optimistic update.
+    @discardableResult
+    func send(_ call: SettingsCall, from origin: SettingsWriteOrigin = .settingsPage, patch: JSONValue) async -> Bool {
+        await send([call], from: origin) { $0 = $0.mergePatched(with: patch) }
+    }
+
+    /// `send` of a call that replaces `field` whole: a merge would keep the keys `value` dropped.
+    @discardableResult
+    func send(_ call: SettingsCall, replacing field: String, with value: JSONValue) async -> Bool {
+        await send([call]) { $0 = $0.mergePatched(with: [field: .null]).mergePatched(with: [field: value]) }
+    }
+
     func setPreference(_ path: [String], _ value: JSONValue, from origin: SettingsWriteOrigin = .settingsPage) async {
         await patchPreferences(JSONValue.nested(path, value), from: origin)
     }
@@ -452,15 +470,11 @@ final class ServerSettingsStore: RPCClient {
         let server = currentServerID()
         if config == nil { await load(serverID: server) }
         guard currentServerID() == server else { return }
-        await send(SettingsCalls.preferences(patch), from: origin) { c in
-            c = c.mergePatched(with: ["userPreferences": patch])
-        }
+        await send(SettingsCalls.preferences(patch), from: origin, patch: ["userPreferences": patch])
     }
 
     func setToggle(_ toggle: ConfigToggle, _ enabled: Bool) async {
-        await send(SettingsCalls.toggle(toggle, enabled)) { c in
-            c = c.mergePatched(with: [toggle.rawValue: .bool(enabled)])
-        }
+        await send(SettingsCalls.toggle(toggle, enabled), patch: [toggle.rawValue: .bool(enabled)])
     }
 }
 
