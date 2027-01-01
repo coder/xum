@@ -9,7 +9,7 @@ struct SidebarLayoutTests {
         let activity = WorkspaceActivity(json: ["recency": .number(Date().addingTimeInterval(-180).timeIntervalSince1970 * 1000)])
         let workspace = try #require(Workspace(json: ["id": "app", "name": "App"]))
         func timeEdge(parent: Bool) throws -> Int {
-            let row = WorkspaceRow(workspace: workspace, activity: activity, attention: nil, selected: false,
+            let row = WorkspaceRow(workspace: workspace, activity: activity, attention: nil,
                                    diff: (1, 1), sidebar: true, disclosure: parent ? (false, {}) : nil)
                 .frame(width: 344, height: 52)
                 .environment(\.dynamicTypeSize, .large)

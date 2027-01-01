@@ -305,11 +305,6 @@ enum BackupSettings {
         var pluginRemoval: PluginRemoval?
         var snapshotPath: String?
 
-        init(code: String, message: String) {
-            self.code = code
-            self.message = message
-        }
-
         init(_ v: JSONValue?) {
             if let s = v?.string {
                 message = s

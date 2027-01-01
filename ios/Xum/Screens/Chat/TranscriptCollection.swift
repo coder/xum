@@ -33,10 +33,6 @@ final class TranscriptController {
     func revealRow(_ id: String, toolCallId: String? = nil, animated: Bool = true) {
         viewController?.revealRow(id, toolCallId: toolCallId, animated: animated)
     }
-    /// Cancels any pending reveal waiting for a snapshot apply.
-    func cancelPendingReveal() {
-        viewController?.cancelPendingReveal()
-    }
 }
 
 /// Reports a sub-element's vertical frame (in the hosting cell's coordinate space) back to
@@ -397,11 +393,6 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
         activeReveal = nil
         scroller.holdPlace()
         reportScrolled()
-    }
-
-    func cancelPendingReveal() {
-        pendingReveal = nil
-        activeReveal = nil
     }
 
     func revealRow(_ id: String, toolCallId: String? = nil, animated: Bool) {

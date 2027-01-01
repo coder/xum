@@ -87,8 +87,6 @@ struct ContextBreakdown: Hashable, Sendable {
         }
         totalTokens = j["totalTokens"]?.int ?? 0
     }
-
-    var isEmpty: Bool { totalTokens == 0 }
 }
 
 /// What compaction attaches to the next message (`workspace.getPostCompactionState`): the plan

@@ -362,7 +362,6 @@ struct TreatAsPicker: View {
 /// catalogue.
 struct AddModelView: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.dismiss) private var dismiss
     let providers: ProvidersModel
     /// The web keeps the last provider in browser storage (`lastCustomModelProvider`).
     @AppStorage("xum.lastCustomModelProvider") private var provider = ""

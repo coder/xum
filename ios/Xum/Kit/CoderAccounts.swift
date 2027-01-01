@@ -23,8 +23,6 @@ nonisolated struct CoderAccount: Codable, Hashable, Sendable {
     /// The deployment's wildcard app host as last read (empty: none), so a pasted app URL can
     /// be matched to this account without asking anyone.
     var appHost: String?
-
-    var label: String { ServerAddress.label(deployment) }
 }
 
 /// Coder's REST API on one deployment, with a Coder token.

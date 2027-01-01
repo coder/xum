@@ -98,8 +98,6 @@ enum XumTextStyle: CaseIterable, Sendable {
         }
     }
 
-    var font: Font { Font.custom(spec.face.rawValue, size: spec.size, relativeTo: spec.relativeTo) }
-
     /// The style's face at an explicit size, still scaling with Dynamic Type.
     func font(size: CGFloat) -> Font { Font.custom(spec.face.rawValue, size: size, relativeTo: spec.relativeTo) }
 

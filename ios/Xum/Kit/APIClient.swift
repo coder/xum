@@ -464,10 +464,6 @@ struct APIClient: RPCClient, Sendable {
 struct ServerVersion: Codable, Hashable, Sendable {
     var gitDescribe: String
     var gitCommit: String
-    init(json: JSONValue) {
-        gitDescribe = json["git_describe"]?.string ?? "unknown"
-        gitCommit = json["git_commit"]?.string ?? ""
-    }
 
     /// Xum's `/version` answers `{ git_commit, git_describe, buildTime, mode }`; anything without a
     /// `git_describe` string is some other server.

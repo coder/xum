@@ -489,8 +489,6 @@ final class PRBadgeStore {
         self.init(workspaceId: workspaceId, runtimeKind: runtimeKind, call: client.call)
     }
 
-    private var ws: JSONValue { ["workspaceId": .string(workspaceId)] }
-
     private func body(_ script: String, timeout: Double) -> JSONValue {
         ["workspaceId": .string(workspaceId), "script": .string(script),
          "options": ["timeout_secs": .number(timeout), "cwdMode": .string("repo-root")]]

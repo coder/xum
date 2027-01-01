@@ -41,7 +41,6 @@ enum ServerStatus: Equatable, Sendable {
     var isConnected: Bool { if case .connected = self { true } else { false } }
     var isOffline: Bool { if case .offline = self { true } else { false } }
     var signInReason: SignInReason? { if case .signInNeeded(let r) = self { r } else { nil } }
-    var latencyMs: Int? { if case .connected(let ms, _, _) = self { ms } else { nil } }
     var version: String? { if case .connected(_, let v, _) = self { v } else { nil } }
 }
 

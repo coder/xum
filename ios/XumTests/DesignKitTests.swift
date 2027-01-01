@@ -61,7 +61,7 @@ struct DesignKitTests {
             guard case .object(var o) = workspaceJSON("w") else { fatalError() }
             o["heartbeat"] = ["enabled": .bool(heartbeat)]
             let activity = WorkspaceActivity(json: ["streaming": .bool(streaming), "activeBashMonitorCount": .number(Double(monitors))])
-            let text = WorkspaceRow(workspace: Workspace(json: .object(o))!, activity: activity, attention: attention, selected: false).accessibilityText
+            let text = WorkspaceRow(workspace: Workspace(json: .object(o))!, activity: activity, attention: attention).accessibilityText
             return text.components(separatedBy: ", ")[1]
         }
         #expect(row(streaming: true, monitors: 1, heartbeat: true) == "Running")

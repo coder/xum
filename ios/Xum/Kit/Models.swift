@@ -3,17 +3,6 @@ import Synchronization
 
 enum RuntimeKind: String, Sendable, CaseIterable {
     case worktree, local, ssh, docker, devcontainer, coder, unknown
-    var label: String {
-        switch self {
-        case .worktree: "Worktree"
-        case .local: "Local"
-        case .ssh: "SSH"
-        case .docker: "Docker"
-        case .devcontainer: "Dev container"
-        case .coder: "Coder"
-        case .unknown: "Runtime"
-        }
-    }
 }
 
 struct Workspace: Identifiable, Hashable, Sendable {
@@ -521,16 +510,6 @@ nonisolated enum ModelName {
 
 enum ThinkingLevel: String, CaseIterable, Sendable {
     case off, low, medium, high, xhigh, max
-    var chip: String {
-        switch self {
-        case .off: "OFF"
-        case .low: "LOW"
-        case .medium: "MED"
-        case .high: "HIGH"
-        case .xhigh: "XHIGH"
-        case .max: "MAX"
-        }
-    }
     /// One line under the picker's Effort control.
     var explanation: String {
         switch self {

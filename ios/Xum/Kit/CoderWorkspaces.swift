@@ -41,10 +41,6 @@ nonisolated struct CoderLink: Codable, Hashable, Sendable {
     /// `workspace.agent` as Coder writes it.
     var workspaceLabel: String { "\(workspaceName).\(agentName)" }
 
-    /// A workspace port rather than an app: `appSlug` is the port, with `s` when Coder talks
-    /// HTTPS to it.
-    var port: CoderPort? { CoderPort(slug: appSlug) }
-
     private static func port(_ url: URL) -> Int? {
         url.port ?? (url.scheme?.lowercased() == "https" ? 443 : url.scheme?.lowercased() == "http" ? 80 : nil)
     }
