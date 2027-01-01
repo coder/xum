@@ -201,9 +201,9 @@ enum ModelSettings {
 
     /// useRouting resolveAutoRoute: the priority walk alone.
     static func resolveAutoRoute(_ fullId: String, _ routing: ProviderRouting) -> RouteChoice {
-        let r = routing.resolveRouteProvider(ModelIdentity.normalizeToCanonical(fullId), overrides: [:])
-        let route = r.provider == r.origin ? "direct" : r.provider
-        return RouteChoice(route: route, isAuto: true, displayName: ProviderSettings.routeDisplayName(route))
+        var auto = routing
+        auto.routeOverrides = [:]
+        return resolveRoute(fullId, auto)
     }
 
     /// setRouteOverride: nil clears the canonical key.
@@ -530,14 +530,9 @@ enum AutoRouting {
         Tier(id: "extreme", label: "Extreme", description: "Architecture or design work, ambiguous requirements, or large cross-cutting changes"),
     ]
 
-    /// models.ts isValidModelFormat: `provider:model` with both parts non-empty.
-    static func isValidModel(_ s: String) -> Bool {
-        guard let i = s.firstIndex(of: ":") else { return false }
-        return i != s.startIndex && s.index(after: i) != s.endIndex
-    }
-
+    /// `provider:model` with both parts non-empty (models.ts isValidModelFormat) and a provider that can evaluate.
     static func isEvaluationModel(_ s: String) -> Bool {
-        isValidModel(s) && evaluationProviders.contains(String(s[..<s.firstIndex(of: ":")!]))
+        ModelIdentity.splitColon(s).map { evaluationProviders.contains($0.0) } == true
     }
 
     /// The config the server returns is already normalized; this only reads it, falling back to
