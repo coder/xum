@@ -129,7 +129,7 @@ struct PRStackMenuRows: View {
                     .foregroundStyle(PRBadgeViews.color(row.color))
             }
             // A branch without a PR (or the trunk) is information, not an action.
-            .disabled(branch.pr?.url == nil)
+            .disabled(branch.pr?.url.flatMap(URL.init(string:)) == nil)
         }
         Button {} label: { Label(stack.trunk, systemImage: "arrow.triangle.branch") }
             .disabled(true)
