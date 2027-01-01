@@ -36,7 +36,7 @@ struct GoalTab: View {
             if let goal {
                 card(goal)
             } else if isChild {
-                note("No goal is set for this workspace.")
+                EmptyNote(icon: "target", text: "No goal is set for this workspace.", inset: 0)
             } else {
                 GoalCreateForm(store: store)
             }
@@ -330,15 +330,6 @@ struct GoalTab: View {
     private func limits(_ goal: GoalSnapshot) -> String {
         let cost = goal.budgetCents.map { GoalFormat.cents(goal.costCents) + " of " + GoalFormat.cents($0) } ?? GoalFormat.cents(goal.costCents)
         return goal.turnCap.map { cost + " · \($0) turns" } ?? cost
-    }
-
-    private func note(_ text: String) -> some View {
-        VStack(spacing: 10) {
-            Image(systemName: "target").font(.system(size: 26)).foregroundStyle(XumColor.contentSecondary)
-            Text(text).textStyle(.callout).foregroundStyle(XumColor.contentSecondary).multilineTextAlignment(.center)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 40)
     }
 }
 

@@ -287,6 +287,8 @@ struct InfoSection<Content: View>: View {
 struct EmptyNote: View {
     let icon: String
     let text: String
+    /// The side padding; the Goal, Memory and Workflows tabs use none.
+    var inset: CGFloat = 20
 
     var body: some View {
         VStack(spacing: 10) {
@@ -295,7 +297,7 @@ struct EmptyNote: View {
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 40)
-        .padding(.horizontal, 20)
+        .padding(.horizontal, inset)
     }
 }
 
