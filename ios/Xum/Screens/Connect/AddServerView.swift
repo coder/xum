@@ -25,7 +25,7 @@ struct AddServerView: View {
     var body: some View {
         Form {
             Section {
-                AddressField(checker: checker, onSubmit: next)
+                AddressField(text: $checker.text, onSubmit: next)
             } header: {
                 Text("Address")
             } footer: {

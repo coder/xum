@@ -426,7 +426,7 @@ struct AddAddressView: View {
     var body: some View {
         Form {
             Section {
-                AddressField(checker: checker)
+                AddressField(text: $checker.text)
             } footer: {
                 AddressHelp(checker: checker)
             }

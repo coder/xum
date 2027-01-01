@@ -79,13 +79,13 @@ extension AddressCheck {
 
 /// Address text field with Paste and Clear. The clipboard is read only on the Paste tap.
 struct AddressField: View {
-    @Bindable var checker: AddressChecker
-    var placeholder = "devbox.example.net:3000"
+    @Binding var text: String
+    var clears = true
     var onSubmit: () -> Void = {}
 
     var body: some View {
         HStack(spacing: 8) {
-            TextField(placeholder, text: $checker.text)
+            TextField("devbox.example.net:3000", text: $text)
                 .font(.geistMono(15))
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
@@ -94,15 +94,15 @@ struct AddressField: View {
                 .submitLabel(.continue)
                 .onSubmit(onSubmit)
                 .accessibilityLabel("Server address")
-            if !checker.text.isEmpty {
-                Button { checker.text = "" } label: {
+            if clears, !text.isEmpty {
+                Button { text = "" } label: {
                     Image(systemName: "xmark.circle.fill").foregroundStyle(XumColor.contentSecondary)
                 }
                 .buttonStyle(.borderless)
                 .accessibilityLabel("Clear address")
             }
             PasteButton(payloadType: String.self) { strings in
-                if let s = strings.first { checker.text = s.trimmingCharacters(in: .whitespacesAndNewlines) }
+                if let s = strings.first { text = s.trimmingCharacters(in: .whitespacesAndNewlines) }
             }
             .labelStyle(.titleOnly)
             .buttonBorderShape(.capsule)
