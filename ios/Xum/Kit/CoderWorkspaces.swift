@@ -54,7 +54,7 @@ nonisolated struct CoderWorkspace: Equatable, Sendable, Identifiable {
     /// `latest_build.status`: pending, starting, running, stopping, stopped, failed, canceling,
     /// canceled, deleting, deleted.
     var status: String
-    var transition: String
+    var transition: String = "start"
     var agents: [Agent]
 
     struct Agent: Equatable, Sendable {
@@ -79,16 +79,9 @@ nonisolated struct CoderWorkspace: Equatable, Sendable, Identifiable {
         /// Served through the app proxy: an external app is a link and a command app a terminal.
         var isHTTP: Bool { !external && (command ?? "").isEmpty }
     }
+}
 
-    init(id: String, name: String, ownerName: String, status: String, transition: String = "start", agents: [Agent]) {
-        self.id = id
-        self.name = name
-        self.ownerName = ownerName
-        self.status = status
-        self.transition = transition
-        self.agents = agents
-    }
-
+nonisolated extension CoderWorkspace {
     init?(json: JSONValue) {
         guard let id = json["id"]?.string, let name = json["name"]?.string else { return nil }
         self.id = id
@@ -236,7 +229,9 @@ nonisolated struct CoderAppAddress: Equatable, Sendable {
     private static let name = "[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*"
     private static var subdomain: Regex<AnyRegexOutput> { try! Regex("^(\(name))(?:--(\(name)))?--(\(name))--(\(name))$") }
     private static var portLabel: Regex<AnyRegexOutput> { try! Regex("^[0-9]{4,5}s?$") }
+}
 
+nonisolated extension CoderAppAddress {
     /// `({prefix}---)?{slug or port}[--{agent}]--{workspace}--{owner}`. Coder keeps the agent
     /// only for 4 and 5 digit ports and requires it there.
     init?(subdomainLabel raw: String) {
@@ -262,13 +257,6 @@ nonisolated struct CoderAppAddress: Equatable, Sendable {
         let slug = parts[3].removingPercentEncoding ?? parts[3]
         guard !owner.isEmpty, let workspace = target.first, !workspace.isEmpty, CoderPort(slug: slug) == nil else { return nil }
         self.init(slugOrPort: slug, agent: target.count == 2 ? target[1] : nil, workspace: workspace, owner: owner)
-    }
-
-    init(slugOrPort: String, agent: String?, workspace: String, owner: String) {
-        self.slugOrPort = slugOrPort
-        self.agent = agent
-        self.workspace = workspace
-        self.owner = owner
     }
 }
 

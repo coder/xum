@@ -253,19 +253,7 @@ extension AppModel {
 struct WorkspaceActionItems: View {
     let workspace: Workspace
     let groups: [[WorkspaceAction]]
-    let editChatOrder: (() -> Void)?
-
-    init(workspace: Workspace, groups: [[WorkspaceAction]], editChatOrder: (() -> Void)? = nil) {
-        self.workspace = workspace
-        self.groups = groups
-        self.editChatOrder = editChatOrder
-    }
-
-    /// The menu for one surface: `.chat` for the open chat, `.list` with the row's unread state.
-    /// `runtimeStatus` gates the Stop container row (a running devcontainer only).
-    init(workspace: Workspace, surface: WorkspaceAction.Surface, unread: Bool = false, runtimeStatus: String? = nil) {
-        self.init(workspace: workspace, groups: WorkspaceAction.groups(workspace, surface: surface, unread: unread, runtimeStatus: runtimeStatus))
-    }
+    var editChatOrder: (() -> Void)?
 
     var body: some View {
         ForEach(Array(groups.enumerated()), id: \.offset) { i, group in
@@ -277,6 +265,14 @@ struct WorkspaceActionItems: View {
                 }
             }
         }
+    }
+}
+
+extension WorkspaceActionItems {
+    /// The menu for one surface: `.chat` for the open chat, `.list` with the row's unread state.
+    /// `runtimeStatus` gates the Stop container row (a running devcontainer only).
+    init(workspace: Workspace, surface: WorkspaceAction.Surface, unread: Bool = false, runtimeStatus: String? = nil) {
+        self.init(workspace: workspace, groups: WorkspaceAction.groups(workspace, surface: surface, unread: unread, runtimeStatus: runtimeStatus))
     }
 }
 

@@ -21,13 +21,9 @@ struct StatusAppearance: Equatable {
     static let done = StatusAppearance(label: "Done", glyph: .symbol("checkmark"), color: XumColor.success)
     static let idle = StatusAppearance(label: "Idle", glyph: .symbol("circle"), color: XumColor.contentSecondary)
     static let chat = StatusAppearance(label: "Idle", glyph: .symbol("bubble.left"), color: XumColor.contentSecondary)
+}
 
-    init(label: String, glyph: Glyph, color: Color) {
-        self.label = label
-        self.glyph = glyph
-        self.color = color
-    }
-
+extension StatusAppearance {
     init(streaming: Bool, attention: Attention?, todosDone: Bool, scratch: Bool) {
         if streaming {
             self = .working

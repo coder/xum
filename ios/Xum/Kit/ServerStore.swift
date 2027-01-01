@@ -4,7 +4,7 @@ import Observation
 /// A saved server (docs/01 §3): its addresses and how this device signs in. The secret itself is
 /// only in Keychain.
 struct ServerRecord: Codable, Identifiable, Hashable, Sendable {
-    var id: String
+    var id: String = UUID().uuidString
     var name: String
     /// Never empty; the user's order of preference.
     var addresses: [ServerAddress]
@@ -15,27 +15,11 @@ struct ServerRecord: Codable, Identifiable, Hashable, Sendable {
     var sessionCreatedAt: Date?
     /// The Bonjour instance name last seen for this server.
     var bonjourName: String?
-    var addedAt: Date
+    var addedAt: Date = Date()
     var lastVersion: String?
     var lastConnectedAt: Date?
     /// Set for a server added with "Connect with Coder": reached through that workspace app.
     var coder: CoderLink?
-
-    init(id: String = UUID().uuidString, name: String, addresses: [ServerAddress], credentialKind: CredentialKind,
-         credentialHint: String? = nil, sessionCreatedAt: Date? = nil, bonjourName: String? = nil,
-         addedAt: Date = Date(), lastVersion: String? = nil, lastConnectedAt: Date? = nil, coder: CoderLink? = nil) {
-        self.id = id
-        self.name = name
-        self.addresses = addresses
-        self.credentialKind = credentialKind
-        self.credentialHint = credentialHint
-        self.sessionCreatedAt = sessionCreatedAt
-        self.bonjourName = bonjourName
-        self.addedAt = addedAt
-        self.lastVersion = lastVersion
-        self.lastConnectedAt = lastConnectedAt
-        self.coder = coder
-    }
 
     /// The preferred address.
     var baseURL: URL { addresses[0].url }
@@ -55,7 +39,9 @@ struct ServerRecord: Codable, Identifiable, Hashable, Sendable {
 
     /// Whether this came from the v1 shape, so the store writes the migrated file once.
     private(set) var decodedFromV1 = false
+}
 
+extension ServerRecord {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
@@ -109,9 +95,7 @@ struct ServerRecord: Codable, Identifiable, Hashable, Sendable {
     }
 
     func hash(into h: inout Hasher) { h.combine(id) }
-}
 
-extension ServerRecord {
     /// Whether a pasted Xum link is for this server. In a Coder workspace `xum server` prints its
     /// link with the workspace's own address (`http://localhost:4555/?token=...`), never the Coder
     /// URL, so there a loopback link counts too.
