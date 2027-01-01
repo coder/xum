@@ -109,15 +109,11 @@ final class CreationDraftStore {
                 maybeSaved = false
                 stored = nil
                 createdAt = 0
-                if pendingSave?["text"] == nil { text = "" }
-                if pendingSave?["attachments"] == nil { attachments = [] }
-                if pendingSave?["projectPath"] == nil { projectPath = nil }
-                if pendingSave?["subProjectPath"] == nil { subProjectPath = nil }
+                fillUnedited(from: nil)
             }
             resumeWrites()
             return
         }
-        let remote = record["text"]?.string ?? ""
         loaded = true
         persisted = true
         stored = record
@@ -127,25 +123,22 @@ final class CreationDraftStore {
         // fills only the fields no edit touched. A clean local text is a previous load's copy
         // of the record: the fresh record replaces it exactly (the web's fetch() does), so an
         // edit another client made since shows instead of joining behind stale content.
-        let pending = pendingSave
-        if pending?["text"] == nil {
-            text = remote
-        }
-        if pending?["attachments"] == nil {
-            attachments = (record["attachments"]?.array ?? []).compactMap(DraftAttachment.init(json:))
-        }
-        if pending?["projectPath"] == nil {
-            projectPath = record["projectPath"]?.string
-        }
-        if pending?["subProjectPath"] == nil {
-            subProjectPath = record["subProjectPath"]?.string
-        }
+        fillUnedited(from: record)
         resumeWrites()
     }
 
-    /// Edits made while no write was allowed start saving now. The debounced task that
-    /// scheduled them was cancelled by startWrite's no-op, so without this they wait until
-    /// the next edit (or never, on a failed load, which is fine: nothing is written there).
+    /// The fields no unsaved edit touched take the record's values; nil blanks them.
+    private func fillUnedited(from record: JSONValue?) {
+        if pendingSave?["text"] == nil { text = record?["text"]?.string ?? "" }
+        if pendingSave?["attachments"] == nil { attachments = (record?["attachments"]?.array ?? []).compactMap(DraftAttachment.init(json:)) }
+        if pendingSave?["projectPath"] == nil { projectPath = record?["projectPath"]?.string }
+        if pendingSave?["subProjectPath"] == nil { subProjectPath = record?["subProjectPath"]?.string }
+    }
+
+    /// Saves the pending edits after the debounce. Edits made while no write was allowed need this
+    /// once it is: the debounced task that scheduled them was cancelled by startWrite's no-op, so
+    /// they would wait until the next edit (or never, on a failed load, which is fine: nothing is
+    /// written there).
     private func resumeWrites() {
         guard pendingSave != nil, saveError == nil else { return }
         saveTask?.cancel()
@@ -219,12 +212,7 @@ final class CreationDraftStore {
         generation += 1
         // An edit may correct a refused save: try again with it.
         saveError = nil
-        saveTask?.cancel()
-        saveTask = Task { [weak self] in
-            try? await Task.sleep(for: Self.saveDelay)
-            guard !Task.isCancelled else { return }
-            self?.startWrite()
-        }
+        resumeWrites()
     }
 
     private func startWrite() {
@@ -267,7 +255,7 @@ final class CreationDraftStore {
     private func fieldsToSave() -> [String: JSONValue]? {
         // A delete in flight holds the edits back: a write now would race its conditioned
         // retries and could lose the record they are about to rebuild.
-        guard var fields = pendingSave, loaded, !loadFailed, !deleting else { return nil }
+        guard var fields = pendingSave, !writingDisallowed else { return nil }
         pendingSave = nil
         guard persisted || maybeSaved || hasContent else { return nil }
         if !persisted && !maybeSaved {
@@ -306,8 +294,9 @@ final class CreationDraftStore {
                 createdAt = record["createdAt"]?.double ?? createdAt
                 saveError = nil
             } catch {
-                // A refused save (bad request) wrote nothing; anything else may have written it.
-                if !Self.isSaveRefusal(error) { maybeSaved = true }
+                // A refused save wrote nothing, and the backend refuses each with a bad request
+                // (`CreationDraftRejectedError`); anything else may have written it.
+                if case APIError.http(400, _) = error {} else { maybeSaved = true }
                 // The edits that came in while this write ran are newer than `fields`: for a
                 // field both hold, the edit wins and the refused batch only adds its other keys.
                 pendingSave = fields.merging(pendingSave ?? [:]) { _, newer in newer }
@@ -321,12 +310,6 @@ final class CreationDraftStore {
         // states resume writes explicitly on load or delete completion, so a tail restart here
         // would spin forever on a store that may never become writable.
         if pendingSave != nil, saveError == nil, !waitingForProject, !writingDisallowed { startWrite() }
-    }
-
-    /// The backend refuses every creation draft save with a bad request (`CreationDraftRejectedError`).
-    private nonisolated static func isSaveRefusal(_ error: Error) -> Bool {
-        guard let e = error as? APIError, case .http(let code, _) = e else { return false }
-        return code == 400
     }
 
     // MARK: - Delete
