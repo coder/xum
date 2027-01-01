@@ -7,8 +7,8 @@ struct WorkspaceInfoView: View {
     let store: WorkspaceInfoStore
     let chat: ChatStore?
     var onClose: () -> Void
-    /// Runs `/compact` with the composer's send options; the Compact button hides without it.
-    var onCompact: (() -> Void)?
+    /// Runs `/compact` with the composer's send options.
+    let onCompact: () -> Void
     /// The composer's model, whose compaction threshold the Stats tab edits.
     var composerModel: String?
 
@@ -19,9 +19,9 @@ struct WorkspaceInfoView: View {
     /// detail column takes over (and hides) the chat's navigation bar.
     @State private var detail: Detail?
     /// Scrolls the chat transcript to an anchored message/tool when the user taps Reveal.
-    var onRevealAnchor: ((TimelineAnchor) async -> TimelineRevealOutcome)?
+    let onRevealAnchor: (TimelineAnchor) async -> TimelineRevealOutcome
     /// Opens a child workspace when the user taps Open child workspace on a sub-agent event.
-    var onOpenChildWorkspace: ((String) -> Void)?
+    let onOpenChildWorkspace: (String) -> Void
     /// Reopens one of this chat's side chats over it; the Side chats list hides without it.
     var onOpenSideChat: ((Workspace) -> Void)?
     /// A bare `/goal complete` opens the Goal tab's completion summary editor.

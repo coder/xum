@@ -13,8 +13,8 @@ enum TimelineRevealOutcome: Equatable, Sendable {
 /// collapsed machinery/repeated runs, rule rows, pagination, and a bottom preview card with Reveal / Open child workspace.
 struct TimelineTab: View {
     let store: WorkspaceInfoStore
-    var onRevealAnchor: ((TimelineAnchor) async -> TimelineRevealOutcome)?
-    var onOpenChildWorkspace: ((String) -> Void)?
+    let onRevealAnchor: (TimelineAnchor) async -> TimelineRevealOutcome
+    let onOpenChildWorkspace: (String) -> Void
 
     @Environment(AppModel.self) private var model
     @State private var filter: TimelineFilter = .all
@@ -544,8 +544,8 @@ private struct TimelinePreviewCard: View {
     let store: WorkspaceInfoStore
     let event: TimelineEvent
     let childWorkspaceExists: Bool
-    var onRevealAnchor: ((TimelineAnchor) async -> TimelineRevealOutcome)?
-    var onOpenChildWorkspace: ((String) -> Void)?
+    let onRevealAnchor: (TimelineAnchor) async -> TimelineRevealOutcome
+    let onOpenChildWorkspace: (String) -> Void
     var onDismiss: () -> Void
 
     private enum PreviewState: Equatable {
@@ -636,15 +636,15 @@ private struct TimelinePreviewCard: View {
 
             if let anchor, anchor.hasTranscriptTarget || anchor.childWorkspaceId != nil {
                 HStack(spacing: 8) {
-                    if anchor.hasTranscriptTarget, let onRevealAnchor {
+                    if anchor.hasTranscriptTarget {
                         Button(revealing ? "Revealing…" : "Reveal in transcript") {
                             revealTask?.cancel()
-                            revealTask = Task { await performReveal(anchor, using: onRevealAnchor) }
+                            revealTask = Task { await performReveal(anchor) }
                         }
                         .buttonStyle(CardChipStyle(kind: .secondary))
                         .disabled(revealing)
                     }
-                    if let childId = anchor.childWorkspaceId, let onOpenChildWorkspace {
+                    if let childId = anchor.childWorkspaceId {
                         Button("Open child workspace") {
                             onOpenChildWorkspace(childId)
                         }
@@ -677,7 +677,7 @@ private struct TimelinePreviewCard: View {
         }
     }
 
-    private func performReveal(_ anchor: TimelineAnchor, using action: (TimelineAnchor) async -> TimelineRevealOutcome) async {
+    private func performReveal(_ anchor: TimelineAnchor) async {
         guard !revealing else { return }
         revealing = true
         revealNote = nil
@@ -685,7 +685,7 @@ private struct TimelinePreviewCard: View {
             revealing = false
             revealTask = nil
         }
-        let outcome = await action(anchor)
+        let outcome = await onRevealAnchor(anchor)
         guard !Task.isCancelled else { return }
         revealNote = switch outcome {
         case .revealed, .cancelled: nil

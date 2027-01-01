@@ -4,7 +4,7 @@ struct StatsTab: View {
     let store: WorkspaceInfoStore
     let chat: ChatStore?
     let workspace: Workspace?
-    let onCompact: (() -> Void)?
+    let onCompact: () -> Void
     let composerModel: String?
     let onOpenSideChat: ((Workspace) -> Void)?
     /// Opens the branch picker (the web BranchSelector's surface in Workspace Info).
@@ -186,11 +186,9 @@ struct StatsTab: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 8)
-            if let onCompact {
-                Button("Compact", action: onCompact)
-                    .buttonStyle(CardChipStyle(kind: .secondary))
-                    .disabled(chat?.isStreaming == true)
-            }
+            Button("Compact", action: onCompact)
+                .buttonStyle(CardChipStyle(kind: .secondary))
+                .disabled(chat?.isStreaming == true)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
