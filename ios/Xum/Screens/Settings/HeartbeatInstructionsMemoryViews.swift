@@ -286,9 +286,7 @@ struct MemoryFileView: View {
                 ProgressView().frame(maxWidth: .infinity)
             }
         }
-        .surfaceList()
-        .navigationTitle(file.name)
-        .navigationBarTitleDisplayMode(.inline)
+        .settingsSubpage(file.name)
         .toolbar {
             if inNavigationStack {
                 ToolbarItem(placement: .confirmationAction) {

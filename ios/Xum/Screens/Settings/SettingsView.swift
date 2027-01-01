@@ -35,10 +35,8 @@ struct SettingsView: View {
             deviceSection
             serverSettingsSection
         }
-        .listStyle(.insetGrouped)
         .listSectionSpacing(sidebar ? 12 : 20)
-        .scrollContentBackground(.hidden)
-        .background(XumColor.surfacePrimary.ignoresSafeArea())
+        .surfaceList()
     }
 
     // MARK: Search results
@@ -72,10 +70,8 @@ struct SettingsView: View {
                     }
                 }
             }
-            .listStyle(.insetGrouped)
             .listSectionSpacing(sidebar ? 12 : 20)
-            .scrollContentBackground(.hidden)
-            .background(XumColor.surfacePrimary.ignoresSafeArea())
+            .surfaceList()
         }
     }
 
@@ -248,8 +244,7 @@ struct SettingsView: View {
             .pickerStyle(.menu)
             .surfaceListRow(minHeight: Self.rowHeight)
         } header: {
-            SectionLabel("This \(DeviceNoun.current)")
-                .textCase(nil).padding(.horizontal, -16)
+            SettingsHeader("This \(DeviceNoun.current)")
         } footer: {
             SettingsFooter("On a hardware keyboard, Shift + Enter starts a new line. Control + Enter sends after the current turn.")
         }
@@ -267,8 +262,7 @@ struct SettingsView: View {
                     }
                 }
             } header: {
-                SectionLabel(group == .general ? "On \(serverName) · \(group.label)" : group.label)
-                    .textCase(nil).padding(.horizontal, -16)
+                SettingsHeader(group == .general ? "On \(serverName) · \(group.label)" : group.label)
             } footer: {
                 if group == .advanced {
                     Text("Read from \(serverName). Xum for iOS v\(Self.appVersion).")

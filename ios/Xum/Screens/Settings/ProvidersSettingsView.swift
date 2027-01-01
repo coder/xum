@@ -97,9 +97,7 @@ struct RoutePriorityView: View {
             } footer: { SettingsFooter("Drag to choose gateway order for auto routing.") }
         }
         .environment(\.editMode, .constant(.active))
-        .surfaceList()
-        .navigationTitle("Route priority")
-        .navigationBarTitleDisplayMode(.inline)
+        .settingsSubpage("Route priority")
         .saveErrorAlert(s)
     }
 }
@@ -176,9 +174,7 @@ struct ProviderDetailView: View {
             if provider == "openai" { openAISections }
             if provider == "xai" { xaiSection }
         }
-        .surfaceList()
-        .navigationTitle(providers.displayName(provider))
-        .navigationBarTitleDisplayMode(.inline)
+        .settingsSubpage(providers.displayName(provider))
         .onDisappear {
             // Like the web's unmount cleanup, a pending device login stops with the page.
             if let id = flowIds["copilotOauth"], copilot.inProgress { Task { _ = try? await s.perform(ProviderCalls.flow("copilotOauth", "cancelDeviceFlow", flowId: id)) } }
@@ -733,9 +729,7 @@ struct TypeSafeKeyView: View {
                 SettingsFooter("Evaluation-only credential for Auto model and thinking routing. Also read from TYPESAFE_API_KEY, TYPESAFE_AI_API_KEY, JEV_API_KEY.")
             }
         }
-        .surfaceList()
-        .navigationTitle("TypeSafe")
-        .navigationBarTitleDisplayMode(.inline)
+        .settingsSubpage("TypeSafe")
         .task { await check() }
     }
 

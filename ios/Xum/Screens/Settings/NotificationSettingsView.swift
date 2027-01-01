@@ -21,18 +21,14 @@ struct NotificationSettingsView: View {
                 toggle(.finished, $finished)
                 toggle(.failed, $failed)
             } header: {
-                SectionLabel("Notify me when").textCase(nil).padding(.horizontal, -16)
+                SettingsHeader("Notify me when")
             } footer: {
-                Text(Self.footer)
-                    .textStyle(.caption)
-                    .foregroundStyle(XumColor.contentSecondary)
+                SettingsFooter(Self.footer)
             }
             .disabled(!allowed)
             backgroundSection
         }
-        .surfaceList()
-        .navigationTitle("Notifications")
-        .navigationBarTitleDisplayMode(.inline)
+        .settingsSubpage("Notifications")
         // Back from the Settings app with a changed permission.
         .task(id: scenePhase) {
             refreshStatus = UIApplication.shared.backgroundRefreshStatus
@@ -63,7 +59,7 @@ struct NotificationSettingsView: View {
                 .surfaceListRow(minHeight: 52)
             }
         } header: {
-            SectionLabel("While Xum is closed").textCase(nil).padding(.horizontal, -16)
+            SettingsHeader("While Xum is closed")
         } footer: {
             VStack(alignment: .leading, spacing: 6) {
                 Text(Self.backgroundFooter)
@@ -109,9 +105,7 @@ struct NotificationSettingsView: View {
                 .listRowBackground(Color.clear)
                 .listRowInsets(EdgeInsets())
             } footer: {
-                Text("Xum asks iOS once. You can change it later in the Settings app.")
-                    .textStyle(.caption)
-                    .foregroundStyle(XumColor.contentSecondary)
+                SettingsFooter("Xum asks iOS once. You can change it later in the Settings app.")
             }
         case .denied:
             Section {
@@ -127,10 +121,7 @@ struct NotificationSettingsView: View {
 
     private func toggle(_ kind: AlertKind, _ isOn: Binding<Bool>) -> some View {
         Toggle(isOn: isOn) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(kind.label).textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary)
-                Text(kind.detail).textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
-            }
+            SettingTitle(title: kind.label, detail: kind.detail)
         }
         .toggleStyle(.xumSwitch)
         .surfaceListRow(minHeight: 64)

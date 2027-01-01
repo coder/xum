@@ -163,9 +163,7 @@ struct AgentDefaultsDetailView: View {
                 }
             }
         }
-        .surfaceList()
-        .navigationTitle(agent?.name ?? agentId)
-        .navigationBarTitleDisplayMode(.inline)
+        .settingsSubpage(agent?.name ?? agentId)
         .saveErrorAlert(s)
     }
 
@@ -238,9 +236,7 @@ struct SubagentDefaultsView: View {
                 SettingsFooter("Inherit follows the calling chat's Exec settings.")
             }
         }
-        .surfaceList()
-        .navigationTitle("Exec sub-agents")
-        .navigationBarTitleDisplayMode(.inline)
+        .settingsSubpage("Exec sub-agents")
         .saveErrorAlert(s)
     }
 

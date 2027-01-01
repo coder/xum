@@ -83,9 +83,7 @@ struct MCPServerDetailView: View {
                 ContentUnavailableView("Server removed", systemImage: "powerplug")
             }
         }
-        .surfaceList()
-        .navigationTitle(name)
-        .navigationBarTitleDisplayMode(.inline)
+        .settingsSubpage(name)
         .sheet(isPresented: $editing) {
             NavigationStack { MCPServerForm(mcp: mcp, editing: mcp.server(name)) }
         }
@@ -112,11 +110,7 @@ struct MCPServerDetailView: View {
             Button {
                 Task { await mcp.test(name, s) }
             } label: {
-                HStack {
-                    Label("Test connection", systemImage: "play")
-                    Spacer()
-                    if mcp.testing.contains(name) { ProgressView() }
-                }
+                ProgressLabel(title: "Test connection", systemImage: "play", busy: mcp.testing.contains(name))
             }
             .disabled(mcp.testing.contains(name))
             .surfaceListRow()
@@ -217,11 +211,7 @@ struct MCPServerDetailView: View {
         Button {
             Task { await login(server) }
         } label: {
-            HStack {
-                Label(relogin ? "Re-login" : "Login via OAuth", systemImage: "person.badge.key")
-                Spacer()
-                if signingIn { ProgressView() }
-            }
+            ProgressLabel(title: relogin ? "Re-login" : "Login via OAuth", systemImage: "person.badge.key", busy: signingIn)
         }
         .disabled(signingIn)
         .surfaceListRow()

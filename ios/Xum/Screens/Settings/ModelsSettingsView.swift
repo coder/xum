@@ -3,9 +3,7 @@ import SwiftUI
 extension View {
     /// The list chrome of a page pushed from a server settings page.
     func settingsSubpage(_ title: String) -> some View {
-        listStyle(.insetGrouped)
-            .scrollContentBackground(.hidden)
-            .background(XumColor.surfacePrimary.ignoresSafeArea())
+        surfaceList()
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
     }
