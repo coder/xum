@@ -234,16 +234,7 @@ struct ChatView: View {
         // Full height only: the medium detent left the info sections half the phone.
         .sheet(isPresented: sizeClass == .regular ? .constant(false) : $showInfo, onDismiss: presentReopenedSideChat) {
             if let info {
-                WorkspaceInfoView(
-                    store: info,
-                    chat: store,
-                    onClose: { showInfo = false },
-                    onCompact: compactFromInfo,
-                    composerModel: modelId,
-                    onRevealAnchor: revealTimelineAnchor,
-                    onOpenChildWorkspace: openChildFromInfo,
-                    onOpenSideChat: sideChatOpener
-                )
+                infoPanel(info) { showInfo = false }
                     .presentationDetents([.large])
                     // A presentation does not inherit the root's opt-out: on the Duo's cover it kept the
                     // 84 pt status column, so the cards stopped short of the right edge.
@@ -253,11 +244,9 @@ struct ChatView: View {
         }
         .sheet(isPresented: Binding(get: { sizeClass != .regular && openActivity != nil }, set: { if !$0 { openActivity = nil } })) {
             if let store, let lineStore {
-                ObservationScope {
-                    ActivityPanel(state: activityState(store), lineStore: lineStore, open: $openActivity, onOpenWorkspace: { model.open($0) })
-                }
-                .presentationDetents([.medium, .large])
-                .presentationBackground(XumColor.surfacePrimary)
+                activityPanel(store, lineStore)
+                    .presentationDetents([.medium, .large])
+                    .presentationBackground(XumColor.surfacePrimary)
             }
         }
         .sheet(item: Binding(get: { sideChat }, set: { if $0 == nil { sideChatClosed() } })) { opened in
@@ -277,20 +266,9 @@ struct ChatView: View {
     @ViewBuilder private var sidePanel: some View {
         Group {
             if openActivity != nil, let store, let lineStore {
-                ObservationScope {
-                    ActivityPanel(state: activityState(store), lineStore: lineStore, open: $openActivity, onOpenWorkspace: { model.open($0) })
-                }
+                activityPanel(store, lineStore)
             } else if showInfo, let info {
-                WorkspaceInfoView(
-                    store: info,
-                    chat: store,
-                    onClose: { withAnimation { showInfo = false } },
-                    onCompact: compactFromInfo,
-                    composerModel: modelId,
-                    onRevealAnchor: revealTimelineAnchor,
-                    onOpenChildWorkspace: openChildFromInfo,
-                    onOpenSideChat: sideChatOpener
-                )
+                infoPanel(info) { withAnimation { showInfo = false } }
             } else if let question = pendingQuestion, let store {
                 QuestionCard(question: question, panel: true, form: formBinding(store, question.toolCallId),
                              busy: store.answersInFlight.contains(question.toolCallId),
@@ -309,6 +287,25 @@ struct ChatView: View {
         .background { XumColor.surfacePrimary.ignoresSafeArea() }
         .overlay(alignment: .leading) { Rectangle().fill(XumColor.border).frame(width: 1).ignoresSafeArea() }
         .transition(.move(edge: .trailing))
+    }
+
+    private func infoPanel(_ info: WorkspaceInfoStore, onClose: @escaping () -> Void) -> some View {
+        WorkspaceInfoView(
+            store: info,
+            chat: store,
+            onClose: onClose,
+            onCompact: compactFromInfo,
+            composerModel: modelId,
+            onRevealAnchor: revealTimelineAnchor,
+            onOpenChildWorkspace: openChildFromInfo,
+            onOpenSideChat: sideChatOpener
+        )
+    }
+
+    private func activityPanel(_ store: ChatStore, _ lineStore: ActivityLineStore) -> some View {
+        ObservationScope {
+            ActivityPanel(state: activityState(store), lineStore: lineStore, open: $openActivity, onOpenWorkspace: { model.open($0) })
+        }
     }
 
     /// Ask About This appends the quoted step to what is already typed.
