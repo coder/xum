@@ -1152,7 +1152,7 @@ struct ChatView: View {
         switch el.kind {
         case .text(let text):
             if showSource {
-                MarkdownSourceView(text: text)
+                MonoTextBox(text: text, style: .codeBlock)
             } else {
                 let live = m.isStreaming && el.id == m.parts.last?.id
                 StreamingText(text: text, liveReplayVersion: live ? store.replayVersion : nil) {

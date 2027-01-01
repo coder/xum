@@ -24,13 +24,7 @@ struct SpecialMessageView: View {
                          tint: goal.isBudgetLimit ? XumColor.warning : XumColor.contentSecondary)
             }
         case .localCommand(let output):
-            Text(output)
-                .textStyle(.code)
-                .foregroundStyle(XumColor.contentPrimary)
-                .textSelection(.enabled)
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            MonoTextBox(text: output, style: .code)
         case .labeled(let label):
             VStack(alignment: .trailing, spacing: 6) {
                 if !message.text.isEmpty { UserBubble(text: message.text) }

@@ -272,13 +272,14 @@ struct MessageFooter: View {
     }
 }
 
-/// Show Markdown source: the reply as typed, in mono.
-struct MarkdownSourceView: View {
+/// Text as typed, in mono: a reply's Markdown source or a local command's output.
+struct MonoTextBox: View {
     let text: String
+    let style: XumTextStyle
 
     var body: some View {
         Text(text)
-            .textStyle(.codeBlock)
+            .textStyle(style)
             .foregroundStyle(XumColor.contentPrimary)
             .textSelection(.enabled)
             .padding(12)
