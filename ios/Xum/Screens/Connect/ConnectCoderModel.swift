@@ -121,25 +121,21 @@ final class ConnectCoderModel {
 
     func signInWithBrowser(_ metadata: CoderOAuth.Metadata) async -> Bool {
         guard let deployment else { return false }
-        var ok = false
-        await run {
+        return await run {
             let auth = try await accounts.authorize(deployment, metadata: metadata)
             let callback = try await openBrowser(auth.url)
             try await accounts.finish(auth, callback: callback)
-            ok = true
-        }
-        return ok
+            return true
+        } ?? false
     }
 
     func signInWithToken() async -> Bool {
         guard let deployment, !pastedToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
-        var ok = false
-        await run {
+        return await run {
             try await accounts.signIn(deployment, pastedToken: pastedToken)
             pastedToken = ""
-            ok = true
-        }
-        return ok
+            return true
+        } ?? false
     }
 
     /// Opens the deployment's `/cli-auth`, which shows a session token to copy.
@@ -239,15 +235,13 @@ final class ConnectCoderModel {
         guard let deployment else { return nil }
         connecting = candidate.id
         defer { connecting = nil }
-        var out: (CoderLink, String?)?
-        await run {
+        return await run {
             let host = try await accounts.appHost(deployment)
             let link = try Self.link(deployment: deployment, host: host, candidate: candidate)
             var token: String?
             if case .app(let app) = candidate.target { token = CoderAppURL.xumToken(fromAppURL: app.url) }
-            out = (link, token)
+            return (link, token)
         }
-        return out
     }
 
     private static func link(deployment: URL, host: String, candidate c: CoderCandidate) throws(CoderSignInError) -> CoderLink {
@@ -282,8 +276,7 @@ final class ConnectCoderModel {
     /// Otherwise asks before signing in, or for the deployment when it cannot be found.
     func continueWithPaste() async -> Bool {
         guard let paste = parsedPaste else { return false }
-        var signedIn = false
-        await run {
+        return await run {
             pasted = paste
             guard let found = await accounts.discoverDeployment(for: paste, via: noRedirect) else {
                 deploymentText = ""
@@ -293,14 +286,13 @@ final class ConnectCoderModel {
             let label = ServerAddress.label(found)
             deploymentText = found.scheme == "https" ? label : "\(found.scheme ?? "http")://\(label)"
             allowPlainHTTP = false
-            if accounts.account(for: found) != nil {
-                deployment = found
-                signedIn = true
-            } else {
+            guard accounts.account(for: found) != nil else {
                 step = .confirm(found)
+                return false
             }
-        }
-        return signedIn
+            deployment = found
+            return true
+        } ?? false
     }
 
     func useAnotherDeployment() {
@@ -313,8 +305,7 @@ final class ConnectCoderModel {
     /// pasted string itself.
     func resolvePasted() async -> (link: CoderLink, token: String?, name: String)? {
         guard let pasted, let deployment else { return nil }
-        var out: (CoderLink, String?, String)?
-        await run {
+        let out = await run {
             let host = try await accounts.appHost(deployment)
             guard let address = pasted.address(appHost: host, deployment: deployment) else { throw CoderSignInError.notAWorkspaceURL }
             let w = try await accounts.withClient(deployment) { c throws(CoderClient.Failure) in
@@ -324,7 +315,7 @@ final class ConnectCoderModel {
             let link = try Self.link(deployment: deployment, host: host, candidate: candidate)
             var token = pasted.token
             if token == nil, case .app(let app) = candidate.target { token = CoderAppURL.xumToken(fromAppURL: app.url) }
-            out = (link, token, w.name)
+            return (link, token, w.name)
         }
         if out != nil { self.pasted = nil }
         return out
@@ -356,18 +347,21 @@ final class ConnectCoderModel {
         return CoderCandidate(workspace: w, agent: agent, target: .app(app))
     }
 
-    private func run(_ work: () async throws -> Void) async {
+    /// What `work` returned; nil when it failed.
+    @discardableResult
+    private func run<T>(_ work: () async throws -> T) async -> T? {
         busy = true
         error = nil
         defer { busy = false }
         do {
-            try await work()
+            return try await work()
         } catch ASWebAuthenticationSessionError.canceledLogin {
             // The user closed the sign-in page.
         } catch {
             self.error = error.localizedDescription
             await signInAgainIfRejected(error)
         }
+        return nil
     }
 
     /// A saved sign-in Coder no longer accepts: back to the sign-in step, so it can be replaced.
