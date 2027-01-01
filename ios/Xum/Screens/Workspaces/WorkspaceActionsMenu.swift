@@ -251,7 +251,6 @@ extension AppModel {
 
 /// A Menu or context menu body: the groups with dividers between them.
 struct WorkspaceActionItems: View {
-    @Environment(AppModel.self) private var model
     let workspace: Workspace
     let groups: [[WorkspaceAction]]
     let editChatOrder: (() -> Void)?

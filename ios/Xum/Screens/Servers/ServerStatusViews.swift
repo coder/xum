@@ -132,7 +132,7 @@ struct ServersDestinations: ViewModifier {
             case .signIn(let target): SignInChoiceView(target: target, stack: stack)
             case .github(let target): GitHubCodeView(target: target, stack: stack)
             case .token(let target): TokenSignInView(target: target, stack: stack)
-            case .coder(let start): ConnectCoderView(stack: stack, start: start)
+            case .coder(let start): ConnectCoderView(start: start)
             }
         }
     }

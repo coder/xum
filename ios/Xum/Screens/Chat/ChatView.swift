@@ -1185,8 +1185,6 @@ struct ChatView: View {
         case .plan(let tool):
             PlanCard(
                 tool: tool,
-                modelName: m.model,
-                timestamp: m.timestamp,
                 canImplement: store.latestPlanToolId == tool.id && !store.implementingPlanIds.contains(tool.id),
                 fileContent: session?.planFile?.toolId == tool.id ? session?.planFile?.content : nil,
                 onImplement: {

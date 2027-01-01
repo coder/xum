@@ -18,7 +18,6 @@ nonisolated enum XumColor {
     static let borderControl = dyn(0x71717A, light: 0x71717A, flexoki: (0x878580, light: 0x6F6E69))
     static let contentPrimary = dyn(0xFFFFFF, light: 0x09090B, flexoki: (0xFFFCF0, light: 0x100F0F))
     static let contentSecondary = dyn(0xA1A1AA, light: 0x52525B, flexoki: (0x9F9D96, light: 0x575653))
-    static let contentDisabled = dyn(0x3F3F46, light: 0xA1A1AA, flexoki: (0x403E3C, light: 0xB7B5AC))
     static let contentInvert = dyn(0x09090B, light: 0xFAFAFA, flexoki: (0x100F0F, light: 0xFFFCF0))
     /// Links and focus rings, the only hue in the chrome.
     static let contentLink = dyn(0x61A6FA, light: 0x2463EB, flexoki: (0x66A0C8, light: 0x205EA6))
@@ -34,12 +33,9 @@ nonisolated enum XumColor {
     static let surfaceGitAdded = dyn(0x1F2F1F, light: 0xDEFCE9, flexoki: (0x1A1E0C, light: 0xEDEECF))
     static let surfaceGitDeleted = dyn(0x382423, light: 0xFEE1E1, flexoki: (0x261312, light: 0xFFE1D5))
     static let highlightSky = dyn(0xA6E8F2, light: 0x16495A, flexoki: (0x3AA99F, light: 0x24837B))
-    static let borderWarning = dyn(0xFDBA74, light: 0xFDBA74, flexoki: (0xD0A215, light: 0xAD8301))
     /// The web's `--color-backgrounded`: background processes and the watching (armed monitor) dot.
     static let backgrounded = dyn(0x3CA7DD, light: 0x269DD9, flexoki: (0x3AA99F, light: 0x24837B))
-    static let surfaceGreen = dyn(0x052E16, light: 0xBBF7D0, flexoki: (0x1A1E0C, light: 0xEDEECF))
     static let surfaceSky = dyn(0x0A2833, light: 0xD0EFF6, flexoki: (0x101F1D, light: 0xDDF1E4))
-    static let surfaceGrey = dyn(0x18181B, light: 0xF4F4F5, flexoki: (0x1C1B1A, light: 0xF8F5E8))
     static let surfaceOrange = dyn(0x451507, light: 0xFFEDD6, flexoki: (0x27180E, light: 0xFFE7CE))
     static let surfaceDestructive = dyn(0x430A0A, light: 0xFEE1E1, flexoki: (0x261312, light: 0xFFE1D5))
     /// `syntax-key` and `syntax-string`: keywords and string literals in code.
@@ -123,7 +119,6 @@ nonisolated enum XumMetrics {
     static let listTileSize: CGFloat = 28
     static let statusGlyph: CGFloat = 20
     static let statusDot: CGFloat = 9
-    static let sendButton: CGFloat = 44
 
     static func chatBarSolidStop(bar: CGFloat) -> CGFloat {
         bar / (bar + space12)

@@ -227,7 +227,6 @@ enum SubAgentStatus: Equatable {
         }
     }
 
-    var spins: Bool { self == .starting || self == .running || self == .finishing }
 }
 
 // MARK: - Background bashes (BackgroundProcessesBanner)

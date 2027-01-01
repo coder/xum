@@ -177,8 +177,6 @@ final class WorkspaceListStore {
     private(set) var activeSectionById: [String: ActiveSection] = [:]
     /// The Active filter's count: each workspace once across Running, Watching and Scheduled.
     var activeCount: Int { activeSectionById.count }
-    /// Whether the workspace lands in any Active section.
-    func isActiveWorkspace(_ id: String) -> Bool { activeSection(id) != nil }
     /// The Active filter's section for the workspace: the first that applies, nil when none does.
     func activeSection(_ id: String) -> ActiveSection? { activeSectionById[id] }
     /// The Active filter's rows for one section: pinned roots first, then the rest in the All
@@ -191,7 +189,6 @@ final class WorkspaceListStore {
         w.parentWorkspaceId == nil ? ProjectBadge.of(w, configs: projectConfigs) : nil
     }
     var waitingCount: Int { visibleWorkspaces.filter { attention[$0.id]?.isWaiting == true }.count }
-    var stoppedCount: Int { visibleWorkspaces.filter { if case .error? = attention[$0.id] { true } else { false } }.count }
     /// The Inbox badge: Waiting on you plus Stopped.
     var inboxBadgeCount: Int { let i = inbox; return i.waiting.count + i.stopped.count }
 

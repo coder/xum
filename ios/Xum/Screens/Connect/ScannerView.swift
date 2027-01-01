@@ -15,7 +15,6 @@ final class ConnectScanModel {
     private(set) var scanned: Scanned?
     var name = ""
     var toast: String?
-    var connecting = false
     var error: String?
     /// Payloads already found not to be Xum, so the camera does not probe them again each frame.
     private var rejected: Set<String> = []
@@ -301,7 +300,6 @@ enum ScannerChrome { case fullscreen, embedded }
 /// wordmark capsule, close button and bottom explainer panel; `embedded` is the regular-width
 /// welcome screen's right-hand live camera panel.
 struct ScannerCore: View {
-    @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
 
     var chrome: ScannerChrome

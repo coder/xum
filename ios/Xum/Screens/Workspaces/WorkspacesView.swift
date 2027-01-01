@@ -403,7 +403,7 @@ private struct PinnedChatEditor: View {
                 let state = list.rowState(w.id)
                 let selected = sidebar && model.shownWorkspaceId == w.id
                 WorkspaceRow(workspace: w, activity: state.activity, attention: state.attention,
-                             selected: selected, diff: state.diff, delegated: state.delegated,
+                             diff: state.diff, delegated: state.delegated,
                              sidebar: sidebar, unread: !selected && state.unread, badge: list.badge(w))
                     .modifier(WorkspaceRow.Chrome(sidebar: sidebar, selected: selected, minHeight: 62))
             }
@@ -473,7 +473,6 @@ private struct WorkspaceListRow: View {
             workspace: w,
             activity: state.activity,
             attention: state.attention,
-            selected: selected,
             diff: state.diff,
             delegated: state.delegated,
             sidebar: sidebar,
@@ -549,7 +548,6 @@ struct WorkspaceRow: View {
     let workspace: Workspace
     let activity: WorkspaceActivity?
     let attention: Attention?
-    let selected: Bool
     var diff: (added: Int, removed: Int)?
     var delegated = DelegatedActivity()
     var sidebar = false

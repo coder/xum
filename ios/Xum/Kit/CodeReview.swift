@@ -154,7 +154,6 @@ struct ReviewNote: Identifiable, Hashable, Sendable {
     var data: JSONValue { json["data"] ?? .null }
     var filePath: String { data["filePath"]?.string ?? "" }
     var lineRange: String { data["lineRange"]?.string ?? "" }
-    var userNote: String { data["userNote"]?.string ?? "" }
     /// Notes on an artifact or plan belong to other screens.
     var isDiffNote: Bool { data["artifact"] == nil && !filePath.isEmpty }
 

@@ -25,12 +25,12 @@ struct WorkspaceListTests {
 
     @Test func aPinnedRowIsMarkedExceptOnTheFlatListsAvatarRows() {
         let pinned = Workspace(json: workspaceJSON("p", pinnedAt: "2026-12-01T00:00:00.000Z"))!
-        let row = WorkspaceRow(workspace: pinned, activity: nil, attention: nil, selected: false)
+        let row = WorkspaceRow(workspace: pinned, activity: nil, attention: nil)
         #expect(row.showsPin)
         #expect(row.accessibilityText.hasSuffix(", Pinned"))
-        #expect(!WorkspaceRow(workspace: ws("u"), activity: nil, attention: nil, selected: false).showsPin)
+        #expect(!WorkspaceRow(workspace: ws("u"), activity: nil, attention: nil).showsPin)
         let badge = ProjectBadge(name: "app", color: "#808080")
-        #expect(!WorkspaceRow(workspace: pinned, activity: nil, attention: nil, selected: false, badge: badge).showsPin)
+        #expect(!WorkspaceRow(workspace: pinned, activity: nil, attention: nil, badge: badge).showsPin)
     }
 
     @Test func aCollapsedSectionDrawsOnlyItsHeaderAndStaysCollapsedForItsServer() throws {
@@ -229,7 +229,7 @@ struct WorkspaceListTests {
         #expect(s.activeSection("both") == .watching)
         #expect(s.activeSection("hb") == .scheduled)
         #expect(s.activeSection("idle") == nil)
-        #expect(s.isActiveWorkspace("idle") == false)
+        #expect(s.activeSection("idle") == nil)
 
         let active = ActiveSection.allCases.flatMap { s.activeRows($0).map(\.id) }
         #expect(active.count == Set(active).count)

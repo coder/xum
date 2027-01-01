@@ -5,8 +5,6 @@ import UIKit
 /// reader, Implement and Revise on the latest plan, and a More menu.
 struct PlanCard: View {
     let tool: ToolCall
-    let modelName: String?
-    let timestamp: Date?
     let canImplement: Bool
     /// The plan file's current text (`workspace.getPlanContent`), for the latest plan only:
     /// current calls keep the plan in that file, not in their input or result.

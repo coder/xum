@@ -4,7 +4,6 @@ import SwiftUI
 /// proxy. Also signs in to Coder again for a server added this way.
 struct ConnectCoderView: View {
     @Environment(AppModel.self) private var model
-    let stack: ServersStack
     let start: CoderFlowStart
     @State private var flow: ConnectCoderModel?
     @State private var pasting = false

@@ -13,7 +13,6 @@ struct AnalyticsSavedPanelView: View {
     /// A failed rename/chart-type/delete (SavedQueryPanel.tsx actionError); cleared at the
     /// start of every action so a new attempt never shows a stale failure.
     @State private var actionError: String?
-    @Environment(\.dismiss) private var dismiss
 
     /// The panel's effective chart: the persisted override, else the loaded result's inferred one
     /// (SavedQueryPanel.tsx: explicitChartType ?? inferredChartType).
