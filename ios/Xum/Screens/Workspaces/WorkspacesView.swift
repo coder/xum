@@ -190,26 +190,12 @@ struct WorkspacesView: View {
     /// The workspace rows the list draws now, in order: the sections and tiers the user opened,
     /// each root followed by its expanded tree's workspace rows.
     private func visibleWorkspaceOrder(_ list: WorkspaceListStore, sections: [WorkspaceSection]) -> [String] {
-        var ids: [String] = []
-        if filter == .active {
-            for kind in ActiveSection.allCases { appendTree(list, into: &ids, roots: list.activeRows(kind)) }
-        } else {
-            for section in sections where list.isSectionExpanded(section.id) {
-                appendTree(list, into: &ids, roots: list.visibleItems(section))
-                for header in list.tierHeaders(section) where header.open { appendTree(list, into: &ids, roots: header.tier.items) }
-            }
-        }
-        return ids
-    }
-
-    private func appendTree(_ list: WorkspaceListStore, into ids: inout [String], roots: [Workspace]) {
-        for w in roots {
-            ids.append(w.id)
-            if list.isExpanded(w.id) == true {
-                for row in list.treeRows(w.id) {
-                    if case .workspace(let child) = row.content { ids.append(child.id) }
-                }
-            }
+        let roots = filter == .active
+            ? ActiveSection.allCases.flatMap { list.activeRows($0) }
+            : sections.flatMap { list.visibleItems($0) + list.tierHeaders($0).filter(\.open).flatMap(\.tier.items) }
+        return roots.flatMap { w in
+            let tree = list.isExpanded(w.id) == true ? list.treeRows(w.id) : []
+            return [w.id] + tree.compactMap { if case .workspace(let child) = $0.content { child.id } else { nil } }
         }
     }
 
@@ -249,7 +235,7 @@ struct WorkspacesView: View {
     private func editOpenChatOrder(_ list: WorkspaceListStore, sections: [WorkspaceSection]) {
         let groups = filter == .active
             ? ActiveSection.allCases.map { list.activeRows($0) }
-            : sections.filter { list.isSectionExpanded($0.id) }.map { list.visibleItems($0) }
+            : sections.map { list.visibleItems($0) }
         let pins = groups.map { $0.filter(\.isPinned) }.first { $0.contains { $0.id == model.shownWorkspaceId } }
         if let pins, pins.count > 1 { editOrder(of: pins) }
     }
@@ -258,7 +244,8 @@ struct WorkspacesView: View {
         let expanded = list.isExpanded(w.id)
         WorkspaceListRow(workspace: w, state: list.rowState(w.id), sidebar: sidebar, dimmed: offline != nil,
                          disclosure: expanded.map { e in (e, { list.toggleExpanded(w.id, showing: e) }) },
-                         badge: rowBadge(w, list: list), editChatOrder: editChatOrder)
+                         // The Active filter's rows show their project like the flat list does, whatever the grouping.
+                         badge: filter == .active ? list.activeBadge(w) : list.badge(w), editChatOrder: editChatOrder)
         if expanded == true {
             let rows = list.treeRows(w.id)
             ForEach(rows) { row in
@@ -358,10 +345,8 @@ struct WorkspacesView: View {
             WorkspaceListRow(workspace: w, state: list.rowState(w.id), sidebar: sidebar, dimmed: offline != nil,
                              disclosure: disclosure, tree: row, endsTree: endsTree)
         case .group(let g):
-            TaskGroupRow(group: g, row: row, sidebar: sidebar, endsTree: endsTree, isExpanded: row.isExpanded) {
-                if let e = row.isExpanded { list.toggleExpanded(row.id, showing: e) }
-            }
-            .opacity(offline == nil ? 1 : 0.5)
+            TaskGroupRow(group: g, row: row, sidebar: sidebar, endsTree: endsTree) { disclosure?.1() }
+                .opacity(offline == nil ? 1 : 0.5)
         }
     }
 
@@ -377,11 +362,6 @@ struct WorkspacesView: View {
             guard !items.isEmpty else { return nil }
             return WorkspaceSection(id: section.id, title: section.title, projectPath: section.projectPath, items: items)
         }
-    }
-
-    /// The Active filter's rows show their project like the flat list does, whatever the grouping.
-    private func rowBadge(_ w: Workspace, list: WorkspaceListStore) -> ProjectBadge? {
-        filter == .active ? list.activeBadge(w) : list.badge(w)
     }
 }
 
@@ -528,7 +508,7 @@ extension StatusAppearance {
         if let attention {
             return attention.isWaiting
                 ? StatusAppearance(label: "Waiting on you", glyph: .symbol("questionmark.circle"), color: XumColor.warning)
-                : StatusAppearance(label: "Error", glyph: .symbol("exclamationmark.triangle"), color: XumColor.destructive)
+                : .error
         }
         // AgentListItem getVisualState: live but parked, so it reads apart from both.
         if watching { return .watching }
@@ -537,7 +517,7 @@ extension StatusAppearance {
         if done { return StatusAppearance(label: "Done", glyph: .symbol("checkmark"), color: XumColor.contentSecondary) }
         return scratch
             ? StatusAppearance(label: "Chat", glyph: .symbol("bubble.left"), color: XumColor.contentSecondary)
-            : StatusAppearance(label: "Idle", glyph: .symbol("circle"), color: XumColor.contentSecondary)
+            : .idle
     }
 }
 

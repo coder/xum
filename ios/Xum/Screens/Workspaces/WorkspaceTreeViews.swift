@@ -76,11 +76,10 @@ struct TaskGroupRow: View {
     let row: WorkspaceTreeRow
     let sidebar: Bool
     let endsTree: Bool
-    let isExpanded: Bool?
     let toggle: () -> Void
 
     private var mark: StatusAppearance {
-        if group.isRunning { return StatusAppearance(label: "Running", glyph: .spinner, color: XumColor.contentLink) }
+        if group.isRunning { return .running }
         if group.isInterrupted { return .error }
         return StatusAppearance(label: "Idle", glyph: .symbol(group.kind == .workflow ? "flowchart" : "square.stack"),
                                 color: XumColor.contentSecondary)
@@ -110,7 +109,7 @@ struct TaskGroupRow: View {
                             .foregroundStyle(XumColor.contentSecondary)
                             .monospacedDigit()
                     }
-                    if let isExpanded {
+                    if let isExpanded = row.isExpanded {
                         Image(systemName: "chevron.right")
                             .font(.system(size: 13, weight: .semibold))
                             .rotationEffect(.degrees(isExpanded ? 90 : 0))
@@ -124,7 +123,7 @@ struct TaskGroupRow: View {
         .buttonStyle(.plain)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(group.header), \(group.statusLine)")
-        .accessibilityHint(isExpanded == nil ? "" : isExpanded == true ? "Collapse task group" : "Expand task group")
+        .accessibilityHint(row.isExpanded == nil ? "" : row.isExpanded == true ? "Collapse task group" : "Expand task group")
         .modifier(WorkspaceRow.Chrome(sidebar: sidebar, selected: false, minHeight: 48))
         .modifier(TreeSeparator(inTree: true, hasChildren: false, endsTree: endsTree))
     }
