@@ -52,16 +52,11 @@ actor DemoServer {
         case reviewState(String)
     }
 
-    /// One open event stream.
-    nonisolated struct Subscriber: Sendable {
-        let emit: @Sendable (JSONValue?) -> Void
-        let finish: @Sendable () -> Void
-    }
-
     let pace: Pace
     var state: DemoState
     private var loaded = false
-    private var subscribers: [Channel: [UUID: Subscriber]] = [:]
+    /// The open event streams.
+    private var subscribers: [Channel: [UUID: AsyncThrowingStream<Data, Error>.Continuation]] = [:]
 
     init(pace: Pace = Pace()) {
         self.pace = pace
@@ -110,24 +105,21 @@ actor DemoServer {
 
     func open(_ request: URLRequest) -> (AsyncThrowingStream<Data, Error>, URLResponse) {
         load()
-        if let (procedure, body) = Self.procedure(of: request), procedure == "projects/clone" {
-            return (clone(body), Self.response(request, status: 200, contentType: "text/event-stream"))
-        }
-        if let (procedure, body) = Self.procedure(of: request), procedure == "workspace/readWaits" {
-            return (waits(body), Self.response(request, status: 200, contentType: "text/event-stream"))
-        }
-        guard let (procedure, body) = Self.procedure(of: request), let channel = channel(procedure, body) else {
+        let (procedure, body) = Self.procedure(of: request) ?? ("", nil)
+        let accepted = Self.response(request, status: 200, contentType: "text/event-stream")
+        if procedure == "projects/clone" { return (clone(body), accepted) }
+        if procedure == "workspace/readWaits" { return (waits(body), accepted) }
+        guard let channel = channel(procedure, body) else {
             return (AsyncThrowingStream { $0.finish() }, Self.response(request, status: 501, contentType: "application/json"))
         }
         let id = UUID()
         let (stream, continuation) = AsyncThrowingStream<Data, Error>.makeStream()
         continuation.yield(Data(": \n\n".utf8))
-        let subscriber = Subscriber(emit: { continuation.yield(Self.frame($0)) }, finish: { continuation.finish() })
         // The opening events and the registration are one step, so no event falls between them.
-        for event in opening(channel) { subscriber.emit(event) }
-        subscribers[channel, default: [:]][id] = subscriber
+        for event in opening(channel) { continuation.yield(Self.frame(event)) }
+        subscribers[channel, default: [:]][id] = continuation
         continuation.onTermination = { [weak self] _ in Task { await self?.unsubscribe(channel, id) } }
-        return (stream, Self.response(request, status: 200, contentType: "text/event-stream"))
+        return (stream, accepted)
     }
 
     private func unsubscribe(_ channel: Channel, _ id: UUID) {
@@ -135,7 +127,7 @@ actor DemoServer {
     }
 
     func publish(_ channel: Channel, _ event: JSONValue?) {
-        subscribers[channel]?.values.forEach { $0.emit(event) }
+        subscribers[channel]?.values.forEach { $0.yield(Self.frame(event)) }
     }
 
     private func channel(_ procedure: String, _ body: JSONValue?) -> Channel? {
@@ -201,17 +193,14 @@ actor DemoServer {
         // A question's answer also asks for these two; the demo's turn is still running, so
         // there is nothing to resume.
         case "workspace/setAutoRetryEnabled": return .success(["previousEnabled": true, "enabled": body?["enabled"] ?? true])
-        case "workspace/setActiveTurnServiceTier":
-            guard let id = body?["workspaceId"]?.string, let tier = body?["serviceTier"]?.string else { return .badRequest }
-            // Only a running turn accepts a nudge; the next send carries the pick either way.
-            return .success(["accepted": .bool(state.turns[id] != nil)])
-        case "workspace/setActiveTurnThinkingLevel":
-            guard let id = body?["workspaceId"]?.string, body?["thinkingLevel"]?.string != nil else { return .badRequest }
+        case "workspace/setActiveTurnServiceTier", "workspace/setActiveTurnThinkingLevel":
+            let pick = procedure == "workspace/setActiveTurnServiceTier" ? "serviceTier" : "thinkingLevel"
+            guard let id = body?["workspaceId"]?.string, body?[pick]?.string != nil else { return .badRequest }
             // Only a running turn accepts a nudge; the next send carries the pick either way.
             return .success(["accepted": .bool(state.turns[id] != nil)])
         case "workspace/resumeStream": return .success(["started": false])
         case "drafts/get": return draftScope(body).map { .ok(state.draftView($0)) } ?? .badRequest
-        case "drafts/getCreation": return creationDraft(body).map { record in record.map { .ok($0) } ?? .ok(.null) } ?? .badRequest
+        case "drafts/getCreation": return creationScope(body).map { .ok(state.creationDrafts[$0] ?? .null) } ?? .badRequest
         case "drafts/updateCreation": return creationDraftUpdate(body)
         case "drafts/deleteCreation": return creationDraftDelete(body)
         case "drafts/update": return draftUpdate(body)
@@ -268,10 +257,10 @@ actor DemoServer {
         return body?["scope"]?["workspaceId"]?.string
     }
 
-    /// The creation scope's stored record, nil when the scope is not one.
-    private func creationDraft(_ body: JSONValue?) -> JSONValue?? {
-        guard body?["scope"]?["kind"]?.string == "creation", let id = body?["scope"]?["draftId"]?.string else { return nil }
-        return state.creationDrafts[id].map { .some($0) } ?? .some(nil)
+    /// The creation scope's draft id, nil when the scope is not one.
+    private func creationScope(_ body: JSONValue?) -> String? {
+        guard body?["scope"]?["kind"]?.string == "creation" else { return nil }
+        return body?["scope"]?["draftId"]?.string
     }
 
     /// `drafts.updateCreation`: a record's create (its content fields absent) or a partial
@@ -279,9 +268,8 @@ actor DemoServer {
     /// A refusal covers the schema's required fields, a draftId that does not match the scope,
     /// and an unknown mediaType, as the server's CreationDraftRejectedError does.
     private func creationDraftUpdate(_ body: JSONValue?) -> Reply {
-        guard body?["scope"]?["kind"]?.string == "creation", let id = body?["scope"]?["draftId"]?.string else { return .badRequest }
-        let exists = state.creationDrafts[id] != nil
-        let creates = !exists
+        guard let id = creationScope(body) else { return .badRequest }
+        let creates = state.creationDrafts[id] == nil
         if creates {
             // The schema's projectPath is z.string().min(1): a create without one is refused.
             guard let pp = body?["projectPath"]?.string, !pp.isEmpty else {
@@ -318,7 +306,7 @@ actor DemoServer {
     /// conditioned on `ifStored` is a no-op success unless the record still matches, so it
     /// cannot remove what another client saved since.
     private func creationDraftDelete(_ body: JSONValue?) -> Reply {
-        guard body?["scope"]?["kind"]?.string == "creation", let id = body?["scope"]?["draftId"]?.string else { return .badRequest }
+        guard let id = creationScope(body) else { return .badRequest }
         if let ifStored = body?["ifStored"], let record = state.creationDrafts[id], record != ifStored { return .success() }
         state.creationDrafts[id] = nil
         return .success()
@@ -516,7 +504,7 @@ nonisolated struct DemoState: Sendable {
     /// The backend process sends go to (`workspace.getSendStatus`).
     let receiverId = UUID().uuidString.lowercased()
     private var revisions: [String: Double] = [:]
-    private let initialRevision = (Date().timeIntervalSince1970 * 1000).rounded()
+    private let initialRevision = DemoServer.nowMs()
     /// Send ids this receiver answered "not accepted": a late arrival is refused too.
     private(set) var refusedSendIds: Set<String> = []
     /// Send ids a queued send holds.
@@ -583,7 +571,7 @@ nonisolated struct DemoState: Sendable {
         for entry in fixtures.memory.array ?? [] {
             guard let path = entry["path"]?.string, let content = entry["content"]?.string else { continue }
             memory[path] = DemoMemoryFile(content: content, pinned: entry["pinned"]?.bool ?? false,
-                                          lastAccessedAt: (Date().timeIntervalSince1970 * 1000).rounded())
+                                          lastAccessedAt: DemoServer.nowMs())
         }
         reads = fixtures.reads
         for w in workspaces where w["runtimeConfig"]?["type"]?.string == "devcontainer" {

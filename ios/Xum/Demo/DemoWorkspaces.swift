@@ -131,57 +131,53 @@ nonisolated extension DemoState {
                            "toolExecutionMs": .number(t.tool), "modelTimeMs": .number(t.total - t.tool), "streamingMs": .number(t.streaming),
                            "outputTokens": .number(t.output), "reasoningTokens": 0, "invalid": false, "anomalies": []]
         }
-        return JSONValue.object(["workspaceId": .string(id), "generatedAt": .number((Date().timeIntervalSince1970 * 1000).rounded()), "session": session])
+        return JSONValue.object(["workspaceId": .string(id), "generatedAt": .number(DemoServer.nowMs()), "session": session])
             .setting("lastRequest", orRemoving: lastRequest)
+    }
+
+    /// A row's text parts on one line.
+    private static func line(_ row: JSONValue, types: [String]) -> String {
+        (row["parts"]?.array ?? [])
+            .compactMap { types.contains($0["type"]?.string ?? "") ? $0["text"]?.string : nil }
+            .joined(separator: " ")
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmed
     }
 
     /// Derives newest-first timeline events from the workspace's demo history rows.
     func timelineEvents(_ id: String) -> [JSONValue] {
         var events: [JSONValue] = []
-        var seq = 0
         for row in histories[id] ?? [] {
-            let role = row["role"]?.string ?? ""
+            let role = row["role"]?.string
+            guard role == "user" || role == "assistant" else { continue }
+            let seq = events.count + 1
             let msgId = row["id"]?.string ?? ""
             let meta = row["metadata"]
-            let ts = meta?["timestamp"]?.double ?? (Date().timeIntervalSince1970 * 1000).rounded()
-            let historySeq = meta?["historySequence"]?.int
             var anchor: [String: JSONValue] = [:]
-            if let historySeq { anchor["historySequence"] = .number(Double(historySeq)) }
+            if let historySeq = meta?["historySequence"]?.int { anchor["historySequence"] = .number(Double(historySeq)) }
             if !msgId.isEmpty { anchor["messageId"] = .string(msgId) }
-            let text = (row["parts"]?.array ?? [])
-                .compactMap { $0["type"]?.string == "text" ? $0["text"]?.string : nil }
-                .joined(separator: " ")
-                .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-
+            var data: [String: JSONValue] = [:]
+            var event: [String: JSONValue] = [
+                "v": 1, "seq": .number(Double(seq)), "id": .string("demo-\(id)-\(seq)"),
+                "ts": .number(meta?["timestamp"]?.double ?? DemoServer.nowMs()), "anchor": .object(anchor),
+            ]
             if role == "user" {
-                seq += 1
+                let text = Self.line(row, types: ["text"])
                 let digest = text.count <= 120 ? text : String(text.prefix(117)) + "..."
-                var data: [String: JSONValue] = [:]
                 if !digest.isEmpty { data["digest"] = .string(digest) }
-                events.append([
-                    "v": 1, "seq": .number(Double(seq)), "id": .string("demo-\(id)-\(seq)"),
-                    "ts": .number(ts), "kind": "turn.user",
-                    "source": ["system": "chat", "key": .string("message:\(msgId)")],
-                    "anchor": .object(anchor),
-                    "data": .object(data),
-                ])
-            } else if role == "assistant" {
-                seq += 1
-                var data: [String: JSONValue] = [:]
-                if let model = meta?["model"]?.string { data["model"] = .string(model) }
-                if let agentId = meta?["agentId"]?.string { data["agentId"] = .string(agentId) }
-                if let duration = meta?["duration"]?.double { data["durationMs"] = .number(duration) }
+                event["kind"] = "turn.user"
+                event["source"] = ["system": "chat", "key": .string("message:\(msgId)")]
+            } else {
+                data["model"] = meta?["model"]?.string.map(JSONValue.string)
+                data["agentId"] = meta?["agentId"]?.string.map(JSONValue.string)
+                data["durationMs"] = meta?["duration"]?.double.map(JSONValue.number)
                 let partial = meta?["partial"]?.bool == true
-                events.append([
-                    "v": 1, "seq": .number(Double(seq)), "id": .string("demo-\(id)-\(seq)"),
-                    "ts": .number(ts), "kind": partial ? "turn.interrupted" : "turn.completed",
-                    "source": ["system": "chat", "key": .string("stream-end:\(msgId)")],
-                    "anchor": .object(anchor),
-                    "status": partial ? "interrupted" : "completed",
-                    "data": .object(data),
-                ])
+                event["kind"] = partial ? "turn.interrupted" : "turn.completed"
+                event["source"] = ["system": "chat", "key": .string("stream-end:\(msgId)")]
+                event["status"] = partial ? "interrupted" : "completed"
             }
+            event["data"] = .object(data)
+            events.append(.object(event))
         }
         return events.reversed()
     }
@@ -208,20 +204,14 @@ nonisolated extension DemoState {
             if let s = targetSeq, r["metadata"]?["historySequence"]?.int != s { return false }
             return true
         }) else { return .null }
-        let role = row["role"]?.string ?? "assistant"
-        let text = (row["parts"]?.array ?? [])
-            .compactMap { ($0["type"]?.string == "text" || $0["type"]?.string == "reasoning") ? $0["text"]?.string : nil }
-            .joined(separator: "\n")
-            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return ["role": .string(role), "textExcerpt": .string(String(text.prefix(600)))]
+        return ["role": .string(row["role"]?.string ?? "assistant"),
+                "textExcerpt": .string(String(Self.line(row, types: ["text", "reasoning"]).prefix(600)))]
     }
 }
 
 /// Workspace actions: each changes the session's state and tells the open streams, as the
 /// server does.
 extension DemoServer {
-    nonisolated static let home = "/home/demo"
     nonisolated private static let workspaceNotFound = Reply.failure("Workspace not found")
 
     nonisolated private static func nowISO() -> String { XumTimestamp.string(Date()) }
@@ -352,8 +342,7 @@ extension DemoServer {
                 next[key] = body[key].flatMap { $0.isNull ? nil : $0 }
             }
             if let message = body["message"]?.string {
-                let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
-                next["message"] = trimmed.isEmpty ? nil : .string(trimmed)
+                next["message"] = message.trimmed.nilIfEmpty.map(JSONValue.string)
             }
             if let mode = body["contextMode"], !mode.isNull { next["contextMode"] = mode }
             return metadata.setting("heartbeat", .object(next))
@@ -421,7 +410,7 @@ extension DemoServer {
         let received = body?["uploadId"]?.string.flatMap { state.uploads[$0] }
             ?? body?["dataBase64"]?.string.flatMap { Data(base64Encoded: $0)?.count }
         guard received == size else { return .badRequest }
-        let root = workspace["namedWorkspacePath"]?.string ?? "\(Self.home)/.xum/scratch/\(id)"
+        let root = workspace["namedWorkspacePath"]?.string ?? "\(DemoState.home)/.xum/scratch/\(id)"
         let media = body?["mediaType"].flatMap { $0.isNull ? nil : $0.string } ?? "application/octet-stream"
         return .success(["filename": .string(filename), "mediaType": .string(media),
                          "sizeBytes": .number(Double(size)),
@@ -454,7 +443,7 @@ extension DemoServer {
             metadata["runtimeConfig"] = runtime
             metadata["namedWorkspacePath"] = .string(path)
         } else {
-            let source = "\(Self.home)/.xum/src"
+            let source = "\(DemoState.home)/.xum/src"
             metadata["runtimeConfig"] = ["type": "worktree", "srcBaseDir": .string(source)]
             metadata["namedWorkspacePath"] = .string("\(source)/\(project)/\(name)")
         }
@@ -463,7 +452,7 @@ extension DemoServer {
 
     private func createScratch(_ body: JSONValue?) -> Reply {
         let id = Self.workspaceId()
-        let path = "\(Self.home)/.xum/scratch/\(id)"
+        let path = "\(DemoState.home)/.xum/scratch/\(id)"
         var metadata: [String: JSONValue] = ["kind": "scratch", "id": .string(id), "name": .string("scratch-\(id)"), "projectName": "Scratch",
                                              "projectPath": .string(path), "createdAt": .string(Self.nowISO()), "runtimeConfig": ["type": "local"],
                                              "unrelatedWorkspaceConsent": .string(UUID().uuidString.lowercased()), "namedWorkspacePath": .string(path)]
@@ -604,7 +593,7 @@ extension DemoServer {
     private func planContent(_ id: String?) -> Reply {
         guard let id, let workspace = state.workspace(id) else { return Self.workspaceNotFound }
         let project = workspace["projectName"]?.string ?? ""
-        return .failure(.string("Plan file not found at \(Self.home)/.xum/plans/\(project)/\(workspace["name"]?.string ?? id).md"))
+        return .failure(.string("Plan file not found at \(DemoState.home)/.xum/plans/\(project)/\(workspace["name"]?.string ?? id).md"))
     }
 
     private func fileCompletions(workspaceId: String? = nil, projectPath: String? = nil, body: JSONValue?) -> Reply {
@@ -632,19 +621,12 @@ extension DemoServer {
         return .ok(["paths": .array(matched.prefix(limit).map(JSONValue.string))])
     }
 
-    /// The three `git` scripts the app runs (the list's diff badge, the Changes list, one file's
-    /// diff), answered from the fixtures. Nothing is executed, and any other script is refused.
     /// `workspace.getRuntimeStatuses`: devcontainers answer from state, other runtimes
     /// "unsupported", an unknown workspace "unknown" (workspaceService.getRuntimeStatuses).
     private func runtimeStatuses(_ body: JSONValue?) -> Reply {
-        let ids = (body?["workspaceIds"]?.array ?? []).compactMap(\.string)
         var map: [String: JSONValue] = [:]
-        for id in ids {
-            if let status = state.runtimeStatuses[id] {
-                map[id] = .string(status)
-            } else {
-                map[id] = state.workspace(id) != nil ? .string("unsupported") : .string("unknown")
-            }
+        for id in (body?["workspaceIds"]?.array ?? []).compactMap(\.string) {
+            map[id] = .string(state.runtimeStatuses[id] ?? (state.workspace(id) == nil ? "unknown" : "unsupported"))
         }
         return .ok(.object(map))
     }
@@ -664,14 +646,13 @@ extension DemoServer {
         return .success()
     }
 
+    /// The three `git` scripts the app runs (the list's diff badge, the Changes list, one file's
+    /// diff), answered from the fixtures. Nothing is executed, and any other script is refused.
     private func executeBash(_ id: String?, _ body: JSONValue?) -> Reply {
         guard let id, state.workspace(id) != nil else { return Self.workspaceNotFound }
         let script = body?["script"]?.string ?? ""
         let changes = state.fixtures.changes[id]
         let files = changes?["files"]?.array ?? []
-        func ran(_ output: String) -> Reply {
-            .success(["success": true, "wall_duration_ms": 12, "output": .string(output), "exitCode": 0])
-        }
         func count(_ file: JSONValue, _ key: String) -> Int { file[key]?.int ?? 0 }
         let tracked = files.filter { $0["untracked"]?.bool != true }
         let untracked = files.filter { $0["untracked"]?.bool == true }
@@ -680,22 +661,26 @@ extension DemoServer {
                 + tracked.map { "\(count($0, "added"))\t\(count($0, "removed"))\t\($0["path"]?.string ?? "")" }
                 + ["UNTRACKED"]
                 + untracked.flatMap { ["\(count($0, "added"))", $0["path"]?.string ?? ""] }
-            return ran(records.map { $0 + "\0" }.joined())
+            return Self.ran(records.map { $0 + "\0" }.joined())
         }
         if script.contains("git diff --no-index") || script.contains(" -M -- ") {
             let file = files.first { f in
                 let quoted = "'\(f["path"]?.string ?? "")'"
                 return script.hasSuffix(quoted) || script.contains(quoted + ";")
             }
-            return ran(file?["diff"]?.string ?? "")
+            return Self.ran(file?["diff"]?.string ?? "")
         }
         if script.contains("git diff --numstat") {
-            return ran("\(files.reduce(0) { $0 + count($1, "added") }) \(tracked.reduce(0) { $0 + count($1, "removed") })")
+            return Self.ran("\(files.reduce(0) { $0 + count($1, "added") }) \(tracked.reduce(0) { $0 + count($1, "removed") })")
         }
         let command = body?["command"]?.string
         let args = (body?["args"]?.array ?? []).compactMap(\.string)
         if let reply = branchBash(id, script, command, args) { return reply }
         return .success(["success": false, "error": .string(Self.unavailableMessage), "exitCode": 1, "wall_duration_ms": 0])
+    }
+
+    nonisolated private static func ran(_ output: String) -> Reply {
+        .success(["success": true, "wall_duration_ms": 12, "output": .string(output), "exitCode": 0])
     }
 
     // MARK: - Branches (the picker's git calls, answered from fixtures)
@@ -713,9 +698,6 @@ extension DemoServer {
         // Side chats share the parent's checkout, not a copy of its initial branch.
         let checkoutId = state.workspace(id)?["sideChatParentWorkspaceId"]?.string ?? id
         let fixture = demoBranches(checkoutId)
-        func ran(_ output: String) -> Reply {
-            .success(["success": true, "wall_duration_ms": 12, "output": .string(output), "exitCode": 0])
-        }
         func failed(_ output: String) -> Reply {
             // The real route reports a command failure inside the Result's data.
             .success(["success": false, "output": .string(output), "exitCode": 1, "wall_duration_ms": 3])
@@ -723,20 +705,20 @@ extension DemoServer {
         func list(_ key: String) -> [String] { fixture?[key]?.array?.compactMap(\.string) ?? [] }
         let current = state.branchCheckout[checkoutId] ?? fixture?["current"]?.string ?? ""
         if script.contains("rev-parse --is-inside-work-tree") {
-            return fixture == nil ? failed("fatal: not a git repository (or any of the parent directories): .git") : ran("true\n")
+            return fixture == nil ? failed("fatal: not a git repository (or any of the parent directories): .git") : Self.ran("true\n")
         }
-        if script.contains("branch --show-current") { return ran(current + "\n") }
+        if script.contains("branch --show-current") { return Self.ran(current + "\n") }
         if script.contains("branch --sort=-committerdate") {
             var names = list("local")
             if !names.contains(current) { names.insert(current, at: 0) }
-            return ran(names.map { $0 + "\n" }.joined())
+            return Self.ran(names.map { $0 + "\n" }.joined())
         }
-        if script.contains("git remote") { return ran(list("remotes").map { $0 + "\n" }.joined()) }
+        if script.contains("git remote") { return Self.ran(list("remotes").map { $0 + "\n" }.joined()) }
         if command == "git", args.first == "for-each-ref",
            let namespace = args.last(where: { $0.hasPrefix("refs/remotes/") }) {
             let remote = String(namespace.dropFirst("refs/remotes/".count))
             let refs = fixture?["remoteBranches"]?[remote]?.array?.compactMap(\.string) ?? []
-            return ran(refs.map { $0 + "\n" }.joined())
+            return Self.ran(refs.map { $0 + "\n" }.joined())
         }
         if command == "git", args.first == "checkout", args.count == 3, args.last == "--" {
             let target = args[1]
@@ -748,7 +730,7 @@ extension DemoServer {
                 return failed("error: pathspec '\(target)' did not match any file(s) known to git")
             }
             state.branchCheckout[checkoutId] = target
-            return ran("Switched to branch '\(target)'")
+            return Self.ran("Switched to branch '\(target)'")
         }
         return nil
     }

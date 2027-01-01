@@ -14,7 +14,6 @@ nonisolated struct DemoMemoryFile: Sendable {
 /// handler does, then announces `config.onConfigChanged` where the server would.
 extension DemoServer {
     nonisolated private static let void = Reply.ok(.null)
-    nonisolated private static func now() -> Double { (Date().timeIntervalSince1970 * 1000).rounded() }
 
     /// Provider fields a write stores as given. A secret (an API key, a cloud credential) is never
     /// kept: only that one is set.
@@ -318,7 +317,7 @@ extension DemoServer {
             if workspaceId == nil && scope != "global" { return unavailable() }
             let expected = body?["expectedSha256"]?.string
             guard state.memory[path]?.sha256 == expected else { return .failure("The memory file changed since it was read") }
-            let file = DemoMemoryFile(content: content, pinned: state.memory[path]?.pinned ?? false, lastAccessedAt: Self.now())
+            let file = DemoMemoryFile(content: content, pinned: state.memory[path]?.pinned ?? false, lastAccessedAt: Self.nowMs())
             state.memory[path] = file
             return .success(["sha256": .string(file.sha256)])
         case "memory/setPinned":
@@ -338,7 +337,7 @@ extension DemoServer {
                              "latestHarvestRecord": .null, "projectAvailable": true])
         case "memory/consolidate":
             guard workspaceId != nil else { return .badRequest }
-            let record: JSONValue = ["lastRunAt": .number(Self.now()), "trigger": "manual",
+            let record: JSONValue = ["lastRunAt": .number(Self.nowMs()), "trigger": "manual",
                                      "summary": "Consolidated this workspace's memory files.", "ops": [],
                                      "usage": ["inputTokens": 1180, "outputTokens": 320], "spentUsd": .number(0.02)]
             state.consolidationRecord = record
