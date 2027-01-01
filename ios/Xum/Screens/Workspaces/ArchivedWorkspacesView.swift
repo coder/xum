@@ -91,29 +91,13 @@ struct ArchivedWorkspacesView: View {
                             }
                             Spacer(minLength: 8)
                             if canClean {
-                                Button { pendingCleanup = w } label: {
-                                    if cleaning == w.id {
-                                        ProgressView().controlSize(.small)
-                                    } else {
-                                        Image(systemName: "paintbrush")
-                                    }
+                                iconButton("paintbrush", label: "Clean generated outputs for \(w.displayName)", busy: cleaning == w.id) {
+                                    pendingCleanup = w
                                 }
-                                .buttonStyle(.plain)
-                                .frame(width: XumMetrics.touchTarget, height: XumMetrics.touchTarget)
-                                .accessibilityLabel("Clean generated outputs for \(w.displayName)")
                             }
-                            Button {
+                            iconButton("arrow.uturn.backward", label: "Restore workspace \(w.displayName)", busy: restoring.contains(w.id)) {
                                 Task { await restore(w) }
-                            } label: {
-                                if restoring.contains(w.id) {
-                                    ProgressView().controlSize(.small)
-                                } else {
-                                    Image(systemName: "arrow.uturn.backward")
-                                }
                             }
-                            .buttonStyle(.plain)
-                            .frame(width: XumMetrics.touchTarget, height: XumMetrics.touchTarget)
-                            .accessibilityLabel("Restore workspace \(w.displayName)")
                         }
                         if cleaned == w.id {
                             Text("Cleanup finished. The checkout will initialize again on restore.").textStyle(.caption)
@@ -146,6 +130,19 @@ struct ArchivedWorkspacesView: View {
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
         .refreshable { await load() }
+    }
+
+    private func iconButton(_ systemImage: String, label: String, busy: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            if busy {
+                ProgressView().controlSize(.small)
+            } else {
+                Image(systemName: systemImage)
+            }
+        }
+        .buttonStyle(.plain)
+        .frame(width: XumMetrics.touchTarget, height: XumMetrics.touchTarget)
+        .accessibilityLabel(label)
     }
 
     @ViewBuilder private func storageControls(_ items: [Workspace]) -> some View {
