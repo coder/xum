@@ -1754,18 +1754,13 @@ struct ChatView: View {
     /// Closed elsewhere (the web closed its tab, or the main chat was archived): say so, as the
     /// sheet would otherwise vanish under the user. A server switch only takes it along.
     private func sideChatGone() {
-        guard let opened = sideChat else { return }
-        let closedElsewhere = model.list === opened.list
+        // After a server switch the side chat still lives on its own server.
+        guard let opened = sideChat, model.list === opened.list else { return sideChatClosed() }
         closeSideChatSheet(opened)
-        if closedElsewhere {
-            // The server already dropped it: close the local traces and say so, but send no
-            // second forced remove for a side chat that is no longer there.
-            model.sideChatDropped(opened.workspace, on: opened.list)
-            store?.notice("The side chat was closed elsewhere.", kind: .info)
-        } else {
-            // A server switch took the sheet along: the side chat still lives on its own server.
-            Task { await model.discardSideChat(opened.workspace, on: opened.list) }
-        }
+        // The server already dropped it: close the local traces and say so, but send no
+        // second forced remove for a side chat that is no longer there.
+        model.sideChatDropped(opened.workspace, on: opened.list)
+        store?.notice("The side chat was closed elsewhere.", kind: .info)
     }
 
     // MARK: - Toolbar
@@ -1920,15 +1915,10 @@ struct ChatView: View {
     }
 
     @ViewBuilder private var subtitle: some View {
-        if let waitingOn {
-            Text("WAITING ON YOU · \(waitingOn)")
+        if let text = waitingOn.map({ "WAITING ON YOU · \($0)" }) ?? workspace?.chatSubtitle(branch: info?.branch) {
+            Text(text)
                 .textStyle(.code, size: 11)
-                .foregroundStyle(XumColor.warning)
-                .lineLimit(1)
-        } else if let workspace, let context = workspace.chatSubtitle(branch: info?.branch) {
-            Text(context)
-                .textStyle(.code, size: 11)
-                .foregroundStyle(XumColor.contentSecondary)
+                .foregroundStyle(waitingOn == nil ? XumColor.contentSecondary : XumColor.warning)
                 .lineLimit(1)
         }
     }
