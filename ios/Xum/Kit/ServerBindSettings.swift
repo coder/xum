@@ -115,7 +115,7 @@ enum ServerBindSettings {
     static func connectionInfo(_ s: Status) -> (rows: [ConnectionRow], notes: [String]) {
         var rows: [ConnectionRow] = []
         var notes: [String] = []
-        let token = s.token.flatMap { $0.isEmpty ? nil : $0.addingPercentEncoding(withAllowedCharacters: .urlQueryValueAllowed) }
+        let token = s.token.flatMap { $0.isEmpty ? nil : $0.addingPercentEncoding(withAllowedCharacters: .uriComponentAllowed) }
         if let b = s.baseUrl { rows.append(.init(label: "Local docs URL", value: "\(b)/api/docs")) }
         if s.networkBaseUrls.isEmpty {
             notes.append("No network URLs detected (bind host may still be localhost).")
@@ -135,9 +135,4 @@ enum ServerBindSettings {
         if let t = s.token, !t.isEmpty { rows.append(.init(label: "Auth token", value: t)) }
         return (rows, notes)
     }
-}
-
-private extension CharacterSet {
-    /// encodeURIComponent's unreserved set.
-    static let urlQueryValueAllowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~*'()")
 }

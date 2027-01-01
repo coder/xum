@@ -42,9 +42,8 @@ enum APIError: Error, LocalizedError, Equatable {
         case .unauthorized: "Sign-in required"
         // A raw JSON or HTML body means nothing to a reader: the status says more.
         case .http(let code, _): Self.plainMessage(self) ?? "Server error \(code)"
-        case .transport(let m): m
+        case .transport(let m), .rejected(let m): m
         case .decoding: "Unexpected response"
-        case .rejected(let m): m
         }
     }
 
@@ -144,23 +143,19 @@ struct APIClient: RPCClient, Sendable {
         self.init(baseURL: baseURL, credential: .token(token))
     }
 
-    /// Auth travels only in the headers the credential sets: a cookie jar would add a stored
-    /// session to requests for a server that was signed out or edited.
-    nonisolated private static func configuration() -> URLSessionConfiguration {
-        let c = URLSessionConfiguration.default
-        c.httpCookieStorage = nil
-        c.httpShouldSetCookies = false
-        c.httpCookieAcceptPolicy = .never
-        return c
-    }
-
     nonisolated static var probeSession: URLSession { session }
 
     /// The sessions in use. HTTP/2 sends every request to a host over one connection, so when that
     /// one goes silent each retry went to it too, until the system gave it up minutes later (and
     /// `URLSession.flush` does not leave it). New sessions open new connections.
     private struct Sessions {
-        var plain = makeSession(), turn = makeTurnSession(), stream = makeStreamSession()
+        var plain = makeSession(idle: 20)
+        /// For `turnProcedures`.
+        var turn = makeSession(idle: 24 * 3600, total: 24 * 3600)
+        /// Every stream holds its connection open for good. Over HTTP/1.1 the default per-host
+        /// limit (6) is reached by the list's two streams plus a few open chats (each also follows
+        /// its draft), and the next chat's replay then waits forever for a free connection.
+        var stream = makeSession(idle: 24 * 3600, total: 7 * 24 * 3600, connectionsPerHost: 32)
         var generation = 0
     }
     nonisolated private static let sessions = Mutex(Sessions())
@@ -178,10 +173,17 @@ struct APIClient: RPCClient, Sendable {
         sessions.withLock { if $0.generation == generation { $0 = Sessions(generation: generation + 1) } }
     }
 
-    nonisolated private static func makeSession() -> URLSession {
-        let c = configuration()
-        c.timeoutIntervalForRequest = 20
+    /// Auth travels only in the headers the credential sets: a cookie jar would add a stored
+    /// session to requests for a server that was signed out or edited.
+    nonisolated private static func makeSession(idle: TimeInterval, total: TimeInterval? = nil, connectionsPerHost: Int? = nil) -> URLSession {
+        let c = URLSessionConfiguration.default
+        c.httpCookieStorage = nil
+        c.httpShouldSetCookies = false
+        c.httpCookieAcceptPolicy = .never
         c.waitsForConnectivity = false
+        c.timeoutIntervalForRequest = idle
+        if let total { c.timeoutIntervalForResource = total }
+        if let connectionsPerHost { c.httpMaximumConnectionsPerHost = connectionsPerHost }
         return URLSession(configuration: c)
     }
 
@@ -205,24 +207,6 @@ struct APIClient: RPCClient, Sendable {
         // These wait on a remote repository or an MCP server before answering.
         "backup/validate", "backup/preview", "backup/push", "backup/restore", "mcp/test",
     ]
-    nonisolated private static func makeTurnSession() -> URLSession {
-        let c = configuration()
-        c.timeoutIntervalForRequest = 24 * 3600
-        c.timeoutIntervalForResource = 24 * 3600
-        c.waitsForConnectivity = false
-        return URLSession(configuration: c)
-    }
-
-    nonisolated private static func makeStreamSession() -> URLSession {
-        let c = configuration()
-        c.timeoutIntervalForRequest = 24 * 3600
-        c.timeoutIntervalForResource = 7 * 24 * 3600
-        // Every stream holds its connection open for good. Over HTTP/1.1 the default per-host
-        // limit (6) is reached by the list's two streams plus a few open chats (each also follows
-        // its draft), and the next chat's replay then waits forever for a free connection.
-        c.httpMaximumConnectionsPerHost = 32
-        return URLSession(configuration: c)
-    }
 
     func url(_ procedure: String) -> URL {
         baseURL.appending(path: "api/" + procedure)

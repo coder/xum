@@ -28,10 +28,7 @@ struct Workspace: Identifiable, Hashable, Sendable {
 
     /// What rows and chat titles show: the branch-like name (`feature/docs`) for checkouts, the
     /// title for scratch chats.
-    var displayName: String {
-        if let t = title, !t.isEmpty { return t }
-        return name
-    }
+    var displayName: String { title?.nilIfEmpty ?? name }
 
     func chatSubtitle(branch: String?) -> String? {
         guard !isSideChat, !isScratch else { return nil }
@@ -126,22 +123,9 @@ struct Workspace: Identifiable, Hashable, Sendable {
     /// and runtime, and the lifecycle states decide whether a probe can run at all. A change to
     /// any of them re-probes the badge immediately; a title, pin or model change must not.
     var statusRefreshInputs: [JSONValue?] {
-        [
-            raw["name"],
-            raw["projectPath"],
-            raw["projectName"],
-            raw["namedWorkspacePath"],
-            raw["subProjectPath"],
-            raw["runtimeConfig"],
-            raw["projects"],
-            raw["isInitializing"],
-            raw["isRemoving"],
-            raw["incompatibleRuntime"],
-            raw["transcriptOnly"],
-            raw["archivedAt"],
-            raw["unarchivedAt"],
-            raw["pullRequestUrls"],
-        ]
+        ["name", "projectPath", "projectName", "namedWorkspacePath", "subProjectPath", "runtimeConfig", "projects",
+         "isInitializing", "isRemoving", "incompatibleRuntime", "transcriptOnly", "archivedAt", "unarchivedAt",
+         "pullRequestUrls"].map { raw[$0] }
     }
 }
 
@@ -522,16 +506,7 @@ enum ThinkingLevel: String, CaseIterable, Sendable {
         }
     }
     /// The composer chip and the model sheet's segments (docs/02 §5.2).
-    var shortLabel: String {
-        switch self {
-        case .off: "Off"
-        case .low: "Low"
-        case .medium: "Med"
-        case .high: "High"
-        case .xhigh: "XHigh"
-        case .max: "Max"
-        }
-    }
+    var shortLabel: String { self == .medium ? "Med" : label }
     var label: String {
         switch self {
         case .off: "Off"

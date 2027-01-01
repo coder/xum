@@ -51,13 +51,7 @@ enum ActiveSection: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
-    var title: String {
-        switch self {
-        case .running: "Running"
-        case .watching: "Watching"
-        case .scheduled: "Scheduled"
-        }
-    }
+    var title: String { rawValue.capitalizingFirst }
 
     /// Running is the row's spinner (its turn, a workflow run or a working sub-agent), Watching is
     /// a live background bash (an armed monitor or an exit wake), Scheduled is the workspace's own
@@ -105,9 +99,8 @@ struct ArchiveConfirmText: Equatable {
 
     init(displayTitle: String, lossy: JSONValue?, isStreaming: Bool, runningSubagents: [String] = []) {
         let subagents = lossy?["subagents"]?.array ?? []
-        let paths = (lossy?["paths"]?.array ?? []).compactMap(\.string)
+        let lossyPaths = (lossy?["paths"]?.array ?? []).compactMap(\.string)
             + subagents.flatMap { s in (s["paths"]?.array ?? []).compactMap(\.string).map { "\(s["title"]?.string ?? ""): \($0)" } }
-        let lossyPaths = lossy == nil ? [] : paths
         if lossy != nil {
             title = "Archive workspace with untracked files?"
         } else if isStreaming {

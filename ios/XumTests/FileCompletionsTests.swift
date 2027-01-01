@@ -79,10 +79,10 @@ struct FileCompletionsTests {
 
     @MainActor
     @Test func loaderFetchesWorkspaceAndProjectCompletionsAndDropsStaleResults() async {
-        var calls: [(String, JSONValue)] = []
+        var calls: [(String, JSONValue?)] = []
         let loader = FileCompletionLoader { proc, body in
             calls.append((proc, body))
-            if body["query"]?.string == "slow" {
+            if body?["query"]?.string == "slow" {
                 try? await Task.sleep(for: .milliseconds(80))
                 return ["paths": ["src/slow.ts"]]
             }

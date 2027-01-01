@@ -65,12 +65,7 @@ struct TaskAwaitPolls: Equatable {
     var details: String? { tone == nil ? nil : "\(tools.count) checks" }
 
     private static func results(_ t: ToolCall) -> [JSONValue] {
-        (unwrap(t.output)?["results"]?.array ?? []).filter { $0.object != nil }
-    }
-
-    private static func unwrap(_ v: JSONValue?) -> JSONValue? {
-        if v?["type"]?.string == "json", let inner = v?["value"] { return inner }
-        return v
+        (t.output?.toolValue["results"]?.array ?? []).filter { $0.object != nil }
     }
 
     private static func interruptedEntry(_ e: JSONValue) -> Bool {
@@ -80,7 +75,7 @@ struct TaskAwaitPolls: Equatable {
     }
 
     private static func failed(_ t: ToolCall) -> Bool {
-        if t.state == .failed || unwrap(t.output)?["success"]?.bool == false { return true }
+        if t.state == .failed || t.output?.toolValue["success"]?.bool == false { return true }
         return results(t).contains { e in
             !interruptedEntry(e) && ["error", "invalid_scope", "not_found"].contains(e["status"]?.string ?? "")
         }

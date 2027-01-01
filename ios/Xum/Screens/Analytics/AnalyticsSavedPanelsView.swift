@@ -49,14 +49,7 @@ struct AnalyticsSavedPanelView: View {
         }
         .confirmationDialog("Delete “\(query.label)”?", isPresented: $confirmingDelete, titleVisibility: .visible) {
             Button("Delete saved query", role: .destructive) {
-                Task {
-                    actionError = nil
-                    do {
-                        try await store.remove(query.id)
-                    } catch {
-                        actionError = Self.message(error)
-                    }
-                }
+                Task { await perform { try await store.remove(query.id) } }
             }
             Button("Cancel", role: .cancel) {}
         }
@@ -102,22 +95,8 @@ struct AnalyticsSavedPanelView: View {
     /// The persisted chart type: the web picker writes every choice straight to the query.
     private var controls: some View {
         HStack {
-            Menu {
-                ForEach(AnalyticsChartType.allCases, id: \.self) { type in
-                    Button(effectiveChartType == type ? "✓ \(type.label)" : type.label) {
-                        Task {
-                            actionError = nil
-                            do {
-                                try await store.update(query.id, chartType: type.rawValue)
-                            } catch {
-                                actionError = Self.message(error)
-                            }
-                        }
-                    }
-                }
-            } label: {
-                Label(effectiveChartType.label, systemImage: "chart.bar.doc.horizontal")
-                    .textStyle(.label)
+            AnalyticsChartTypeMenu(active: effectiveChartType) { type in
+                Task { await perform { try await store.update(query.id, chartType: type.rawValue) } }
             }
             .accessibilityLabel("Chart type \(effectiveChartType.label) for \(query.label)")
             Spacer()
@@ -149,16 +128,12 @@ struct AnalyticsSavedPanelView: View {
         let trimmed = draftLabel.trimmingCharacters(in: .whitespacesAndNewlines)
         renaming = false
         guard !trimmed.isEmpty, trimmed != query.label else { return }
-        actionError = nil
-        do {
-            try await store.update(query.id, label: trimmed)
-        } catch {
-            actionError = Self.message(error)
-        }
+        await perform { try await store.update(query.id, label: trimmed) }
     }
 
-    private static func message(_ error: Error) -> String {
-        (error as? APIError)?.errorDescription ?? error.localizedDescription
+    private func perform(_ action: () async throws -> Void) async {
+        actionError = nil
+        do { try await action() } catch { actionError = error.localizedDescription }
     }
 }
 
@@ -223,7 +198,7 @@ struct AnalyticsSavedQueryEditView: View {
             try await store.update(query.id, sql: normalizedSql)
             dismiss()
         } catch {
-            errorMessage = (error as? APIError)?.errorDescription ?? error.localizedDescription
+            errorMessage = error.localizedDescription
         }
     }
 }

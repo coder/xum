@@ -45,17 +45,6 @@ nonisolated struct FilePart: Hashable, Sendable {
     var mediaType: String
     var filename: String?
 
-    init(url: String, mediaType: String, filename: String?) {
-        self.url = url
-        self.mediaType = mediaType
-        self.filename = filename
-    }
-
-    init?(json: JSONValue) {
-        guard let url = json["url"]?.string, let mediaType = json["mediaType"]?.string else { return nil }
-        self.init(url: url, mediaType: mediaType, filename: json["filename"]?.string)
-    }
-
     var json: JSONValue {
         var o: [String: JSONValue] = ["url": .string(url), "mediaType": .string(mediaType)]
         if let filename { o["filename"] = .string(filename) }
@@ -66,6 +55,13 @@ nonisolated struct FilePart: Hashable, Sendable {
     var data: Data? {
         guard url.hasPrefix("data:"), let comma = url.firstIndex(of: ","), url[..<comma].hasSuffix(";base64") else { return nil }
         return Data(base64Encoded: String(url[url.index(after: comma)...]))
+    }
+}
+
+nonisolated extension FilePart {
+    init?(json: JSONValue) {
+        guard let url = json["url"]?.string, let mediaType = json["mediaType"]?.string else { return nil }
+        self.init(url: url, mediaType: mediaType, filename: json["filename"]?.string)
     }
 }
 
@@ -131,29 +127,30 @@ nonisolated struct DraftAttachment: Identifiable, Hashable, Sendable {
         resizeInfo = json["resizeInfo"]
     }
 
+    /// `kind` on the wire.
+    private var wireKind: String {
+        switch kind {
+        case .provider: "provider"
+        case .staged: "staged"
+        case .pendingFile, .uploadedFile: "pending-file"
+        }
+    }
+
     var json: JSONValue {
-        var o: [String: JSONValue] = ["id": .string(id), "mediaType": .string(mediaType)]
+        var o: [String: JSONValue] = ["id": .string(id), "kind": .string(wireKind), "mediaType": .string(mediaType)]
+        func file(_ size: Int, _ key: String, _ value: String) {
+            o["filename"] = .string(filename ?? "")
+            o["sizeBytes"] = .number(Double(size))
+            o[key] = .string(value)
+        }
         switch kind {
         case .provider(let url):
-            o["kind"] = "provider"
             o["url"] = .string(url)
             if let filename { o["filename"] = .string(filename) }
             if let resizeInfo { o["resizeInfo"] = resizeInfo }
-        case .staged(let path, let size):
-            o["kind"] = "staged"
-            o["filename"] = .string(filename ?? "")
-            o["sizeBytes"] = .number(Double(size))
-            o["stagedPath"] = .string(path)
-        case .pendingFile(let data, let size):
-            o["kind"] = "pending-file"
-            o["filename"] = .string(filename ?? "")
-            o["sizeBytes"] = .number(Double(size))
-            o["dataBase64"] = .string(data)
-        case .uploadedFile(let uploadId, let size):
-            o["kind"] = "pending-file"
-            o["filename"] = .string(filename ?? "")
-            o["sizeBytes"] = .number(Double(size))
-            o["uploadId"] = .string(uploadId)
+        case .staged(let path, let size): file(size, "stagedPath", path)
+        case .pendingFile(let data, let size): file(size, "dataBase64", data)
+        case .uploadedFile(let uploadId, let size): file(size, "uploadId", uploadId)
         }
         return .object(o)
     }
@@ -179,14 +176,7 @@ nonisolated struct DraftAttachment: Identifiable, Hashable, Sendable {
 
     /// The id, kind and media type a view lists (`DraftAttachmentMetadataSchema`), to tell whether
     /// the loaded payloads still match the server's list.
-    var metadataKey: String {
-        let k: String = switch kind {
-        case .provider: "provider"
-        case .staged: "staged"
-        case .pendingFile, .uploadedFile: "pending-file"
-        }
-        return "\(id)|\(k)|\(mediaType)|\(filename ?? "")"
-    }
+    var metadataKey: String { "\(id)|\(wireKind)|\(mediaType)|\(filename ?? "")" }
 
     static func metadataKey(_ v: JSONValue) -> String {
         "\(v["id"]?.string ?? "")|\(v["kind"]?.string ?? "")|\(v["mediaType"]?.string ?? "")|\(v["filename"]?.string ?? "")"
@@ -206,23 +196,17 @@ nonisolated enum AttachmentRules {
     static let maxSvgChars = 50_000
     static let svgMediaType = "image/svg+xml"
     static let pdfMediaType = "application/pdf"
-    /// The characters encodeURIComponent leaves as they are.
-    private static let uriComponentSafe = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~*'()")
 
     private static let extensionMediaTypes: [String: String] = [
         "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif", "webp": "image/webp",
         "bmp": "image/bmp", "avif": "image/avif", "svg": svgMediaType, "pdf": pdfMediaType,
     ]
 
-    static func normalize(_ mediaType: String) -> String {
-        String(mediaType.lowercased().trimmingCharacters(in: .whitespaces).split(separator: ";").first ?? "")
-    }
-
     /// The web's getSupportedAttachmentMediaType: an image or PDF type, by type or extension.
     static func providerMediaType(mediaType: String?, filename: String) -> String? {
         let trimmed = mediaType?.trimmingCharacters(in: .whitespaces) ?? ""
         let raw = trimmed.isEmpty ? extensionMediaTypes[(filename as NSString).pathExtension.lowercased()] ?? "" : trimmed
-        let n = normalize(raw)
+        let n = ToolAttachments.normalizeMediaType(raw)
         guard !n.isEmpty, n.count <= 100, n.wholeMatch(of: /[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+/) != nil else { return nil }
         return n.hasPrefix("image/") || n == pdfMediaType ? n : nil
     }
@@ -251,7 +235,7 @@ nonisolated enum AttachmentRules {
         if mediaType == svgMediaType {
             let text = String(decoding: data, as: UTF8.self)
             if text.count > maxSvgChars { throw Failure.svgTooLong(text.count) }
-            let encoded = text.addingPercentEncoding(withAllowedCharacters: uriComponentSafe) ?? ""
+            let encoded = text.addingPercentEncoding(withAllowedCharacters: .uriComponentAllowed) ?? ""
             return DraftAttachment(kind: .provider(url: "data:\(svgMediaType),\(encoded)"), mediaType: mediaType, filename: name)
         }
         guard mediaType.hasPrefix("image/") else {

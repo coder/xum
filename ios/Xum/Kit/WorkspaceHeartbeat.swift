@@ -184,8 +184,7 @@ final class WorkspaceHeartbeatEditor {
         let config = try? await call("config/getConfig", nil)
         if let config {
             defaultIntervalMs = config["heartbeatDefaultIntervalMs"]?.double ?? Double(HeartbeatSettings.defaultMinutes * 60_000)
-            defaultPrompt = config["heartbeatDefaultPrompt"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines)
-            if defaultPrompt?.isEmpty == true { defaultPrompt = nil }
+            defaultPrompt = config["heartbeatDefaultPrompt"]?.string?.trimmed.nilIfEmpty
         }
         do {
             let saved = try await call("workspace/heartbeat/get", ["workspaceId": .string(workspaceId)])

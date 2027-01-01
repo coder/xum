@@ -34,8 +34,6 @@ nonisolated struct DemoTurn: Sendable {
 extension DemoServer {
     nonisolated private static let replayable: Set<String> = ["stream-start", "stream-delta", "reasoning-delta", "reasoning-end", "tool-call-start", "tool-call-end"]
 
-    nonisolated private static func now() -> Double { (Date().timeIntervalSince1970 * 1000).rounded() }
-
     nonisolated private static func tag() -> String {
         String((0..<9).map { _ in "abcdefghijklmnopqrstuvwxyz0123456789".randomElement() ?? "0" })
     }
@@ -144,7 +142,7 @@ extension DemoServer {
     // MARK: - The turn
 
     private func startTurn(_ id: String, _ sends: [DemoSend]) -> Task<Void, Never> {
-        let now = Self.now()
+        let now = Self.nowMs()
         let options = sends.last?.options ?? [:]
         let model = options["model"]?.string ?? state.config["defaultModel"]?.string ?? ""
         let agentId = options["agentId"]?.string ?? "exec"
@@ -211,25 +209,25 @@ extension DemoServer {
         case .reasoning(let text):
             try await deltas(id, messageId, "reasoning-delta", part: "reasoning", text)
             state.turns[id]?.inProgress = nil
-            state.turns[id]?.parts.append(["type": "reasoning", "text": .string(text), "timestamp": .number(Self.now())])
+            state.turns[id]?.parts.append(["type": "reasoning", "text": .string(text), "timestamp": .number(Self.nowMs())])
             stream(id, event(id, "reasoning-end"))
         case .text(let text):
             try await deltas(id, messageId, "stream-delta", part: "text", text)
             state.turns[id]?.inProgress = nil
-            state.turns[id]?.parts.append(["type": "text", "text": .string(text), "timestamp": .number(Self.now())])
+            state.turns[id]?.parts.append(["type": "text", "text": .string(text), "timestamp": .number(Self.nowMs())])
         case .tool(let name, let args, let liveOutput, let result, let approval, let denied):
             let call = callStart(id, name, args)
             var approved = true
             if let approval {
                 let card: [String: JSONValue] = ["toolCallId": .string(call), "script": args["script"] ?? "", "reason": .string(approval)]
-                stream(id, event(id, "bash-sandbox-approval", card.merging(["pending": true, "timestamp": .number(Self.now())]) { a, _ in a }, message: false))
+                stream(id, event(id, "bash-sandbox-approval", card.merging(["pending": true, "timestamp": .number(Self.nowMs())]) { a, _ in a }, message: false))
                 approved = try await wait(id, messageId, "approval", call)["approved"]?.bool == true
-                stream(id, event(id, "bash-sandbox-approval", card.merging(["pending": false, "timestamp": .number(Self.now())]) { a, _ in a }, message: false))
+                stream(id, event(id, "bash-sandbox-approval", card.merging(["pending": false, "timestamp": .number(Self.nowMs())]) { a, _ in a }, message: false))
             }
             if approved {
-                stream(id, event(id, "tool-call-execution-start", ["toolCallId": .string(call), "timestamp": .number(Self.now())]))
+                stream(id, event(id, "tool-call-execution-start", ["toolCallId": .string(call), "timestamp": .number(Self.nowMs())]))
                 if let liveOutput {
-                    stream(id, event(id, "bash-output", ["toolCallId": .string(call), "text": .string(liveOutput), "isError": false, "timestamp": .number(Self.now())], message: false))
+                    stream(id, event(id, "bash-output", ["toolCallId": .string(call), "text": .string(liveOutput), "isError": false, "timestamp": .number(Self.nowMs())], message: false))
                 }
                 try await Task.sleep(for: pace.step)
                 try current(id, messageId)
@@ -263,7 +261,7 @@ extension DemoServer {
             updated[i] = parts[i].setting("state", "output-available").setting("output", result)
             state.histories[id]?[r] = row.setting("parts", .array(updated))
             publish(.chat(id), event(id, "tool-call-end", ["messageId": .string(messageId), "toolCallId": .string(toolCallId),
-                                                          "toolName": "ask_user_question", "result": result, "timestamp": .number(Self.now())],
+                                                          "toolName": "ask_user_question", "result": result, "timestamp": .number(Self.nowMs())],
                                      message: false))
             return true
         }
@@ -272,12 +270,12 @@ extension DemoServer {
 
     private func deltas(_ id: String, _ messageId: String, _ type: String, part: String, _ text: String) async throws {
         var shown = ""
-        let start = Self.now()
+        let start = Self.nowMs()
         for chunk in Self.chunks(text) {
             try await Task.sleep(for: pace.frame)
             try current(id, messageId)
             let tokens = max(1, chunk.split(whereSeparator: \.isWhitespace).count)
-            stream(id, event(id, type, ["delta": .string(chunk), "tokens": .number(Double(tokens)), "timestamp": .number(Self.now())]))
+            stream(id, event(id, type, ["delta": .string(chunk), "tokens": .number(Double(tokens)), "timestamp": .number(Self.nowMs())]))
             shown += chunk
             state.turns[id]?.inProgress = ["type": .string(part), "text": .string(shown), "timestamp": .number(start)]
         }
@@ -285,7 +283,7 @@ extension DemoServer {
 
     private func callStart(_ id: String, _ name: String, _ args: JSONValue) -> String {
         let call = "toolu_demo_\(Self.tag())"
-        let now = Self.now()
+        let now = Self.nowMs()
         stream(id, event(id, "tool-call-start", ["toolCallId": .string(call), "toolName": .string(name), "args": args, "tokens": 12, "timestamp": .number(now)]))
         state.turns[id]?.parts.append(["type": "dynamic-tool", "toolCallId": .string(call), "toolName": .string(name), "input": args,
                                        "timestamp": .number(now), "state": "input-available"])
@@ -293,7 +291,7 @@ extension DemoServer {
     }
 
     private func callEnd(_ id: String, _ call: String, _ name: String, _ result: JSONValue) {
-        stream(id, event(id, "tool-call-end", ["toolCallId": .string(call), "toolName": .string(name), "result": result, "timestamp": .number(Self.now())]))
+        stream(id, event(id, "tool-call-end", ["toolCallId": .string(call), "toolName": .string(name), "result": result, "timestamp": .number(Self.nowMs())]))
         guard let i = state.turns[id]?.parts.firstIndex(where: { $0["toolCallId"]?.string == call }), let part = state.turns[id]?.parts[i] else { return }
         state.turns[id]?.parts[i] = part.setting("state", "output-available").setting("output", result)
     }
@@ -317,7 +315,7 @@ extension DemoServer {
         let usage: JSONValue = ["inputTokens": .number(Double(6000 + rows * 900)), "outputTokens": .number(Double(output)),
                                 "totalTokens": .number(Double(6000 + rows * 900 + output))]
         var metadata: [String: JSONValue] = ["model": .string(turn.model), "agentId": .string(turn.agentId), "usage": usage, "contextUsage": usage,
-                                             "duration": .number(Self.now() - turn.startTime), "systemMessageTokens": 0]
+                                             "duration": .number(Self.nowMs() - turn.startTime), "systemMessageTokens": 0]
         if let level = turn.thinkingLevel { metadata["thinkingLevel"] = .string(level) }
         publish(.chat(id), event(id, "stream-end", ["metadata": .object(metadata), "parts": .array(turn.parts)]))
         metadata["historySequence"] = .number(Double(turn.historySequence))

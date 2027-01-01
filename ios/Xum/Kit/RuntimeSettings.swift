@@ -231,8 +231,7 @@ enum RuntimeSettings {
             let reason = info["reason"]
             if reason?.string == "missing" { return "Coder CLI not found. Install to enable." }
             if reason?["kind"]?.string == "not-logged-in" {
-                let m = reason?["message"]?.string ?? ""
-                return m.isEmpty ? "CLI not logged in. Run `coder login <url>` first." : m
+                return reason?["message"]?.string?.nilIfEmpty ?? "CLI not logged in. Run `coder login <url>` first."
             }
             return "Coder CLI error: \(reason?["message"]?.string ?? "")"
         default:
@@ -261,8 +260,7 @@ enum RuntimeCalls {
     static let listProjects = SettingsCall("projects/list")
     static func availability(_ projectPath: String) -> SettingsCall { SettingsCall("projects/runtimeAvailability", ["projectPath": .string(projectPath)]) }
     static func codeWorkspaceSync(_ projectPath: String, _ path: String) -> SettingsCall {
-        let t = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        return SettingsCall("projects/setCodeWorkspaceSyncPath", ["projectPath": .string(projectPath), "codeWorkspaceSyncPath": t.isEmpty ? .null : .string(t)])
+        SettingsCall("projects/setCodeWorkspaceSyncPath", ["projectPath": .string(projectPath), "codeWorkspaceSyncPath": .optional(path.trimmed.nilIfEmpty)])
     }
     /// Both values always go together, so a quick change cannot persist a stale pair.
     static func archiveBehavior(coder: String, worktree: String) -> SettingsCall {

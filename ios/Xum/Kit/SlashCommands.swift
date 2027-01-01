@@ -23,24 +23,6 @@ nonisolated struct InvocableSkill: Equatable, Sendable {
     /// The Agent Plugin that provides it.
     var pluginName: String?
 
-    init(name: String, description: String, scope: String, displayName: String? = nil, argumentHint: String? = nil, userInvocable: Bool? = nil,
-         pluginName: String? = nil) {
-        self.name = name
-        self.description = description
-        self.scope = scope
-        self.displayName = displayName
-        self.argumentHint = argumentHint
-        self.userInvocable = userInvocable
-        self.pluginName = pluginName
-    }
-
-    init?(json v: JSONValue, name override: String? = nil) {
-        guard let name = v["name"]?.string, let scope = v["scope"]?.string else { return nil }
-        self.init(name: override ?? name, description: v["description"]?.string ?? "", scope: scope,
-                  displayName: v["displayName"]?.string, argumentHint: v["argumentHint"]?.string,
-                  userInvocable: v["userInvocable"]?.bool, pluginName: v["pluginName"]?.string)
-    }
-
     /// `agentSkills.list`: the winning skills, then each shadowed plugin skill as `<plugin>:<name>`.
     static func list(_ result: JSONValue) -> [InvocableSkill] {
         let skills = (result["skills"]?.array ?? []).compactMap { InvocableSkill(json: $0) }
@@ -52,6 +34,15 @@ nonisolated struct InvocableSkill: Equatable, Sendable {
     }
 }
 
+nonisolated extension InvocableSkill {
+    init?(json v: JSONValue, name override: String? = nil) {
+        guard let name = v["name"]?.string, let scope = v["scope"]?.string else { return nil }
+        self.init(name: override ?? name, description: v["description"]?.string ?? "", scope: scope,
+                  displayName: v["displayName"]?.string, argumentHint: v["argumentHint"]?.string,
+                  userInvocable: v["userInvocable"]?.bool, pluginName: v["pluginName"]?.string)
+    }
+}
+
 /// A plugin's slash command (`PluginSlashCommandDescriptorSchema`): picking it inserts its expansion.
 nonisolated struct PluginSlashCommand: Equatable, Sendable {
     var name: String
@@ -59,19 +50,15 @@ nonisolated struct PluginSlashCommand: Equatable, Sendable {
     var expansion: String
     var pluginName: String
 
+}
+
+nonisolated extension PluginSlashCommand {
     init?(json v: JSONValue) {
         guard let name = v["name"]?.string, let expansion = v["expansion"]?.string, let plugin = v["pluginName"]?.string else { return nil }
         self.name = name
         description = v["description"]?.string
         self.expansion = expansion
         pluginName = plugin
-    }
-
-    init(name: String, description: String?, expansion: String, pluginName: String) {
-        self.name = name
-        self.description = description
-        self.expansion = expansion
-        self.pluginName = pluginName
     }
 }
 
@@ -290,9 +277,7 @@ nonisolated enum SlashCommands {
         /// thinking.ts parseThinkingInput (DISPLAY_LABEL_TO_LEVEL, then 0...MAX_THINKING_INDEX).
         static func parse(_ value: String) -> ThinkingInput? {
             let v = value.trimmingCharacters(in: .whitespaces).lowercased()
-            let named: [String: ThinkingLevel] = ["off": .off, "low": .low, "med": .medium, "medium": .medium,
-                                                  "high": .high, "xhigh": .xhigh, "max": .max]
-            if let level = named[v] { return .level(level) }
+            if let level = v == "med" ? .medium : ThinkingLevel(rawValue: v) { return .level(level) }
             if let n = Int(v), String(n) == v, (0...9).contains(n) { return .index(n) }
             return nil
         }
@@ -327,7 +312,7 @@ nonisolated enum SlashCommands {
         case "clear":
             if args.isEmpty { return .clear(soft: false) }
             if args == ["--soft"] { return .clear(soft: true) }
-            return .invalid("Unknown command: /clear \(args[0])")
+            return unknown("clear", args[0])
         case "compact":
             return parseCompact(raw)
         case "dream":
@@ -399,7 +384,7 @@ nonisolated enum SlashCommands {
             return .skill(skill, text: message.isEmpty ? "Use skill \(skill.name)" : "Using skill \(skill.name): \(message)",
                           arguments: after.trimmingCharacters(in: .whitespacesAndNewlines))
         }
-        return .invalid("Unknown command: /\(key)\(args.first.map { " \($0)" } ?? "")")
+        return unknown(key, args.first)
     }
 
     /// The registry's /compact handler: `-t`, `-m` and `-c` flags on the first line, the

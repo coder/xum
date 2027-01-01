@@ -25,7 +25,32 @@ nonisolated struct AnalyticsSummary: Equatable, Sendable {
     }
 }
 
-nonisolated struct SpendOverTimeRow: Equatable, Sendable {
+/// One row of a list route, with the value its chart ranks by.
+nonisolated protocol AnalyticsRow: Equatable, Sendable {
+    static var rankKey: KeyPath<Self, Double> { get }
+    static func decode(_ j: JSONValue?) -> Self?
+}
+
+nonisolated extension AnalyticsRow {
+    static func decodeList(_ j: JSONValue?) -> [Self] {
+        (j?.array ?? []).compactMap(decode)
+    }
+
+    /// Top-N caps mirror the web charts (ModelBreakdown renders the 8 highest-spending projects).
+    static func top(_ rows: [Self], _ n: Int) -> [Self] { Array(ranked(rows).prefix(n)) }
+
+    /// Descending by `rankKey`, ties in wire order, so the ranking is stable across reloads.
+    static func ranked(_ rows: [Self]) -> [Self] {
+        let key = rankKey
+        return rows.enumerated().sorted {
+            $0.element[keyPath: key] == $1.element[keyPath: key] ? $0.offset < $1.offset : $0.element[keyPath: key] > $1.element[keyPath: key]
+        }.map(\.element)
+    }
+}
+
+nonisolated struct SpendOverTimeRow: AnalyticsRow {
+    static var rankKey: KeyPath<SpendOverTimeRow, Double> { \.costUsd }
+
     var bucket: String
     var model: String
     var costUsd: Double
@@ -36,21 +61,14 @@ nonisolated struct SpendOverTimeRow: Equatable, Sendable {
         return SpendOverTimeRow(bucket: bucket, model: model, costUsd: costUsd)
     }
 
-    static func decodeList(_ j: JSONValue?) -> [SpendOverTimeRow] {
-        (j?.array ?? []).compactMap(decode)
-    }
-
     /// One stack per bucket in bucket order; inside a bucket models rank by spend (largest first,
     /// SpendChart.tsx) with their per-model costs summed.
     static func spendStacks(_ rows: [SpendOverTimeRow]) -> [(bucket: String, items: [(model: String, costUsd: Double)])] {
         let grouped = Dictionary(grouping: rows, by: \.bucket)
         return grouped.keys.sorted().map { bucket in
-            let ranked = grouped[bucket]!.enumerated().sorted {
-                $0.element.costUsd == $1.element.costUsd ? $0.offset < $1.offset : $0.element.costUsd > $1.element.costUsd
-            }
             var order: [String] = []
             var totals: [String: Double] = [:]
-            for row in ranked.map(\.element) {
+            for row in ranked(grouped[bucket]!) {
                 if totals[row.model] == nil { order.append(row.model) }
                 totals[row.model, default: 0] += row.costUsd
             }
@@ -59,7 +77,9 @@ nonisolated struct SpendOverTimeRow: Equatable, Sendable {
     }
 }
 
-nonisolated struct SpendByProjectRow: Equatable, Sendable {
+nonisolated struct SpendByProjectRow: AnalyticsRow {
+    static var rankKey: KeyPath<SpendByProjectRow, Double> { \.costUsd }
+
     var projectName: String
     var projectPath: String
     var costUsd: Double
@@ -70,25 +90,11 @@ nonisolated struct SpendByProjectRow: Equatable, Sendable {
               let costUsd = j["costUsd"]?.double, let tokenCount = j["tokenCount"]?.double else { return nil }
         return SpendByProjectRow(projectName: projectName, projectPath: projectPath, costUsd: costUsd, tokenCount: tokenCount)
     }
-
-    static func decodeList(_ j: JSONValue?) -> [SpendByProjectRow] {
-        (j?.array ?? []).compactMap(decode)
-    }
-
-    /// Top-N caps mirror the web charts (ModelBreakdown renders the 8 highest-spending projects).
-    static func top(_ rows: [SpendByProjectRow], _ n: Int) -> [SpendByProjectRow] {
-        Self.rank(rows, by: \.costUsd).prefix(n).map(\.element)
-    }
-
-    /// Descending by `key`, ties in wire order, so the ranking is stable across reloads.
-    static func rank<T>(_ rows: [T], by key: KeyPath<T, Double>) -> [(offset: Int, element: T)] {
-        rows.enumerated().sorted {
-            $0.element[keyPath: key] == $1.element[keyPath: key] ? $0.offset < $1.offset : $0.element[keyPath: key] > $1.element[keyPath: key]
-        }
-    }
 }
 
-nonisolated struct SpendByModelRow: Equatable, Sendable {
+nonisolated struct SpendByModelRow: AnalyticsRow {
+    static var rankKey: KeyPath<SpendByModelRow, Double> { \.costUsd }
+
     var model: String
     var costUsd: Double
     var tokenCount: Double
@@ -99,17 +105,11 @@ nonisolated struct SpendByModelRow: Equatable, Sendable {
               let tokenCount = j["tokenCount"]?.double, let responseCount = j["responseCount"]?.double else { return nil }
         return SpendByModelRow(model: model, costUsd: costUsd, tokenCount: tokenCount, responseCount: responseCount)
     }
-
-    static func decodeList(_ j: JSONValue?) -> [SpendByModelRow] {
-        (j?.array ?? []).compactMap(decode)
-    }
-
-    static func top(_ rows: [SpendByModelRow], _ n: Int) -> [SpendByModelRow] {
-        SpendByProjectRow.rank(rows, by: \.costUsd).prefix(n).map(\.element)
-    }
 }
 
-nonisolated struct TokensByModelRow: Equatable, Sendable {
+nonisolated struct TokensByModelRow: AnalyticsRow {
+    static var rankKey: KeyPath<TokensByModelRow, Double> { \.totalTokens }
+
     var model: String
     var inputTokens: Double
     var cachedTokens: Double
@@ -128,14 +128,6 @@ nonisolated struct TokensByModelRow: Equatable, Sendable {
             model: model, inputTokens: inputTokens, cachedTokens: cachedTokens,
             cacheCreateTokens: cacheCreateTokens, outputTokens: outputTokens,
             reasoningTokens: reasoningTokens, totalTokens: totalTokens, requestCount: requestCount)
-    }
-
-    static func decodeList(_ j: JSONValue?) -> [TokensByModelRow] {
-        (j?.array ?? []).compactMap(decode)
-    }
-
-    static func top(_ rows: [TokensByModelRow], _ n: Int) -> [TokensByModelRow] {
-        SpendByProjectRow.rank(rows, by: \.totalTokens).prefix(n).map(\.element)
     }
 }
 
@@ -168,7 +160,9 @@ nonisolated struct HistogramBucket: Equatable, Sendable {
     }
 }
 
-nonisolated struct AgentCostRow: Equatable, Sendable {
+nonisolated struct AgentCostRow: AnalyticsRow {
+    static var rankKey: KeyPath<AgentCostRow, Double> { \.costUsd }
+
     var agentId: String
     var costUsd: Double
     var tokenCount: Double
@@ -179,17 +173,11 @@ nonisolated struct AgentCostRow: Equatable, Sendable {
               let tokenCount = j["tokenCount"]?.double, let responseCount = j["responseCount"]?.double else { return nil }
         return AgentCostRow(agentId: agentId, costUsd: costUsd, tokenCount: tokenCount, responseCount: responseCount)
     }
-
-    static func decodeList(_ j: JSONValue?) -> [AgentCostRow] {
-        (j?.array ?? []).compactMap(decode)
-    }
-
-    static func top(_ rows: [AgentCostRow], _ n: Int) -> [AgentCostRow] {
-        SpendByProjectRow.rank(rows, by: \.costUsd).prefix(n).map(\.element)
-    }
 }
 
-nonisolated struct ProviderCacheHitRow: Equatable, Sendable {
+nonisolated struct ProviderCacheHitRow: AnalyticsRow {
+    static var rankKey: KeyPath<ProviderCacheHitRow, Double> { \.responseCount }
+
     var provider: String
     var cacheHitRatio: Double
     var responseCount: Double
@@ -198,14 +186,6 @@ nonisolated struct ProviderCacheHitRow: Equatable, Sendable {
         guard let j, let provider = j["provider"]?.string, let cacheHitRatio = j["cacheHitRatio"]?.double,
               let responseCount = j["responseCount"]?.double else { return nil }
         return ProviderCacheHitRow(provider: provider, cacheHitRatio: cacheHitRatio, responseCount: responseCount)
-    }
-
-    static func decodeList(_ j: JSONValue?) -> [ProviderCacheHitRow] {
-        (j?.array ?? []).compactMap(decode)
-    }
-
-    static func top(_ rows: [ProviderCacheHitRow], _ n: Int) -> [ProviderCacheHitRow] {
-        SpendByProjectRow.rank(rows, by: \.responseCount).prefix(n).map(\.element)
     }
 }
 
@@ -294,9 +274,7 @@ nonisolated struct SavedQuery: Equatable, Sendable {
         guard let j, let id = j["id"]?.string, let label = j["label"]?.string,
               let sql = j["sql"]?.string, let order = j["order"]?.double,
               let createdAt = j["createdAt"]?.string else { return nil }
-        let chartType = j["chartType"]
-        let chart: String? = chartType == nil || chartType?.isNull == true ? nil : chartType?.string
-        return SavedQuery(id: id, label: label, sql: sql, chartType: chart,
+        return SavedQuery(id: id, label: label, sql: sql, chartType: j["chartType"]?.string,
                           order: order, createdAt: createdAt)
     }
 

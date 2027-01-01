@@ -25,19 +25,14 @@ struct ProjectBadge: Equatable, Sendable {
 
     static func project(_ path: String, configs: [String: JSONValue]) -> ProjectBadge {
         let config = configs[path]
-        let name = config?["displayName"]?.string ?? basename(path)
+        let name = config?["displayName"]?.string ?? path.lastPathSegment
         return ProjectBadge(name: name, color: ProjectColors.resolve(config?["color"]?.string, fallback: ProjectColors.hashed(name)),
                             icon: config?["icon"]?.string)
     }
 
     /// getProjectDisplayName.
     private static func displayName(_ path: String, _ config: JSONValue?) -> String {
-        let trimmed = config?["displayName"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return trimmed.isEmpty ? basename(path) : trimmed
-    }
-
-    private static func basename(_ path: String) -> String {
-        path.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) ?? path
+        config?["displayName"]?.string?.trimmed.nilIfEmpty ?? path.lastPathSegment
     }
 
     /// getProjectMonogram: the first letter or digit, uppercased, with up to two marks.

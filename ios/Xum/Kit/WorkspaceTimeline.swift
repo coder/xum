@@ -5,12 +5,9 @@ import Foundation
 struct TimelineSource: Hashable, Sendable {
     var system: String
     var key: String?
+}
 
-    init(system: String, key: String? = nil) {
-        self.system = system
-        self.key = key
-    }
-
+extension TimelineSource {
     init?(json: JSONValue?) {
         guard let system = json?["system"]?.string, !system.isEmpty else { return nil }
         self.system = system
@@ -24,24 +21,6 @@ struct TimelineAnchor: Hashable, Sendable {
     var toolCallId: String?
     var taskId: String?
     var childWorkspaceId: String?
-
-    init(historySequence: Int? = nil, messageId: String? = nil, toolCallId: String? = nil,
-         taskId: String? = nil, childWorkspaceId: String? = nil) {
-        self.historySequence = historySequence
-        self.messageId = messageId
-        self.toolCallId = toolCallId
-        self.taskId = taskId
-        self.childWorkspaceId = childWorkspaceId
-    }
-
-    init?(json: JSONValue?) {
-        guard let obj = json?.object else { return nil }
-        self.historySequence = obj["historySequence"]?.int
-        self.messageId = obj["messageId"]?.string
-        self.toolCallId = obj["toolCallId"]?.string
-        self.taskId = obj["taskId"]?.string
-        self.childWorkspaceId = obj["childWorkspaceId"]?.string
-    }
 
     var hasTranscriptTarget: Bool {
         toolCallId != nil || messageId != nil || historySequence != nil
@@ -59,19 +38,25 @@ struct TimelineAnchor: Hashable, Sendable {
     }
 }
 
+extension TimelineAnchor {
+    init?(json: JSONValue?) {
+        guard let obj = json?.object else { return nil }
+        self.historySequence = obj["historySequence"]?.int
+        self.messageId = obj["messageId"]?.string
+        self.toolCallId = obj["toolCallId"]?.string
+        self.taskId = obj["taskId"]?.string
+        self.childWorkspaceId = obj["childWorkspaceId"]?.string
+    }
+}
+
 struct PromptCacheBlockData: Hashable, Sendable {
     var role: String
     var type: String
     var length: Int
     var toolName: String?
+}
 
-    init(role: String, type: String, length: Int, toolName: String? = nil) {
-        self.role = role
-        self.type = type
-        self.length = length
-        self.toolName = toolName
-    }
-
+extension PromptCacheBlockData {
     init?(json: JSONValue?) {
         guard let role = json?["role"]?.string, !role.isEmpty,
               let type = json?["type"]?.string, !type.isEmpty,
@@ -87,13 +72,9 @@ struct PromptCacheChangedOption: Hashable, Sendable {
     var key: String
     var previous: JSONValue?
     var next: JSONValue?
+}
 
-    init(key: String, previous: JSONValue? = nil, next: JSONValue? = nil) {
-        self.key = key
-        self.previous = previous
-        self.next = next
-    }
-
+extension PromptCacheChangedOption {
     init?(json: JSONValue?) {
         guard let obj = json?.object, let key = obj["key"]?.string, !key.isEmpty else { return nil }
         self.key = key
@@ -111,19 +92,9 @@ struct PromptCacheBreakData: Hashable, Sendable {
     var previous: PromptCacheBlockData
     var next: PromptCacheBlockData?
     var changedOptions: [PromptCacheChangedOption]?
+}
 
-    init(section: String, boundary: String, blockIndex: Int, previousBlockCount: Int, nextBlockCount: Int,
-         previous: PromptCacheBlockData, next: PromptCacheBlockData? = nil, changedOptions: [PromptCacheChangedOption]? = nil) {
-        self.section = section
-        self.boundary = boundary
-        self.blockIndex = blockIndex
-        self.previousBlockCount = previousBlockCount
-        self.nextBlockCount = nextBlockCount
-        self.previous = previous
-        self.next = next
-        self.changedOptions = changedOptions
-    }
-
+extension PromptCacheBreakData {
     init?(json: JSONValue?) {
         guard let section = json?["section"]?.string, !section.isEmpty,
               let boundary = json?["boundary"]?.string, !boundary.isEmpty,
@@ -163,32 +134,9 @@ struct TimelineEventData: Hashable, Sendable {
     var runId: String?
     var goalId: String?
     var promptCacheBreak: PromptCacheBreakData?
+}
 
-    init(model: String? = nil, mode: String? = nil, agentId: String? = nil, reason: String? = nil,
-         errorKind: String? = nil, durationMs: Double? = nil, title: String? = nil, digest: String? = nil,
-         description: String? = nil, category: String? = nil, usagePercent: Double? = nil,
-         newUsagePercent: Double? = nil, attempt: Int? = nil, delayMs: Double? = nil, scheduledAt: Double? = nil,
-         runId: String? = nil, goalId: String? = nil, promptCacheBreak: PromptCacheBreakData? = nil) {
-        self.model = model
-        self.mode = mode
-        self.agentId = agentId
-        self.reason = reason
-        self.errorKind = errorKind
-        self.durationMs = durationMs
-        self.title = title
-        self.digest = digest
-        self.description = description
-        self.category = category
-        self.usagePercent = usagePercent
-        self.newUsagePercent = newUsagePercent
-        self.attempt = attempt
-        self.delayMs = delayMs
-        self.scheduledAt = scheduledAt
-        self.runId = runId
-        self.goalId = goalId
-        self.promptCacheBreak = promptCacheBreak
-    }
-
+extension TimelineEventData {
     init?(json: JSONValue?) {
         guard let obj = json?.object else { return nil }
         self.model = obj["model"]?.string
@@ -223,19 +171,10 @@ struct TimelineEvent: Identifiable, Hashable, Sendable {
     var status: String?
     var data: TimelineEventData?
 
-    init(id: String, seq: Int, ts: Double, kind: String, source: TimelineSource,
-         anchor: TimelineAnchor? = nil, epoch: Int? = nil, status: String? = nil, data: TimelineEventData? = nil) {
-        self.id = id
-        self.seq = seq
-        self.ts = ts
-        self.kind = kind
-        self.source = source
-        self.anchor = anchor
-        self.epoch = epoch
-        self.status = status
-        self.data = data
-    }
+    var date: Date { Date(timeIntervalSince1970: ts / 1000) }
+}
 
+extension TimelineEvent {
     init?(json: JSONValue) {
         guard let id = json["id"]?.string, !id.isEmpty,
               let seq = json["seq"]?.int, seq > 0,
@@ -252,19 +191,14 @@ struct TimelineEvent: Identifiable, Hashable, Sendable {
         self.status = json["status"]?.string
         self.data = TimelineEventData(json: json["data"])
     }
-
-    var date: Date { Date(timeIntervalSince1970: ts / 1000) }
 }
 
 struct TimelinePreview: Hashable, Sendable {
     var role: String
     var textExcerpt: String
+}
 
-    init(role: String, textExcerpt: String) {
-        self.role = role
-        self.textExcerpt = textExcerpt
-    }
-
+extension TimelinePreview {
     init?(json: JSONValue) {
         guard let role = json["role"]?.string, let excerpt = json["textExcerpt"]?.string else { return nil }
         self.role = role
@@ -277,16 +211,7 @@ struct TimelinePreview: Hashable, Sendable {
 enum TimelineCategory: String, CaseIterable, Hashable, Sendable {
     case prompts, agent, goals, subagents, context, errors
 
-    var label: String {
-        switch self {
-        case .prompts: "Prompts"
-        case .agent: "Agent"
-        case .goals: "Goals"
-        case .subagents: "Subagents"
-        case .context: "Context"
-        case .errors: "Errors"
-        }
-    }
+    var label: String { rawValue.capitalizingFirst }
 }
 
 enum TimelineFilter: Hashable, Sendable, CaseIterable {
@@ -310,11 +235,7 @@ enum TimelineFilter: Hashable, Sendable, CaseIterable {
     }
 
     init(storageValue: String) {
-        if let c = TimelineCategory(rawValue: storageValue) {
-            self = .category(c)
-        } else {
-            self = .all
-        }
+        self = TimelineCategory(rawValue: storageValue).map(TimelineFilter.category) ?? .all
     }
 }
 
@@ -401,10 +322,6 @@ enum TimelinePresentation {
         kind == turnEndKind || boundaryKinds.contains(kind)
     }
 
-    static func isMachineryKind(_ kind: String) -> Bool {
-        machineryKinds.contains(kind)
-    }
-
     static func agentCategoryIcon(_ category: String?) -> String? {
         switch category {
         case "milestone": "flag"
@@ -427,19 +344,12 @@ enum TimelinePresentation {
 
     private static let workflowResultOpening = "The workflow below has finished."
 
-    private static let backgroundWakeOpenings: [String] = [
-        "Background sub-agent task(s) have completed.",
-        "Background sub-agent task(s) failed terminally and will not produce reports.",
-        "Background workspace turn(s) have reached a terminal state:",
-        "You have active background ",
-    ]
-
     /// `classifyMachineTurnPromptKind` from `src/common/utils/machineTurnPrompts.ts`.
     static func classifyMachineTurnPromptKind(_ text: String) -> String? {
         let normalized = text.drop(while: \.isWhitespace)
         if monitorWakeHeadings.contains(where: { normalized.hasPrefix($0) }) { return "turn.monitor_wake" }
         if normalized.hasPrefix(workflowResultOpening) { return "workflow.result" }
-        if backgroundWakeOpenings.contains(where: { normalized.hasPrefix($0) }) { return "turn.background_wake" }
+        if MachinePrompts.backgroundWakes.contains(where: { normalized.hasPrefix($0.opening) }) { return "turn.background_wake" }
         return nil
     }
 
@@ -463,31 +373,9 @@ enum TimelinePresentation {
 
     static func detail(for event: TimelineEvent) -> String? {
         guard let data = event.data else { return nil }
-        var parts: [String] = []
-        if let title = data.title, !title.isEmpty {
-            parts.append(title)
-        } else if let digest = data.digest, !digest.isEmpty {
-            parts.append(digest)
-        }
-        let modelMode = [data.model, data.mode].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
-        if !modelMode.isEmpty { parts.append(modelMode) }
-        if let reason = data.reason, !reason.isEmpty { parts.append(reason) }
-        if let durationMs = data.durationMs { parts.append(formatDurationPrecise(durationMs)) }
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
-    }
-
-    /// Matches `formatDuration(ms, "precise")` in `src/common/utils/formatDuration.ts`.
-    static func formatDurationPrecise(_ ms: Double) -> String {
-        guard ms.isFinite else { return "—" }
-        if ms < 1000 { return "\(Int(ms.rounded(.toNearestOrAwayFromZero)))ms" }
-        if ms < 10_000 {
-            let tenths = (ms / 100).rounded(.toNearestOrAwayFromZero) / 10
-            return String(format: "%.1fs", tenths)
-        }
-        if ms < 60_000 { return "\(Int((ms / 1000).rounded(.toNearestOrAwayFromZero)))s" }
-        let mins = Int(floor(ms / 60_000))
-        let secs = Int((ms.truncatingRemainder(dividingBy: 60_000) / 1000).rounded(.toNearestOrAwayFromZero))
-        return "\(mins)m \(secs)s"
+        return [data.title?.nilIfEmpty ?? data.digest?.nilIfEmpty, data.model?.nilIfEmpty, data.mode?.nilIfEmpty,
+                data.reason?.nilIfEmpty, data.durationMs.map(StatsMath.duration)]
+            .compactMap { $0 }.joined(separator: " · ").nilIfEmpty
     }
 
     static func categories(for event: TimelineEvent) -> [TimelineCategory] {
@@ -667,7 +555,7 @@ enum TimelineFeed {
         var supersededTaskIds: Set<String> = []
         var newerRowKeys: Set<String> = []
         var result: [TimelineEvent] = []
-        for event in newestFirst {
+        for var event in newestFirst {
             guard let taskId = event.anchor?.taskId else {
                 result.append(event)
                 continue
@@ -680,14 +568,9 @@ enum TimelineFeed {
                 supersededTaskIds.insert(taskId)
                 newerRowKeys.insert(contentKey)
                 if kind != "task.created", let start = startAnchors[taskId], event.anchor?.hasTranscriptTarget != true {
-                    var patched = event
-                    var anchor = event.anchor ?? TimelineAnchor()
-                    if let seq = start.historySequence { anchor.historySequence = seq }
-                    if let mid = start.messageId { anchor.messageId = mid }
-                    if let tcid = start.toolCallId { anchor.toolCallId = tcid }
-                    patched.anchor = anchor
-                    result.append(patched)
-                    continue
+                    event.anchor?.historySequence = start.historySequence
+                    event.anchor?.messageId = start.messageId
+                    event.anchor?.toolCallId = start.toolCallId
                 }
             }
             result.append(event)
@@ -722,7 +605,7 @@ enum TimelineFeed {
         var dominant = TimelinePresentation.effectiveKind(run[0])
         for event in run {
             let kind = TimelinePresentation.effectiveKind(event)
-            guard TimelinePresentation.isMachineryKind(kind) else { continue }
+            guard TimelinePresentation.machineryKinds.contains(kind) else { continue }
             let count = (counts[kind] ?? 0) + 1
             counts[kind] = count
             if count > (counts[dominant] ?? 0) { dominant = kind }
@@ -746,49 +629,29 @@ enum TimelineFeed {
         while index < events.count {
             let event = events[index]
             let kind = TimelinePresentation.effectiveKind(event)
-
-            if TimelinePresentation.isMachineryKind(kind) {
-                var run = [event]
-                var machineryCount = 1
-                var end = index + 1
+            var end = index + 1
+            var machineryCount = 0
+            if TimelinePresentation.machineryKinds.contains(kind) {
+                machineryCount = 1
                 while end < events.count {
                     let nextKind = TimelinePresentation.effectiveKind(events[end])
-                    if TimelinePresentation.isMachineryKind(nextKind) {
+                    if TimelinePresentation.machineryKinds.contains(nextKind) {
                         machineryCount += 1
                     } else if !TimelinePresentation.absorbedRuleKinds.contains(nextKind) {
                         break
                     }
-                    run.append(events[end])
                     end += 1
                 }
-                if machineryCount >= 2 {
-                    items.append(.collapsed(TimelineCollapsedRun(
-                        key: "\(event.id):machinery",
-                        kind: dominantMachineryKind(run),
-                        events: run.reversed()
-                    )))
-                } else {
-                    items.append(contentsOf: run.map(TimelineDayItem.event))
+            } else if !TimelinePresentation.isRuleKind(kind) {
+                while end < events.count && TimelinePresentation.effectiveKind(events[end]) == kind {
+                    end += 1
                 }
-                index = end
-                continue
-            }
-
-            if TimelinePresentation.isRuleKind(kind) {
-                items.append(.event(event))
-                index += 1
-                continue
-            }
-
-            var end = index + 1
-            while end < events.count && TimelinePresentation.effectiveKind(events[end]) == kind {
-                end += 1
             }
             let run = Array(events[index..<end])
-            if run.count >= 3 {
+            if machineryCount >= 2 || (machineryCount == 0 && run.count >= 3) {
                 items.append(.collapsed(TimelineCollapsedRun(
-                    key: "\(event.id):\(kind)",
-                    kind: kind,
+                    key: "\(event.id):\(machineryCount > 0 ? "machinery" : kind)",
+                    kind: machineryCount > 0 ? dominantMachineryKind(run) : kind,
                     events: run.reversed()
                 )))
             } else {

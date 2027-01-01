@@ -111,13 +111,10 @@ final class WorkspaceInfoStore {
         for (child, entry) in await subagents?["children"]?.object ?? [:] where !rolledUp.contains(child) {
             count += entry["workspaceCount"]?.int ?? 0
             for (k, v) in entry["byModel"]?.object ?? [:] {
-                let u = ModelUsage(model: k, json: v)
-                if subagentByModel[k] == nil { subagentByModel[k] = u } else { subagentByModel[k]?.add(u) }
+                subagentByModel.merge([k: ModelUsage(model: k, json: v)]) { $0.adding($1) }
             }
         }
-        for (k, u) in subagentByModel {
-            if byModel[k] == nil { byModel[k] = u } else { byModel[k]?.add(u) }
-        }
+        byModel.merge(subagentByModel) { $0.adding($1) }
         usage = byModel.values.sorted { $0.cost == $1.cost ? $0.totalTokens > $1.totalTokens : $0.cost > $1.cost }
         cacheParts = ledger + Array(subagentByModel.values)
         subagentCost = subagentByModel.values.reduce(0) { $0 + $1.cost }

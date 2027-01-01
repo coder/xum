@@ -72,11 +72,13 @@ final class AnalyticsSqlStore {
         running = true
         runError = nil
         let resolved = AnalyticsTimeFilter.substitute(normalized, timeFilterPredicate())
-        let answer = await fetch("analytics/executeRawQuery", ["sql": .string(resolved)])
+        let answer = await client.answer("analytics/executeRawQuery", ["sql": .string(resolved)])
         guard id == explorerExecutionID else { return }
-        switch apply(answer, current: query, into: { self.query = $0 }, prefix: "Failed to run query:") {
-        case .shown: lastExecutedSql = normalized
-        case .keptShown(let error): runError = Self.message(error)
+        if let next = Load(answer, over: query, RawQueryResult.decode, "Failed to run query:") {
+            query = next
+            lastExecutedSql = normalized
+        } else if case .failure(let error) = answer {
+            runError = error.localizedDescription
         }
         running = false
     }
@@ -96,13 +98,12 @@ final class AnalyticsSqlStore {
         panelExecutionIDs[query.id, default: 0] += 1
         let id = panelExecutionIDs[query.id]!
         panelRunErrors[query.id] = nil
-        let answer = await fetch("analytics/executeRawQuery", ["sql": .string(resolvedSql)])
+        let answer = await client.answer("analytics/executeRawQuery", ["sql": .string(resolvedSql)])
         guard id == panelExecutionIDs[query.id] else { return }
-        switch apply(answer, current: panelResults[query.id],
-                     into: { self.panelResults[query.id] = $0 },
-                     prefix: "Failed to run saved query:") {
-        case .shown: break
-        case .keptShown(let error): panelRunErrors[query.id] = Self.message(error)
+        if let next = Load(answer, over: panelResults[query.id], RawQueryResult.decode, "Failed to run saved query:") {
+            panelResults[query.id] = next
+        } else if case .failure(let error) = answer {
+            panelRunErrors[query.id] = error.localizedDescription
         }
     }
 
@@ -114,31 +115,23 @@ final class AnalyticsSqlStore {
         // path included).
         savedQueriesGeneration += 1
         let generation = savedQueriesGeneration
-        let answer = await fetch("analytics/getSavedQueries", nil)
+        let answer = await client.answer("analytics/getSavedQueries")
         guard generation == savedQueriesGeneration else { return }
-        guard let raw = answer.raw else {
-            if let error = answer.error {
-                savedQueries = .failed("Failed to load saved queries: \(Self.message(error))")
-            }
-            return
+        savedQueries = switch answer {
+        case .success(let raw): .loaded(SavedQuery.decodeList(raw))
+        case .failure(let error): .failed("Failed to load saved queries: \(error.localizedDescription)")
         }
-        savedQueries = .loaded(SavedQuery.decodeList(raw))
     }
 
     func save(label: String, sql: String, chartType: String?) async throws -> SavedQuery {
         saving = true
         saveError = nil
         defer { saving = false }
-        var body: [String: JSONValue] = ["label": .string(label), "sql": .string(sql)]
-        body["chartType"] = chartType.map(JSONValue.string) ?? .null
         do {
-            let saved = try await decodeOrThrow(SavedQuery.decode,
-                                                { try await client.call("analytics/saveQuery", .object(body)) },
-                                                "Saving the panel failed:")
-            await loadSavedQueries()
-            return saved
+            return try await write("analytics/saveQuery", ["label": .string(label), "sql": .string(sql), "chartType": .optional(chartType)],
+                                   "Saving the panel failed:")
         } catch {
-            saveError = Self.message(error as? APIError ?? .transport(error.localizedDescription))
+            saveError = error.localizedDescription
             throw error
         }
     }
@@ -149,10 +142,7 @@ final class AnalyticsSqlStore {
         if let label { body["label"] = .string(label) }
         if let sql { body["sql"] = .string(sql) }
         if let chartType { body["chartType"] = .string(chartType) }
-        _ = try await decodeOrThrow(SavedQuery.decode,
-                                    { try await client.call("analytics/updateSavedQuery", .object(body)) },
-                                    "Updating the panel failed:")
-        await loadSavedQueries()
+        _ = try await write("analytics/updateSavedQuery", .object(body), "Updating the panel failed:")
     }
 
     func remove(_ id: String) async throws {
@@ -160,56 +150,11 @@ final class AnalyticsSqlStore {
         await loadSavedQueries()
     }
 
-    // MARK: Shared plumbing (the same shape as AnalyticsStore's fetch/set)
-
-    private struct Answer {
-        var raw: JSONValue?
-        var error: APIError?
-    }
-
-    private func fetch(_ procedure: String, _ body: JSONValue?) async -> Answer {
-        do {
-            return Answer(raw: try await client.call(procedure, body))
-        } catch {
-            return Answer(error: error as? APIError ?? .transport(error.localizedDescription))
-        }
-    }
-
-    private func decodeOrThrow<T>(_ decode: (JSONValue?) -> T?, _ promise: () async throws -> JSONValue,
-                                  _ prefix: String) async throws -> T {
-        let raw = try await promise()
-        guard let value = decode(raw) else {
+    private func write(_ procedure: String, _ body: JSONValue, _ prefix: String) async throws -> SavedQuery {
+        guard let saved = SavedQuery.decode(try await client.call(procedure, body)) else {
             throw APIError.http(500, "\(prefix) the server sent an unexpected payload.")
         }
-        return value
-    }
-
-    /// Success replaces the result; a failure replaces it with the error copy, except a lost
-    /// connection, which keeps what is on screen and takes the copy only when nothing is shown
-    /// yet (AnalyticsStore.set). Reports what landed: `.shown` means the screen now answers to
-    /// this run, `.keptShown(error)` means an older result stayed and the caller must not
-    /// retarget its metadata (e.g. the explorer's Save-as-Panel SQL).
-    private enum ApplyOutcome {
-        case shown
-        case keptShown(APIError)
-    }
-
-    private func apply(_ answer: Answer, current: Load<RawQueryResult>?,
-                       into: @escaping (Load<RawQueryResult>) -> Void, prefix: String) -> ApplyOutcome {
-        if let raw = answer.raw, let value = RawQueryResult.decode(raw) {
-            into(.loaded(value))
-            return .shown
-        }
-        if let error = answer.error {
-            if case .transport = error, current?.value != nil { return .keptShown(error) }
-            into(.failed("\(prefix) \(Self.message(error))"))
-            return .shown
-        }
-        into(.failed("\(prefix) the server sent an unexpected payload."))
-        return .shown
-    }
-
-    private static func message(_ error: APIError) -> String {
-        error.errorDescription ?? "the request failed."
+        await loadSavedQueries()
+        return saved
     }
 }

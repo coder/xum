@@ -128,22 +128,15 @@ struct WorkflowRun: Identifiable, Sendable {
         if latestError != Self.checkpointRetryErrorMessage && failedEvaluation == nil { return false }
         if let attempt = failedEvaluation?.evaluationAttempt, attempt >= Self.evaluationMaxAttempts { return false }
         var latestPatch: [String: JSONValue] = [:]
-        var order: [String] = []
         for e in events where e["type"]?.string == "patch" {
-            let key = "\(e["stepId"]?.string ?? "")\u{0}\(e["sourceTaskId"]?.string ?? "")"
-            if latestPatch[key] == nil { order.append(key) }
-            latestPatch[key] = e
+            latestPatch["\(e["stepId"]?.string ?? "")\u{0}\(e["sourceTaskId"]?.string ?? "")"] = e
         }
-        for key in order {
-            guard let e = latestPatch[key] else { continue }
+        return latestPatch.values.allSatisfy { e in
             let status = e["status"]?.string
-            if status == "started" || status == "failed" { return false }
-            let completed = steps.contains { s in
+            return status != "started" && status != "failed" && steps.contains { s in
                 s.stepId == e["stepId"]?.string && s.taskId == e["sourceTaskId"]?.string && s.status == "completed" && s.hasStructuredOutput
             }
-            if !completed { return false }
         }
-        return true
     }
 
     /// The procedure and input of each control.

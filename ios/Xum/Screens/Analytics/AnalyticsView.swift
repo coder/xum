@@ -88,7 +88,8 @@ struct AnalyticsView: View {
                     breakdownSection(store.agentCost, emptyMessage: "No agent-level spend data available.", isEmpty: { $0.isEmpty }) { rows in agentChart(rows) }
                 }
                 chartCard("Delegation insights", subtitle: "Sub-agent delegation volume, compression, and token usage by agent type.") {
-                    delegationSection(store.delegation)
+                    breakdownSection(store.delegation, emptyMessage: "No delegation data available.",
+                                     isEmpty: { $0.totalChildren == 0 || $0.byAgentType.isEmpty }) { summary in delegationChart(summary) }
                 }
                 if let sqlStore {
                     savedPanelsSection(sqlStore)
@@ -274,12 +275,12 @@ struct AnalyticsView: View {
             )
     }
 
-    private func legend(_ labels: [String]) -> some View {
+    static func legend(_ labels: [String]) -> some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 110), alignment: .leading)], alignment: .leading, spacing: 4) {
             ForEach(Array(labels.enumerated()), id: \.offset) { index, label in
                 HStack(spacing: 6) {
                     Circle()
-                        .fill(Self.palette[index % Self.palette.count])
+                        .fill(palette[index % palette.count])
                         .frame(width: 8, height: 8)
                     Text(label)
                         .textStyle(.caption)
@@ -300,6 +301,15 @@ struct AnalyticsView: View {
                         .monospacedDigit()
                         .foregroundStyle(XumColor.contentSecondary)
                 }
+            }
+        }
+    }
+
+    /// The category's own value is the full ID or path, which stays unique; only its label is short.
+    private static func categoryYAxis(_ label: @escaping (String) -> String?) -> some AxisContent {
+        AxisMarks { value in
+            AxisValueLabel() {
+                if let label = value.as(String.self).flatMap(label) { Text(label) }
             }
         }
     }
@@ -358,19 +368,10 @@ struct AnalyticsView: View {
 
     // MARK: Spend over time
 
-    private var timeRange: AnalyticsTimeRange {
-        AnalyticsPreferences.timeRange(model.serverConfig)
-    }
-
     private var spendSubtitle: String {
-        let granularity: AnalyticsGranularity = switch timeRange {
-        case .days7, .days30, .monthUTC: .day
-        case .days90, .all: .week
-        }
-        let pace = switch granularity {
-        case .hour: "hourly"
-        case .day: "daily"
-        case .week: "weekly"
+        let pace = switch AnalyticsPreferences.timeRange(model.serverConfig) {
+        case .days7, .days30, .monthUTC: "daily"
+        case .days90, .all: "weekly"
         }
         return "Model-attributed \(pace) spend." + (AnalyticsPreferences.utcTimeMode(model.serverConfig) ? " (UTC)" : " (local time)")
     }
@@ -411,26 +412,22 @@ struct AnalyticsView: View {
     // MARK: Spend by project
 
     private func projectChart(_ rows: [SpendByProjectRow]) -> some View {
-        let top = SpendByProjectRow.top(rows, 8)
-        return Chart {
-            // The full project path is the categorical value (two projects can share their last
-            // path segment); the rendered axis label alone is the display name.
-            ForEach(Array(top), id: \.projectPath) { row in
-                BarMark(x: .value("Spend", row.costUsd),
-                        y: .value("Project", row.projectPath))
+        // The full project path is the categorical value (two projects can share their last
+        // path segment); the rendered axis label alone is the display name.
+        spendBars(SpendByProjectRow.top(rows, 8), "Project", \.projectPath, AnalyticsFormat.projectDisplayName)
+    }
+
+    private func spendBars<Row: AnalyticsRow>(_ rows: [Row], _ category: String, _ id: KeyPath<Row, String>,
+                                              _ label: @escaping (String) -> String) -> some View {
+        Chart {
+            ForEach(rows, id: id) { row in
+                BarMark(x: .value("Spend", row[keyPath: Row.rankKey]),
+                        y: .value(category, row[keyPath: id]))
                     .foregroundStyle(XumColor.agentPlan)
             }
         }
         .chartXAxis { Self.valueXAxis(AnalyticsFormat.usdAxisTick) }
-        .chartYAxis {
-            AxisMarks { value in
-                AxisValueLabel() {
-                    if let path = value.as(String.self) {
-                        Text(AnalyticsFormat.projectDisplayName(path))
-                    }
-                }
-            }
-        }
+        .chartYAxis { Self.categoryYAxis(label) }
         .frame(height: 288)
     }
 
@@ -448,7 +445,7 @@ struct AnalyticsView: View {
                 }
             }
             .frame(height: 220)
-            legend(top.map(\.model))
+            Self.legend(top.map(\.model))
         }
     }
 
@@ -476,15 +473,7 @@ struct AnalyticsView: View {
         }
         .chartForegroundStyleScale(domain: categories.map(\.0), range: Self.tokenPalette)
         .chartXAxis { Self.valueXAxis(AnalyticsFormat.compact) }
-        .chartYAxis {
-            AxisMarks { value in
-                AxisValueLabel() {
-                    if let model = value.as(String.self) {
-                        Text(Self.modelTick(model))
-                    }
-                }
-            }
-        }
+        .chartYAxis { Self.categoryYAxis(Self.modelTick) }
         .frame(height: 288)
     }
 
@@ -585,59 +574,18 @@ struct AnalyticsView: View {
         }
         .chartXScale(domain: 0...1)
         .chartXAxis { Self.valueXAxis(AnalyticsFormat.percent) }
-        .chartYAxis {
-            AxisMarks { value in
-                AxisValueLabel() {
-                    if let raw = value.as(String.self) {
-                        Text(raw.isEmpty ? "Unknown" : ProviderDefinitions.displayName(raw))
-                    }
-                }
-            }
-        }
+        .chartYAxis { Self.categoryYAxis { $0.isEmpty ? "Unknown" : ProviderDefinitions.displayName($0) } }
         .frame(height: 288)
     }
 
     // MARK: Agent cost
 
     private func agentChart(_ rows: [AgentCostRow]) -> some View {
-        let top = AgentCostRow.top(rows, 10)
-        return Chart {
-            // The full agent id is the categorical value; the display label is only the axis label.
-            ForEach(Array(top), id: \.agentId) { row in
-                BarMark(x: .value("Spend", row.costUsd),
-                        y: .value("Agent", row.agentId))
-                    .foregroundStyle(XumColor.agentPlan)
-            }
-        }
-        .chartXAxis { Self.valueXAxis(AnalyticsFormat.usdAxisTick) }
-        .chartYAxis {
-            AxisMarks { value in
-                AxisValueLabel() {
-                    if let agentId = value.as(String.self) {
-                        Text(AnalyticsFormat.agentLabel(agentId))
-                    }
-                }
-            }
-        }
-        .frame(height: 288)
+        // The full agent id is the categorical value; the display label is only the axis label.
+        spendBars(AgentCostRow.top(rows, 10), "Agent", \.agentId, AnalyticsFormat.agentLabel)
     }
 
     // MARK: Delegation
-
-    @ViewBuilder
-    private func delegationSection(_ load: Load<DelegationSummary>) -> some View {
-        if let failed = load.failedMessage {
-            ErrorAlertBox(message: failed, radius: XumMetrics.tileRadius)
-        } else if let summary = load.value {
-            if summary.totalChildren == 0 || summary.byAgentType.isEmpty {
-                emptyBox("No delegation data available.")
-            } else {
-                delegationChart(summary)
-            }
-        } else {
-            loadingRow
-        }
-    }
 
     private func delegationChart(_ summary: DelegationSummary) -> some View {
         let rows = DelegationAgentChartRow.chartRows(from: summary.byAgentType)
@@ -667,16 +615,7 @@ struct AnalyticsView: View {
             }
             .chartForegroundStyleScale(domain: categories.map(\.0), range: Self.tokenPalette)
             .chartXAxis { Self.valueXAxis(AnalyticsFormat.compact) }
-            .chartYAxis {
-                AxisMarks { value in
-                    AxisValueLabel() {
-                        if let agentType = value.as(String.self),
-                           let row = rows.first(where: { $0.agentType == agentType }) {
-                            Text(row.label)
-                        }
-                    }
-                }
-            }
+            .chartYAxis { Self.categoryYAxis { agentType in rows.first { $0.agentType == agentType }?.label } }
             .frame(height: max(256, CGFloat(rows.count) * 64))
         }
     }

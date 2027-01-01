@@ -558,10 +558,11 @@ struct LoginErrorTextTests {
 struct KeychainTests {
     @Test func savingAgainReplacesTheSecret() {
         let id = "test-\(UUID().uuidString)"
-        defer { Keychain.delete(id: id) }
-        #expect(Keychain.save(token: "old", for: id))
-        #expect(Keychain.save(token: "new", for: id))
-        #expect(Keychain.token(for: id) == "new")
+        let keychain = KeychainSecretStore()
+        defer { keychain.delete(id) }
+        #expect(keychain.save("old", for: id))
+        #expect(keychain.save("new", for: id))
+        #expect(keychain.secret(for: id) == "new")
     }
 }
 
