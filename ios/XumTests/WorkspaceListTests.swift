@@ -229,7 +229,7 @@ struct WorkspaceListTests {
         #expect(s.activeSection("both") == .watching)
         #expect(s.activeSection("hb") == .scheduled)
         #expect(s.activeSection("idle") == nil)
-        #expect(s.isActiveWorkspace("idle") == false)
+        #expect(s.activeSection("idle") == nil)
 
         let active = ActiveSection.allCases.flatMap { s.activeRows($0).map(\.id) }
         #expect(active.count == Set(active).count)

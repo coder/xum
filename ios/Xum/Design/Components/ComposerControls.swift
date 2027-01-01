@@ -8,7 +8,6 @@ enum ComposerMetrics {
     static let ring: CGFloat = 22
     static let ringStroke: CGFloat = 3.5
     static let spacing: CGFloat = 6
-    static let rowSpacing: CGFloat = 8
     static let chipFontSize: CGFloat = 14
     /// Round buttons, the ring and glyphs stop growing here, so at accessibility sizes the row
     /// keeps room for the chips' text.

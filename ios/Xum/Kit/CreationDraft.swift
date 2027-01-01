@@ -183,12 +183,6 @@ final class CreationDraftStore {
         scheduleSave(["projectPath": path.map { .string($0) } ?? .null])
     }
 
-    func setSubProjectPath(_ path: String?) {
-        guard subProjectPath != path else { return }
-        subProjectPath = path
-        scheduleSave(["subProjectPath": path.map { .string($0) } ?? .null])
-    }
-
     // MARK: - Save
 
     static let saveDelay: Duration = .milliseconds(300)

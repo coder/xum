@@ -41,8 +41,6 @@ final class ComposerDraft {
         let hidden = Set(pendingSends.flatMap(\.attachmentIds)).union(taken)
         return hidden.isEmpty ? attachments : attachments.filter { !hidden.contains($0.id) }
     }
-    /// Sends whose last answer was unknown or a failed lookup: still being resolved.
-    var unresolvedCount: Int { pendingSends.filter { isUnresolved($0.sendId) }.count }
     /// A send the backend did not accept, with its reason (its text is back in the composer).
     var onNotAccepted: ((_ reason: String, _ sendId: String) -> Void)?
     /// Sends still unresolved when the retries ran out, until their receiver answers. They stay

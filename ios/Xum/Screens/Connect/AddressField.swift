@@ -45,8 +45,6 @@ final class AddressChecker {
         return !needsPlainHTTPConsent || allowPlainHTTP
     }
 
-    func recheck() { changed() }
-
     private func changed() {
         task?.cancel()
         let raw = text
