@@ -18,16 +18,18 @@ struct ModelUsage: Identifiable, Hashable, Sendable {
     var totalTokens: Int { buckets.reduce(0) { $0 + $1.1.tokens } }
     var cost: Double { buckets.reduce(0) { $0 + ($1.1.cost ?? 0) } }
 
-    mutating func add(_ o: ModelUsage) {
+    func adding(_ o: ModelUsage) -> ModelUsage {
         func sum(_ a: Bucket, _ b: Bucket) -> Bucket {
             Bucket(tokens: a.tokens + b.tokens, cost: a.cost == nil && b.cost == nil ? nil : (a.cost ?? 0) + (b.cost ?? 0))
         }
-        input = sum(input, o.input)
-        cached = sum(cached, o.cached)
-        cacheCreate = sum(cacheCreate, o.cacheCreate)
-        output = sum(output, o.output)
-        reasoning = sum(reasoning, o.reasoning)
-        hasUnknownCosts = hasUnknownCosts || o.hasUnknownCosts
+        var out = self
+        out.input = sum(input, o.input)
+        out.cached = sum(cached, o.cached)
+        out.cacheCreate = sum(cacheCreate, o.cacheCreate)
+        out.output = sum(output, o.output)
+        out.reasoning = sum(reasoning, o.reasoning)
+        out.hasUnknownCosts = hasUnknownCosts || o.hasUnknownCosts
+        return out
     }
 
     init(model: String, json j: JSONValue) {

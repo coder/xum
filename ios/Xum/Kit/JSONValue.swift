@@ -48,6 +48,9 @@ nonisolated enum JSONValue: Codable, Hashable, Sendable {
     var object: [String: JSONValue]? { if case .object(let o) = self { return o }; return nil }
     var isNull: Bool { if case .null = self { return true }; return false }
 
+    /// A tool's JSON output part (`{ type: "json", value }`) as its value; any other output as it is.
+    var toolValue: JSONValue { self["type"]?.string == "json" ? self["value"] ?? self : self }
+
     static func parse(_ data: Data) -> JSONValue? { try? JSONDecoder().decode(JSONValue.self, from: data) }
 
     var prettyString: String {

@@ -228,9 +228,8 @@ struct AnsweredQuestions: Equatable {
     /// The answers the tool result carries (`ui_only.ask_user_question`, or the legacy result
     /// shape), as the web's AskUserQuestionToolCall reads them.
     init?(tool: ToolCall) {
-        guard tool.name == "ask_user_question", let output = tool.output else { return nil }
-        let unwrapped = output["type"]?.string == "json" ? (output["value"] ?? output) : output
-        guard let payload = unwrapped["ui_only"]?["ask_user_question"] ?? (unwrapped["questions"] != nil ? unwrapped : nil),
+        guard tool.name == "ask_user_question", let unwrapped = tool.output?.toolValue,
+              let payload = unwrapped["ui_only"]?["ask_user_question"] ?? (unwrapped["questions"] != nil ? unwrapped : nil),
               let answers = payload["answers"]?.object, !answers.isEmpty else { return nil }
         let questions = payload["questions"]?.array ?? tool.input["questions"]?.array ?? []
         var items: [Item] = []
@@ -278,11 +277,7 @@ struct PlanCardSummary: Equatable {
                 steps.append(item.replacing(/^\[[ xX]\]\s+/, with: ""))
             }
         }
-        if let inputTitle, !inputTitle.isEmpty {
-            title = inputTitle
-        } else {
-            title = heading ?? fileName ?? "Plan"
-        }
+        title = inputTitle?.nilIfEmpty ?? heading ?? fileName ?? "Plan"
         self.steps = steps
     }
 
