@@ -37,10 +37,6 @@ struct TimelineTab: View {
         return filteredEvents.first { $0.id == id }
     }
 
-    private var dayGroups: [TimelineDayGroup] {
-        TimelineFeed.groupEventsByDay(filteredEvents)
-    }
-
     var body: some View {
         VStack(spacing: 0) {
             filterBar
@@ -165,7 +161,7 @@ struct TimelineTab: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 28)
                 }
-                ForEach(dayGroups) { group in
+                ForEach(TimelineFeed.groupEventsByDay(filteredEvents)) { group in
                     VStack(alignment: .leading, spacing: 8) {
                         SectionLabel(group.label)
                             .padding(.horizontal, 4)
@@ -177,7 +173,7 @@ struct TimelineTab: View {
                                         run: run,
                                         expanded: expandedRuns.contains(run.key),
                                         selectedEventId: selectedEventId,
-                                        onToggle: { toggleRun(run.key) },
+                                        onToggle: { expandedRuns.formSymmetricDifference([run.key]) },
                                         onSelect: { selectEvent($0) }
                                     )
                                 case .event(let event):
@@ -223,10 +219,6 @@ struct TimelineTab: View {
         .frame(maxWidth: .infinity)
         .padding(.top, 16)
         .padding(.bottom, 8)
-    }
-
-    private func toggleRun(_ key: String) {
-        expandedRuns.formSymmetricDifference([key])
     }
 
     private func selectEvent(_ id: String) {
@@ -320,8 +312,6 @@ private struct TimelineEventRow: View {
     private var title: String { TimelinePresentation.title(for: event) }
     private var detail: String? { TimelinePresentation.detail(for: event) }
     private var isAgentAuthored: Bool { event.source.system == "agent" }
-    private var isFailed: Bool { event.status == "failed" }
-    private var isInterrupted: Bool { event.status == "interrupted" }
 
     private var iconName: String {
         if isAgentAuthored, let categoryIcon = TimelinePresentation.agentCategoryIcon(event.data?.category) {
@@ -340,16 +330,11 @@ private struct TimelineEventRow: View {
         }
     }
 
-    private struct RowPalette {
-        var accent: Color?
-        var borderOpacity: Double
-    }
-
-    private var palette: RowPalette {
-        if isFailed { return RowPalette(accent: XumColor.destructive, borderOpacity: 0.4) }
-        if isInterrupted { return RowPalette(accent: XumColor.warning, borderOpacity: 0.4) }
-        if isAgentAuthored { return RowPalette(accent: agentTint, borderOpacity: 0.28) }
-        return RowPalette(accent: nil, borderOpacity: 0)
+    private var palette: (accent: Color?, borderOpacity: Double) {
+        if event.status == "failed" { return (XumColor.destructive, 0.4) }
+        if event.status == "interrupted" { return (XumColor.warning, 0.4) }
+        if isAgentAuthored { return (agentTint, 0.28) }
+        return (nil, 0)
     }
 
     private var rowBackground: Color {

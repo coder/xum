@@ -1773,7 +1773,7 @@ struct ChatView: View {
                 .id(foldRoom)
             }
         }
-        if showsTrailing {
+        if fold.showsInfo || workspace?.isSideChat != true {
             ToolbarItem(placement: .topBarTrailing) {
                 HStack(spacing: barMetrics.spacing) {
                     if fold.showsStackBadge, let stack = prBadge?.stack {
@@ -1820,10 +1820,6 @@ struct ChatView: View {
                                       stackBranchDigits: prBadge?.stack.map { String($0.branches.count).count } ?? 1,
                                       hasMenu: mainChat,
                                       hasBell: workspace?.isSideChat != true, metrics: barMetrics)
-    }
-
-    private var showsTrailing: Bool {
-        fold.showsInfo || workspace?.isSideChat != true
     }
 
     private var infoButton: some View {

@@ -552,18 +552,14 @@ private struct InstructionsEditor: View {
         // while it loads, as on the web); a failed read falls back to the last one.
         .task {
             await lineStore.loadInstructions()
-            seed()
+            guard !seeded, let current = lineStore.editorInstructions else { return }
+            draft = current
+            seeded = true
         }
         .onChange(of: draft) {
             // Seeding sets the draft to the editor's value, which needs no write.
             guard seeded, draft != lineStore.editorInstructions else { return }
             Task { await lineStore.queueInstructions(draft) }
         }
-    }
-
-    private func seed() {
-        guard !seeded, let current = lineStore.editorInstructions else { return }
-        draft = current
-        seeded = true
     }
 }

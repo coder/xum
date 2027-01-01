@@ -184,7 +184,7 @@ struct ToolDetailSheet: View {
             wrappedText(StepText.command(tool))
         case .diff:
             if diff.isEmpty { emptyText("No file changes in this call.") } else {
-                StepCodeView(lines: diff.map(StepCodeView.Line.init), path: path)
+                StepCodeView(lines: diff.map { .init(text: $0.text, number: $0.kind == .del ? $0.oldNumber : $0.newNumber, kind: $0.kind) }, path: path)
             }
         case .file:
             if fileLines.isEmpty { emptyText("This call has no file content.") } else {
@@ -251,16 +251,6 @@ struct StepCodeView: View {
         var text: String
         var number: Int?
         var kind: StepDiffLine.Kind?
-
-        init(text: String, number: Int? = nil, kind: StepDiffLine.Kind? = nil) {
-            self.text = text
-            self.number = number
-            self.kind = kind
-        }
-
-        init(_ d: StepDiffLine) {
-            self.init(text: d.text, number: d.kind == .del ? d.oldNumber : d.newNumber, kind: d.kind)
-        }
     }
 
     let lines: [Line]
