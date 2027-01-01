@@ -369,14 +369,13 @@ extension WorkspaceTree {
         func traverse(_ w: Workspace, _ workflowOwned: Bool, _ path: Set<String>) -> DelegatedActivity {
             if path.contains(w.id) { return DelegatedActivity() }
             if visited.contains(w.id) { return out[w.id] ?? DelegatedActivity() }
-            let own = workflowOwned || w.raw["workflowTask"].map { !$0.isNull } == true
             var d = DelegatedActivity()
             for c in kids[w.id] ?? [] {
-                let childOwned = own || c.raw["workflowTask"].map { !$0.isNull } == true
+                let childOwned = workflowOwned || c.raw["workflowTask"].map { !$0.isNull } == true
                 if isActive(c, activity[c.id]) {
                     d.activeCount += 1
                     if childOwned { d.workflowActiveCount += 1 }
-                } else if executionStatus(c) == "queued" || (!hasCompletedReport(c) && taskStatus(c) == "queued") {
+                } else if isQueued(c) {
                     d.queuedCount += 1
                     if childOwned { d.workflowQueuedCount += 1 }
                 }
@@ -511,7 +510,7 @@ extension WorkspaceTree {
             for child in kids[w.id] ?? [] {
                 let childRun = runId(child) ?? ancestorRun
                 let running = isActive(child, activity[child.id])
-                let queued = !running && (executionStatus(child) == "queued" || (!hasCompletedReport(child) && taskStatus(child) == "queued"))
+                let queued = !running && isQueued(child)
                 if childRun == nil {
                     c.subAgents += 1
                     if running { c.running += 1 } else if queued { c.queued += 1 }
