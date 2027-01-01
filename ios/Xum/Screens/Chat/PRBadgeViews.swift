@@ -85,20 +85,11 @@ struct PRListMenuRows: View {
 /// The stack badge (PRStackBadge.tsx): layers, the branch count and a chevron opening the stack
 /// menu with one row per branch (the web shows them trunk-last, so reversed here) and the trunk.
 struct PRStackBadgeView: View {
-    @Environment(\.openURL) private var openURL
     let stack: PRStackInfo
 
     var body: some View {
         Menu {
-            ForEach(Array(stack.branches.reversed().enumerated()), id: \.element.branch) { pair in
-                stackRow(pair.element, offset: pair.offset)
-            }
-            Button {
-                // The trunk is information, not an action.
-            } label: {
-                Label(stack.trunk, systemImage: "arrow.triangle.branch")
-            }
-            .disabled(true)
+            PRStackMenuRows(stack: stack)
         } label: {
             HStack(spacing: 3) {
                 Image(systemName: "square.stack.3d.up")
@@ -116,27 +107,6 @@ struct PRStackBadgeView: View {
         }
         .foregroundStyle(XumColor.contentSecondary)
         .accessibilityLabel(String("View stack with \(stack.branches.count) branches"))
-    }
-
-    @ViewBuilder private func stackRow(_ branch: PRStackBranch, offset: Int) -> some View {
-        let row = PRBadge.stackRow(for: branch)
-        let title = branch.pr?.title ?? branch.branch
-        let detail = branch.pr.map { "#\($0.number) · \(branch.branch)" } ?? branch.branch
-        if let url = branch.pr?.url.flatMap(URL.init(string:)) {
-            Button {
-                openURL(url)
-            } label: {
-                Label("\(title) (\(detail))", systemImage: row.symbol)
-                    .foregroundStyle(PRBadgeViews.color(row.color))
-            }
-        } else {
-            // A branch without a PR (or the trunk) is information, not an action.
-            Button {
-            } label: {
-                Label("\(title) (\(detail))", systemImage: row.symbol)
-            }
-            .disabled(true)
-        }
     }
 }
 
@@ -158,6 +128,7 @@ struct PRStackMenuRows: View {
                 Label("\(title) (\(detail))", systemImage: row.symbol)
                     .foregroundStyle(PRBadgeViews.color(row.color))
             }
+            // A branch without a PR (or the trunk) is information, not an action.
             .disabled(branch.pr?.url == nil)
         }
         Button {} label: { Label(stack.trunk, systemImage: "arrow.triangle.branch") }
