@@ -83,7 +83,7 @@ struct WorkspaceInfoView: View {
     }
 
     /// The Memory tab shows only while the memory experiment is on, as the web right sidebar does.
-    private var tabs: [Tab] { Self.visibleTabs(memoryOn: model.serverConfig?["experiments"]?[Experiment.memory]?.bool == true) }
+    private var tabs: [Tab] { Self.visibleTabs(memoryOn: model.serverSettings.experiment(Experiment.memory)) }
 
     static func visibleTabs(memoryOn: Bool) -> [Tab] {
         Tab.allCases.filter { $0 != .memory || memoryOn }
@@ -241,7 +241,7 @@ struct WorkspaceInfoView: View {
 
     private func refresh() async {
         await Self.refresh(tab, visible: tabs, store: store,
-                           consolidationOn: model.serverConfig?["experiments"]?[Experiment.memoryConsolidation]?.bool == true)
+                           consolidationOn: model.serverSettings.experiment(Experiment.memoryConsolidation))
     }
 
     /// Reloads the tab on screen: a selection that left the menu refreshes the Stats fallback it shows.

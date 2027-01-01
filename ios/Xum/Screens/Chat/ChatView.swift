@@ -579,7 +579,7 @@ struct ChatView: View {
 
     /// The auto model routing experiment gates the picker's Auto row and the send's Auto flags.
     private var autoRoutingOn: Bool {
-        model.serverConfig?["experiments"]?[Experiment.autoModelRouting]?.bool == true
+        model.serverSettings.experiment(Experiment.autoModelRouting)
     }
 
     /// The composer's speed wiring (FastMode.SpeedRows): which speed rows the popover shows and
