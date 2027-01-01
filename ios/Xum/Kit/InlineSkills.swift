@@ -212,9 +212,9 @@ nonisolated enum InlineSkills {
     // MARK: - Menu
 
     /// getInlineSkillSuggestions: the user-invocable skills whose name or a segment of it starts
-    /// with the partial.
+    /// with the partial, best match first.
     static func suggestions(_ partial: String, skills: [InvocableSkill]) -> [SlashSuggestion] {
-        skills.filter { $0.userInvocable != false && SlashCommands.matches($0.name, partial) }.map {
+        SlashCommands.rankedByName(skills.filter { $0.userInvocable != false }, partial, name: \.name).map {
             SlashSuggestion(id: "inline-skill:\($0.name)", display: "$\($0.name)", description: $0.description, replacement: "$\($0.name)")
         }
     }

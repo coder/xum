@@ -44,6 +44,22 @@ struct SlashCommandsTests {
         #expect(ids("/llm") == ["command:debug-llm-request"])
     }
 
+    /// suggestions.test.ts: an exact name, then a whole-name prefix, then a segment prefix,
+    /// across the row kinds; equal matches keep their listed order.
+    @Test func betterNameMatchesComeFirst() {
+        let skills = ["auto-lint", "run-lint", "lint-fix", "lint", "lint-staged"].map {
+            InvocableSkill(name: $0, description: "Check", scope: "project")
+        }
+        let plugin = PluginSlashCommand(name: "lint-all", description: nil, expansion: "x", pluginName: "ops")
+        func names(_ input: String) -> [String] {
+            SlashCommands.suggestions(input, skills: skills, plugins: [plugin]).map(\.display)
+        }
+        #expect(names("/LINT") == ["/lint", "/lint-fix", "/lint-staged", "/lint-all", "/auto-lint", "/run-lint"])
+        #expect(names("/").filter { $0.contains("lint") } == ["/auto-lint", "/run-lint", "/lint-fix", "/lint", "/lint-staged", "/lint-all"])
+        #expect(InlineSkills.suggestions("lint", skills: skills).map(\.display)
+            == ["$lint", "$lint-fix", "$lint-staged", "$auto-lint", "$run-lint"])
+    }
+
     /// suggestions.test.ts: rows found only by a word prefix of their shown description follow
     /// the name matches; every typed word must start a description word.
     @Test func descriptionWordsFindRowsAfterNameMatches() {

@@ -121,12 +121,31 @@ nonisolated enum SlashCommands {
     static let unavailableNote = "Not available in the iOS app"
     static let planOpenRefusal = "/plan open opens the plan in your computer's editor, so it is not available in the iOS app. Send /plan to view the plan here."
 
-    /// matchesNameBySegmentPrefix: a case-insensitive prefix of the name or of one of its
-    /// `-`/`:` segments; an empty partial matches everything.
-    static func matches(_ name: String, _ partial: String) -> Bool {
+    /// NAME_MATCH_RANK: how well a typed partial matches a name, best first.
+    enum NameMatch: Int {
+        case exact, namePrefix, segmentPrefix
+    }
+
+    /// rankNameMatch: the partial is the whole name, starts it, or starts one of its `-`/`:`
+    /// segments, ignoring case. An empty partial matches every name equally.
+    static func nameMatch(_ name: String, _ partial: String) -> NameMatch? {
         let p = partial.trimmingCharacters(in: .whitespaces).lowercased()
         let n = name.lowercased()
-        return p.isEmpty || n.hasPrefix(p) || n.split(separator: /[-:]/, omittingEmptySubsequences: false).contains { $0.hasPrefix(p) }
+        if p.isEmpty { return .namePrefix }
+        if n == p { return .exact }
+        if n.hasPrefix(p) { return .namePrefix }
+        let segments = n.split(separator: /[-:]/, omittingEmptySubsequences: false)
+        return segments.contains { $0.hasPrefix(p) } ? .segmentPrefix : nil
+    }
+
+    /// filterAndRankByNameMatch: the items whose name matches, best match first, so "/lint" puts
+    /// `lint` above `auto-lint`. Equal matches keep their order (`sorted(by:)` does not promise
+    /// that, so the position breaks the tie).
+    static func rankedByName<T>(_ items: [T], _ partial: String, name: (T) -> String) -> [T] {
+        items.enumerated()
+            .compactMap { i, item in nameMatch(name(item), partial).map { (rank: $0.rawValue, i: i, item: item) } }
+            .sorted { ($0.rank, $0.i) < ($1.rank, $1.i) }
+            .map(\.item)
     }
 
     /// matchesTextByWordPrefix: every word of the partial starts a word of the text; a
@@ -142,8 +161,9 @@ nonisolated enum SlashCommands {
     }
 
     /// The menu for the composer text: only while it starts with "/" and the first word is
-    /// still being typed. Built-in commands, then skills, then plugin commands; name matches
-    /// come first, then rows found only by their shown description (selectMatchingSuggestions).
+    /// still being typed. Name matches come first, best match first, then rows found only by their
+    /// shown description (selectMatchingSuggestions); equal matches list built-in commands, then
+    /// skills, then plugin commands.
     /// `experiments` are the IDs the server has on.
     static func suggestions(_ input: String, skills: [InvocableSkill], plugins: [PluginSlashCommand],
                             experiments: Set<String> = []) -> [SlashSuggestion] {
@@ -177,8 +197,8 @@ nonisolated enum SlashCommands {
                                     replacement: "/\(alias) "))
         }
         let candidates = commands + skillRows + pluginRows + aliasRows
-        let byName = candidates.filter { matches($0.0, partial) }
-        let byDescription = candidates.filter { !matches($0.0, partial) && matchesWords($0.1.description, partial) }
+        let byName = rankedByName(candidates, partial) { $0.0 }
+        let byDescription = candidates.filter { nameMatch($0.0, partial) == nil && matchesWords($0.1.description, partial) }
         return (byName + byDescription).map(\.1)
     }
 
