@@ -1,9 +1,5 @@
 import Foundation
 
-private func outcome(_ s: ServerSettingsStore, _ call: SettingsCall) async throws -> PluginOutcome {
-    try await PluginOutcome.of({ try await s.perform($0) }, call)
-}
-
 /// Settings > Plugins: the list, update checks, update reviews, component reviews, uninstall
 /// and the pending sign-out record (PluginsSettingsSection.tsx). Only one plugin action runs at
 /// a time (`busyPlugin`), as on the web.
@@ -86,16 +82,13 @@ final class PluginsSettingsModel {
         checkingUpdates = true
         defer { if generation == checkGeneration { checkingUpdates = false } }
         do {
-            let result = try await outcome(s, PluginCalls.checkUpdates)
+            let r = try await s.perform(PluginCalls.checkUpdates)
             guard generation == checkGeneration else { return }
-            switch result {
-            case .ok(let r):
-                let checks = (r["data"]?.array ?? []).compactMap(PluginUpdateCheck.init(json:))
-                updateChecks = Dictionary(checks.map { ($0.name, $0) }, uniquingKeysWith: { $1 })
-                updateCheckError = nil
-            case .refused(let message):
-                updateCheckError = message
-            }
+            let checks = (r["data"]?.array ?? []).compactMap(PluginUpdateCheck.init(json:))
+            updateChecks = Dictionary(checks.map { ($0.name, $0) }, uniquingKeysWith: { $1 })
+            updateCheckError = nil
+        } catch APIError.rejected(let message) where generation == checkGeneration {
+            updateCheckError = message
         } catch {
             if generation == checkGeneration, !Task.isCancelled { updateCheckError = error.localizedDescription }
         }
@@ -118,16 +111,12 @@ final class PluginsSettingsModel {
         startUpdate()
         defer { busyPlugin = nil }
         do {
-            switch try await outcome(s, PluginCalls.previewUpdate(name)) {
-            case .refused(let message):
-                error = message
-            case .ok(let r):
-                guard let review = PluginUpdateReview(json: r["data"]) else { throw APIError.decoding }
-                if review.changes.isEmpty {
-                    try await applyUpdate(name, consent: nil, settled: nil, s)
-                } else {
-                    reviewQueue.show([review])
-                }
+            let r = try await s.perform(PluginCalls.previewUpdate(name))
+            guard let review = PluginUpdateReview(json: r["data"]) else { throw APIError.decoding }
+            if review.changes.isEmpty {
+                try await applyUpdate(name, consent: nil, settled: nil, s)
+            } else {
+                reviewQueue.show([review])
             }
         } catch {
             self.error = error.localizedDescription
@@ -152,13 +141,15 @@ final class PluginsSettingsModel {
     /// Refreshes whatever the outcome (the swap may be partly visible), then shows the refusal,
     /// since a successful refresh clears the error. The next queued review opens only after that.
     private func applyUpdate(_ name: String, consent: PluginUpdateConsent?, settled: PluginUpdateReview?, _ s: ServerSettingsStore) async throws {
-        let result = try await outcome(s, PluginCalls.update(name, consent: consent))
+        var refusal: String?
+        do {
+            _ = try await s.perform(PluginCalls.update(name, consent: consent))
+        } catch APIError.rejected(let message) {
+            refusal = message
+        }
         await refresh(s)
         await checkForUpdates(s)
-        switch result {
-        case .ok: reviewQueue.settle(settled)
-        case .refused(let message): error = message
-        }
+        if let refusal { error = refusal } else { reviewQueue.settle(settled) }
     }
 
     func updateAll(_ s: ServerSettingsStore) async {
@@ -186,16 +177,14 @@ final class PluginsSettingsModel {
         error = nil
         defer { busyPlugin = nil }
         do {
-            switch try await outcome(s, PluginCalls.uninstall(name, deletePluginData: deletePluginData)) {
-            case .ok:
-                uninstallTarget = nil
-                await refresh(s)
-                reviewQueue.drop(name)
-                return true
-            case .refused(let message):
-                await refresh(s)
-                error = message
-            }
+            _ = try await s.perform(PluginCalls.uninstall(name, deletePluginData: deletePluginData))
+            uninstallTarget = nil
+            await refresh(s)
+            reviewQueue.drop(name)
+            return true
+        } catch APIError.rejected(let message) {
+            await refresh(s)
+            error = message
         } catch {
             self.error = error.localizedDescription
         }
@@ -220,26 +209,23 @@ final class PluginsSettingsModel {
         await runAction(name) {
             // A panel open for another plugin must not stay actionable under this one's error.
             componentReview = nil
-            switch try await outcome(s, PluginCalls.previewComponentReview(name)) {
-            case .refused(let message):
-                error = message
-            case .ok(let r):
-                guard let review = PluginUpdateReview(json: r["data"]) else { throw APIError.decoding }
-                componentReview = review.changes.isEmpty ? nil : review
-                if review.changes.isEmpty { await refresh(s) }
-            }
+            let r = try await s.perform(PluginCalls.previewComponentReview(name))
+            guard let review = PluginUpdateReview(json: r["data"]) else { throw APIError.decoding }
+            if review.changes.isEmpty { await refresh(s) } else { componentReview = review }
         }
     }
 
     func confirmComponentReview(_ review: PluginUpdateReview, _ s: ServerSettingsStore) async {
         await runAction(review.name) {
-            let result = try await outcome(s, PluginCalls.confirmComponentReview(review))
-            if case .ok = result { componentReview = nil }
-            // Refresh first: its success path clears the error.
-            await refresh(s)
-            switch result {
-            case .ok(let r): if let warning = r["data"]?["cleanupWarning"]?.string { error = warning }
-            case .refused(let message): error = message
+            // Each outcome refreshes before it sets the error: a refresh that succeeds clears it.
+            do {
+                let r = try await s.perform(PluginCalls.confirmComponentReview(review))
+                componentReview = nil
+                await refresh(s)
+                if let warning = r["data"]?["cleanupWarning"]?.string { error = warning }
+            } catch APIError.rejected(let message) {
+                await refresh(s)
+                error = message
             }
         }
     }
@@ -253,10 +239,8 @@ final class PluginsSettingsModel {
         signOutError = nil
         defer { signingOut = false }
         do {
-            switch try await outcome(s, PluginCalls.signOutPluginServers) {
-            case .ok: await refresh(s)
-            case .refused(let message): signOutError = message
-            }
+            _ = try await s.perform(PluginCalls.signOutPluginServers)
+            await refresh(s)
         } catch {
             signOutError = error.localizedDescription
         }
@@ -290,16 +274,12 @@ final class PluginHooksModel {
 
     func load(_ s: ServerSettingsStore) async {
         do {
-            switch try await outcome(s, PluginCalls.getHooks(name)) {
-            case .ok(let r):
-                // A failed reload clears the list: after a decision, the old review states are stale.
-                data = PluginHooks(json: r["data"])
-                loadError = data == nil ? APIError.decoding.localizedDescription : nil
-            case .refused(let message):
-                data = nil
-                loadError = message
-            }
+            let r = try await s.perform(PluginCalls.getHooks(name))
+            guard let hooks = PluginHooks(json: r["data"]) else { throw APIError.decoding }
+            data = hooks
+            loadError = nil
         } catch {
+            // A failed reload clears the list: after a decision, the old review states are stale.
             data = nil
             loadError = error.localizedDescription
         }
@@ -313,8 +293,7 @@ final class PluginHooksModel {
         busy = true
         error = nil
         do {
-            let call = PluginCalls.setHookTrust(name, hook: hook, state: state, fileReviewDigest: data?.fileReview?.digest)
-            if case .refused(let message) = try await outcome(s, call) { error = message }
+            _ = try await s.perform(PluginCalls.setHookTrust(name, hook: hook, state: state, fileReviewDigest: data?.fileReview?.digest))
         } catch {
             self.error = error.localizedDescription
         }
@@ -350,14 +329,10 @@ final class PluginComponentsModel {
 
     func load(_ s: ServerSettingsStore) async {
         do {
-            switch try await outcome(s, PluginCalls.getComponents(name)) {
-            case .ok(let r):
-                guard let inv = PluginInventory(json: r["data"]) else { throw APIError.decoding }
-                inventory = inv
-                selected = PluginSettings.effectiveImports(inv)
-            case .refused(let message):
-                error = message
-            }
+            let r = try await s.perform(PluginCalls.getComponents(name))
+            guard let inv = PluginInventory(json: r["data"]) else { throw APIError.decoding }
+            inventory = inv
+            selected = PluginSettings.effectiveImports(inv)
         } catch {
             self.error = error.localizedDescription
         }
@@ -383,27 +358,19 @@ final class PluginComponentsModel {
         var savedImports: PluginImports? = selected
         var warning: String?
         do {
-            switch try await outcome(s, PluginCalls.setComponents(name, inventory: inventory, selected: selected)) {
-            case .ok(let r):
-                confirmed = true
-                warning = r["cleanupWarning"]?.string
-                savedImports = PluginImports(json: r["data"]?["importedComponents"])
-            case .refused(let message):
-                error = message
-            }
+            let r = try await s.perform(PluginCalls.setComponents(name, inventory: inventory, selected: selected))
+            confirmed = true
+            warning = r["cleanupWarning"]?.string
+            savedImports = PluginImports(json: r["data"]?["importedComponents"])
+        } catch APIError.rejected(let message) {
+            error = message
         } catch {
             responseLost = true
             self.error = error.localizedDescription
         }
         do {
-            let current: PluginInventory
-            switch try await outcome(s, PluginCalls.getComponents(name)) {
-            case .ok(let r):
-                guard let inv = PluginInventory(json: r["data"]) else { throw APIError.decoding }
-                current = inv
-            case .refused(let message):
-                throw APIError.rejected(message)
-            }
+            let r = try await s.perform(PluginCalls.getComponents(name))
+            guard let current = PluginInventory(json: r["data"]) else { throw APIError.decoding }
             let sameTree = current.lockedSha == inventory.lockedSha && current.contentHash == inventory.contentHash
             if confirmed || responseLost, sameTree, PluginSettings.sameImports(current.importedComponents, savedImports) {
                 self.inventory = current
@@ -492,21 +459,16 @@ final class PluginAddModel {
 
     private func fetch(_ call: SettingsCall, method: PluginInstallMethod?, _ s: ServerSettingsStore) async {
         do {
-            switch try await outcome(s, call) {
-            case .refused(let message):
-                error = message
-            case .ok(let r):
-                switch PluginSourcePreview(json: r["data"]) {
-                case .marketplace(let listing):
-                    marketplace = listing
-                case .plugin(let next):
-                    preview = next
-                    previewedEntry = method?.entry
-                    // An accepted preview starts a new consent decision; a failed one keeps the choices.
-                    selected = PluginBackupReview.selectedComponents(next, backupSeed.seed(for: next))
-                case nil:
-                    throw APIError.decoding
-                }
+            switch PluginSourcePreview(json: try await s.perform(call)["data"]) {
+            case .marketplace(let listing):
+                marketplace = listing
+            case .plugin(let next):
+                preview = next
+                previewedEntry = method?.entry
+                // An accepted preview starts a new consent decision; a failed one keeps the choices.
+                selected = PluginBackupReview.selectedComponents(next, backupSeed.seed(for: next))
+            case nil:
+                throw APIError.decoding
             }
         } catch {
             self.error = error.localizedDescription
@@ -551,14 +513,12 @@ final class PluginAddModel {
         defer { busy = false }
         do {
             let source = PluginBackupReview.installSource(preview, backupSeed.seed(for: preview))
-            switch try await outcome(s, PluginCalls.install(preview, selected: selected, source: source)) {
-            case .ok: return true
-            case .refused(let message): error = message
-            }
+            _ = try await s.perform(PluginCalls.install(preview, selected: selected, source: source))
+            return true
         } catch {
             self.error = error.localizedDescription
+            return false
         }
-        return false
     }
 }
 
@@ -596,10 +556,7 @@ final class PluginSkillsCliModel {
         command = nil
         defer { loading = false }
         do {
-            switch try await outcome(s, PluginCalls.skillsCliCommand(source: source, skills: selected)) {
-            case .ok(let r): command = r["data"]?["command"]?.string
-            case .refused(let message): error = message
-            }
+            command = try await s.perform(PluginCalls.skillsCliCommand(source: source, skills: selected))["data"]?["command"]?.string
         } catch {
             self.error = error.localizedDescription
         }

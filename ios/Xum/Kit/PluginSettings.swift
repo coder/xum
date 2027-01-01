@@ -723,21 +723,6 @@ enum PluginCalls {
     }
 }
 
-/// A Result route's answer: its value, or the error of a `{success: false}` refusal.
-enum PluginOutcome {
-    case ok(JSONValue)
-    case refused(String)
-
-    /// APIClient throws a refusal as `.rejected`; a transport failure still throws.
-    static func of(_ perform: (SettingsCall) async throws -> JSONValue, _ call: SettingsCall) async throws -> PluginOutcome {
-        do {
-            return .ok(try await perform(call))
-        } catch APIError.rejected(let message) {
-            return .refused(message)
-        }
-    }
-}
-
 /// The outcome of Update all (updateAllPlugins.ts).
 struct PluginUpdateAllResult: Equatable {
     struct Failure: Equatable {
@@ -1089,18 +1074,12 @@ enum PluginSettings {
         for name in names(.updateAvailable) {
             onProgress(name)
             do {
-                switch try await PluginOutcome.of(perform, PluginCalls.previewUpdate(name)) {
-                case .refused(let error):
-                    result.failures.append(.init(name: name, error: error))
-                case .ok(let json):
-                    guard let review = PluginUpdateReview(json: json["data"]) else { throw APIError.decoding }
-                    if !review.changes.isEmpty {
-                        result.reviews.append(review)
-                    } else if case .refused(let error) = try await PluginOutcome.of(perform, PluginCalls.updateWithoutConsent(name)) {
-                        result.failures.append(.init(name: name, error: error))
-                    } else {
-                        result.updated.append(name)
-                    }
+                guard let review = PluginUpdateReview(json: try await perform(PluginCalls.previewUpdate(name))["data"]) else { throw APIError.decoding }
+                if review.changes.isEmpty {
+                    _ = try await perform(PluginCalls.updateWithoutConsent(name))
+                    result.updated.append(name)
+                } else {
+                    result.reviews.append(review)
                 }
             } catch {
                 result.failures.append(.init(name: name, error: error.localizedDescription))
