@@ -77,13 +77,8 @@ extension CoderAccounts {
            (300..<400).contains(http.statusCode), let location = http.value(forHTTPHeaderField: "Location"),
            let target = URL(string: location, relativeTo: pasted.url)?.absoluteURL,
            ["/api/v2/applications/auth-redirect", "/login"].contains(target.path()) {
-            var c = URLComponents()
-            c.scheme = target.scheme
-            c.host = target.host()
-            c.port = target.port
-            c.path = "/"
-            candidate = c.url
-        } else if let origin = pasted.origin, CoderAppAddress(path: pasted.url.path(percentEncoded: true)) != nil {
+            candidate = target.origin
+        } else if let origin = pasted.url.origin, CoderAppAddress(path: pasted.url.path(percentEncoded: true)) != nil {
             candidate = origin
         }
         guard let candidate else { return nil }
@@ -119,14 +114,9 @@ extension CoderAccounts {
     private func registeredClient(_ deployment: URL, metadata: CoderOAuth.Metadata) async throws(CoderSignInError) -> CoderOAuth.Client {
         if let stored = client(for: deployment) {
             guard let check = CoderOAuth.clientConfigurationRequest(stored) else { return stored }
-            if let (_, response) = try? await transport.send(check) {
-                let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-                if (200..<300).contains(code) { return stored }
-                // Anything but a refusal (a 5xx, an older Coder without the route): keep it.
-                if ![401, 403, 404].contains(code) { return stored }
-            } else {
-                return stored
-            }
+            let response = try? await transport.send(check).1
+            // Anything but a refusal (no answer, a 5xx, an older Coder without the route): keep it.
+            guard let code = (response as? HTTPURLResponse)?.statusCode, [401, 403, 404].contains(code) else { return stored }
             forgetClient(for: deployment)
         }
         guard let endpoint = metadata.registration else { throw .registrationFailed("registration is off") }

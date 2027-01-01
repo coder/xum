@@ -134,14 +134,14 @@ nonisolated struct CoderClient: Sendable {
     }
 
     func workspace(owner: String, name: String) async throws(Failure) -> CoderWorkspace {
-        let path = "api/v2/users/\(Self.segment(owner))/workspace/\(Self.segment(name))"
+        let path = "api/v2/users/\(owner.urlComponent)/workspace/\(name.urlComponent)"
         guard let w = CoderWorkspace(json: try await get(path)) else { throw .decoding }
         return w
     }
 
     /// The TCP ports a running agent sees listening, apart from the template's own apps.
     func listeningPorts(agentID: String) async throws(Failure) -> [(port: Int, process: String)] {
-        var r = request("api/v2/workspaceagents/\(Self.segment(agentID))/listening-ports")
+        var r = request("api/v2/workspaceagents/\(agentID.urlComponent)/listening-ports")
         // Coder waits up to 30 s for an agent it cannot reach.
         r.timeoutInterval = 5
         let list = try await send(r)
@@ -149,10 +149,6 @@ nonisolated struct CoderClient: Sendable {
             guard let port = p["port"]?.int, p["network"]?.string ?? "tcp" == "tcp" else { return nil }
             return (port, p["process_name"]?.string ?? "")
         }
-    }
-
-    private static func segment(_ s: String) -> String {
-        s.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-._~"))) ?? s
     }
 
     func start(_ id: String) async throws(Failure) {

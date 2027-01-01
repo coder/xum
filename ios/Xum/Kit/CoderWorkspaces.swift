@@ -125,17 +125,9 @@ nonisolated enum CoderAppURL {
     static func build(deployment: URL, host: String, workspace: CoderWorkspace, agent: String,
                       app: CoderWorkspace.App) -> (url: URL, subdomain: Bool)? {
         if !host.isEmpty, app.subdomain, !app.subdomainName.isEmpty {
-            var c = URLComponents()
-            c.scheme = deployment.scheme
-            let hostPort = host.replacingOccurrences(of: "*", with: app.subdomainName)
-            let parts = hostPort.split(separator: ":", maxSplits: 1)
-            c.host = String(parts[0]).lowercased()
-            if parts.count == 2 { c.port = Int(parts[1]) }
-            c.path = "/"
-            return c.url.map { ($0, true) }
+            return subdomainURL(deployment: deployment, host: host, label: app.subdomainName).map { ($0, true) }
         }
-        let slug = app.slug.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-._~"))) ?? app.slug
-        let path = "@\(workspace.ownerName)/\(workspace.name).\(agent)/apps/\(slug)/"
+        let path = "@\(workspace.ownerName)/\(workspace.name).\(agent)/apps/\(app.slug.urlComponent)/"
         return URL(string: path, relativeTo: deployment).map { ($0.absoluteURL, false) }
     }
 
@@ -143,7 +135,10 @@ nonisolated enum CoderAppURL {
     /// `host`.
     static func build(deployment: URL, host: String, workspace: CoderWorkspace, agent: String, port: CoderPort) -> URL? {
         guard host.hasPrefix("*") else { return nil }
-        let label = "\(port.slug)--\(agent)--\(workspace.name)--\(workspace.ownerName)".lowercased()
+        return subdomainURL(deployment: deployment, host: host, label: "\(port.slug)--\(agent)--\(workspace.name)--\(workspace.ownerName)")
+    }
+
+    private static func subdomainURL(deployment: URL, host: String, label: String) -> URL? {
         var c = URLComponents()
         c.scheme = deployment.scheme
         let parts = host.replacingOccurrences(of: "*", with: label).split(separator: ":", maxSplits: 1)
@@ -279,22 +274,25 @@ nonisolated struct CoderPastedURL: Equatable, Sendable {
         token = c.queryItems?.first { $0.name == "token" }?.value.flatMap { $0.isEmpty ? nil : $0 }
     }
 
-    /// The deployment's own origin, which is where a path app URL lives.
-    var origin: URL? {
-        var c = URLComponents()
-        c.scheme = url.scheme
-        c.host = url.host()
-        c.port = url.port
-        c.path = "/"
-        return c.url
-    }
-
     /// What the URL names when `host` is the deployment's wildcard app host (empty: none).
     func address(appHost host: String, deployment: URL) -> CoderAppAddress? {
         if let pattern = CoderHostPattern(host), let label = pattern.match(url.host() ?? "") {
             return CoderAppAddress(subdomainLabel: label)
         }
-        guard origin.map({ ServerAddress.label($0) == ServerAddress.label(deployment) && $0.scheme == deployment.scheme }) == true else { return nil }
+        // A path app URL lives on the deployment's own origin.
+        guard url.origin.map({ ServerAddress.label($0) == ServerAddress.label(deployment) && $0.scheme == deployment.scheme }) == true else { return nil }
         return CoderAppAddress(path: url.path(percentEncoded: true))
+    }
+}
+
+nonisolated extension URL {
+    /// The scheme, host and port, with the path "/".
+    var origin: URL? {
+        var c = URLComponents()
+        c.scheme = scheme
+        c.host = host()
+        c.port = port
+        c.path = "/"
+        return c.url
     }
 }

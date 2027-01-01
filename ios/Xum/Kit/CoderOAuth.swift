@@ -200,8 +200,13 @@ nonisolated enum CoderOAuth {
     /// `application/x-www-form-urlencoded`: everything but unreserved characters is escaped
     /// (URLComponents leaves `+` and `&`-safe characters that a form decoder misreads).
     static func form(_ items: [URLQueryItem]) -> String {
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
-        let enc = { (s: String) in s.addingPercentEncoding(withAllowedCharacters: allowed) ?? s }
-        return items.map { "\(enc($0.name))=\(enc($0.value ?? ""))" }.joined(separator: "&")
+        items.map { "\($0.name.urlComponent)=\(($0.value ?? "").urlComponent)" }.joined(separator: "&")
+    }
+}
+
+nonisolated extension String {
+    /// Escaped for one path segment or form value: everything but unreserved characters.
+    var urlComponent: String {
+        addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-._~"))) ?? self
     }
 }
