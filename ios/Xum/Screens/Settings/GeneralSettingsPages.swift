@@ -151,9 +151,8 @@ struct TerminalEditorSettingsView: View {
                 let custom = editor?["customCommand"]?.string
                 // :313
                 SettingPicker(title: "Editor", detail: "Editor to open files in", options: Self.editors, selection: kind) { v in
-                    await s.send(SettingsCalls.editor(v, customCommand: custom)) {
-                        $0 = $0.mergePatched(with: ["userPreferences": ["appearance": ["editorConfig": ["editor": .string(v)]]]])
-                    }
+                    await s.send(SettingsCalls.editor(v, customCommand: custom),
+                                 patch: ["userPreferences": ["appearance": ["editorConfig": ["editor": .string(v)]]]])
                 }
                 .settingsAnchor(.editor)
                 if kind == "custom" {
@@ -186,9 +185,7 @@ struct TerminalEditorSettingsView: View {
         var next = current
         edit(&next)
         let call = SettingsCalls.terminalBadge(next)
-        await s.send(call) { c in
-            if let patch = call.body?["patches"]?[0] { c = c.mergePatched(with: ["userPreferences": patch]) }
-        }
+        await s.send(call, patch: ["userPreferences": call.body?["patches"]?[0] ?? [:]])
     }
 
     private func loadSSHHost() async {
@@ -265,9 +262,7 @@ struct BehaviorSettingsView: View {
         var next = current
         edit(&next)
         let call = SettingsCalls.taskSettings(next)
-        await s.send(call) { c in
-            if let t = call.body?["taskSettings"] { c = c.mergePatched(with: ["taskSettings": t]) }
-        }
+        await s.send(call, patch: ["taskSettings": call.body?["taskSettings"] ?? [:]])
     }
 
     private func loadAgents() async {

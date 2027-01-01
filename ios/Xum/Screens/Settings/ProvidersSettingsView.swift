@@ -56,7 +56,7 @@ struct ProvidersSettingsView: View {
             }
             Section {
                 SettingSwitch(title: "Count AI calls from bash commands", isOn: s.config?["bashAiProxyEnabled"]?.bool == true) { on in
-                    await s.send(ProviderCalls.bashAiProxy(on)) { c in c = c.mergePatched(with: ["bashAiProxyEnabled": .bool(on)]) }
+                    await s.send(ProviderCalls.bashAiProxy(on), patch: ["bashAiProxyEnabled": .bool(on)])
                 }
                 .settingsAnchor(.bashAiCalls)
             } header: { SettingsHeader("Bash commands") } footer: {
@@ -90,9 +90,8 @@ struct RoutePriorityView: View {
                     next.move(fromOffsets: from, toOffset: to)
                     let priority = ProviderSettings.reorderedRoutePriority(next, all: routing.routePriority)
                     Task {
-                        await s.send(ProviderCalls.routePreferences(priority: priority, overrides: routing.routeOverrides)) { c in
-                            c = c.mergePatched(with: ["routePriority": .array(priority.map { .string($0) })])
-                        }
+                        await s.send(ProviderCalls.routePreferences(priority: priority, overrides: routing.routeOverrides),
+                                     patch: ["routePriority": .array(priority.map { .string($0) })])
                     }
                 }
             } footer: { SettingsFooter("Drag to choose gateway order for auto routing.") }

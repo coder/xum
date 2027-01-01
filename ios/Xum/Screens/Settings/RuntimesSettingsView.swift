@@ -127,7 +127,7 @@ struct RuntimesSettingsView: View {
                                          value: RuntimeSettings.lastRuntimeConfig(s.preferences, projectPath)?[mode]?[option.field]?.string ?? "") { v in
                             let patch = RuntimeSettings.optionPatch(s.preferences, projectPath: projectPath, mode: mode, field: option.field,
                                                                     value: v.trimmed.isEmpty ? .null : .string(v.trimmed))
-                            await s.send(SettingsCalls.preferences(patch)) { c in c = c.mergePatched(with: ["userPreferences": patch]) }
+                            await s.send(SettingsCalls.preferences(patch), patch: ["userPreferences": patch])
                         }
                     }
                 }
@@ -157,17 +157,13 @@ struct RuntimesSettingsView: View {
             SettingPicker(title: "Coder workspace on archive",
                           detail: "Action to take on dedicated Coder workspaces when archiving a chat. Delete is permanent.",
                           options: RuntimeSettings.coderArchiveOptions, selection: coder) { v in
-                await s.send(RuntimeCalls.archiveBehavior(coder: v, worktree: worktree)) { c in
-                    c = c.mergePatched(with: ["coderWorkspaceArchiveBehavior": .string(v)])
-                }
+                await s.send(RuntimeCalls.archiveBehavior(coder: v, worktree: worktree), patch: ["coderWorkspaceArchiveBehavior": .string(v)])
             }
             .settingsAnchor(.coderArchive)
             SettingPicker(title: "Worktree archive behavior",
                           detail: "Control whether archived xum-managed worktrees stay on disk, are deleted, or are snapshotted so they can be restored on unarchive.",
                           options: RuntimeSettings.worktreeArchiveOptions, selection: worktree) { v in
-                await s.send(RuntimeCalls.archiveBehavior(coder: coder, worktree: v)) { c in
-                    c = c.mergePatched(with: ["worktreeArchiveBehavior": .string(v)])
-                }
+                await s.send(RuntimeCalls.archiveBehavior(coder: coder, worktree: v), patch: ["worktreeArchiveBehavior": .string(v)])
             }
             .settingsAnchor(.worktreeArchive)
         } header: { SettingsHeader("Archiving") } footer: { SettingsFooter("Applies to every project.") }
@@ -384,6 +380,6 @@ struct CoderDefaultsSection: View {
 
     private func save(_ next: RuntimeSettings.CoderConfig) async {
         let patch = RuntimeSettings.optionPatch(s.preferences, projectPath: projectPath, mode: "ssh", field: "coderConfig", value: .object(next.json))
-        await s.send(SettingsCalls.preferences(patch)) { c in c = c.mergePatched(with: ["userPreferences": patch]) }
+        await s.send(SettingsCalls.preferences(patch), patch: ["userPreferences": patch])
     }
 }

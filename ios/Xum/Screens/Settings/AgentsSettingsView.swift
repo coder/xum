@@ -185,9 +185,7 @@ struct AgentDefaultsDetailView: View {
     }
 
     private func save(_ next: JSONValue) async {
-        await s.send(AgentDefaults.saveCall(next)) { c in
-            c = c.mergePatched(with: ["agentAiDefaults": .null]).mergePatched(with: ["agentAiDefaults": next])
-        }
+        await s.send(AgentDefaults.saveCall(next), replacing: "agentAiDefaults", with: next)
     }
 }
 
@@ -247,8 +245,6 @@ struct SubagentDefaultsView: View {
     }
 
     private func save(_ next: JSONValue) async {
-        await s.send(AgentDefaults.saveCall(next)) { c in
-            c = c.mergePatched(with: ["agentAiDefaults": .null]).mergePatched(with: ["agentAiDefaults": next])
-        }
+        await s.send(AgentDefaults.saveCall(next), replacing: "agentAiDefaults", with: next)
     }
 }

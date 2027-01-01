@@ -194,7 +194,7 @@ struct ModelDetailView: View {
         let hidden = ModelSettings.hiddenModels(config)
         Button {
             Task {
-                let saved = await s.send(ModelCalls.setDefault(fullId)) { c in c = c.mergePatched(with: ["defaultModel": .string(fullId)]) }
+                let saved = await s.send(ModelCalls.setDefault(fullId), patch: ["defaultModel": .string(fullId)])
                 if saved { model.defaultModel = fullId }
             }
         } label: {
@@ -204,7 +204,7 @@ struct ModelDetailView: View {
         .surfaceListRow()
         SettingSwitch(title: "Show in model selector", isOn: !hidden.contains(fullId)) { _ in
             let next = ModelSettings.togglingHidden(hidden, fullId)
-            await s.send(ModelCalls.setHidden(next)) { c in c = c.mergePatched(with: ["hiddenModels": .array(next.map { .string($0) })]) }
+            await s.send(ModelCalls.setHidden(next), patch: ["hiddenModels": .array(next.map { .string($0) })])
         }
         contextRow(row)
         routeRow()
@@ -215,9 +215,7 @@ struct ModelDetailView: View {
                           options: levels.map { SettingOption(value: $0.rawValue, label: ThinkingPolicy.optionLabel($0, model: label)) },
                           selection: ModelSettings.minFloor(fullId, map, p).rawValue) { v in
                 let next = ModelSettings.settingMinThinking(map, fullId, ThinkingLevel(rawValue: v), p)
-                await s.send(ModelCalls.minThinking(next)) { c in
-                    c = c.mergePatched(with: ["minThinkingLevelByModel": .null]).mergePatched(with: ["minThinkingLevelByModel": .object(next.mapValues { .string($0) })])
-                }
+                await s.send(ModelCalls.minThinking(next), replacing: "minThinkingLevelByModel", with: .object(next.mapValues { .string($0) }))
             }
         }
     }
@@ -246,9 +244,8 @@ struct ModelDetailView: View {
                           selection: resolved.isAuto ? "auto" : resolved.route) { v in
                 let priority = routing.routePriority
                 let overrides = ModelSettings.settingOverride(routing.routeOverrides, fullId, v == "auto" ? nil : v)
-                await s.send(ProviderCalls.routePreferences(priority: priority, overrides: overrides)) { c in
-                    c = c.mergePatched(with: ["routeOverrides": .null]).mergePatched(with: ["routeOverrides": .object(overrides.mapValues { .string($0) })])
-                }
+                await s.send(ProviderCalls.routePreferences(priority: priority, overrides: overrides),
+                             replacing: "routeOverrides", with: .object(overrides.mapValues { .string($0) }))
             }
         } else {
             LabeledContent("Route", value: resolved.displayName).surfaceListRow()
@@ -557,11 +554,7 @@ struct ModelFallbacksView: View {
 
     private func set(_ source: String, _ models: [String]) {
         guard let next = ModelFallbackSettings.settingChain(ModelFallbackSettings.map(s.config), source, models) else { return }
-        Task {
-            await s.send(ModelCalls.fallbacks(next)) { c in
-                c = c.mergePatched(with: ["modelFallbacks": .null]).mergePatched(with: ["modelFallbacks": .object(next)])
-            }
-        }
+        Task { await s.send(ModelCalls.fallbacks(next), replacing: "modelFallbacks", with: .object(next)) }
     }
 }
 
@@ -726,7 +719,7 @@ struct AutoRoutingView: View {
     }
 
     private func save(_ next: AutoRouting.Config) {
-        Task { await s.send(ModelCalls.autoRouting(next)) { c in c = c.mergePatched(with: ["autoModelRouting": next.json]) } }
+        Task { await s.send(ModelCalls.autoRouting(next), patch: ["autoModelRouting": next.json]) }
     }
 
     private func classify(_ cfg: AutoRouting.Config) async {
