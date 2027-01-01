@@ -235,11 +235,7 @@ enum TimelineFilter: Hashable, Sendable, CaseIterable {
     }
 
     init(storageValue: String) {
-        if let c = TimelineCategory(rawValue: storageValue) {
-            self = .category(c)
-        } else {
-            self = .all
-        }
+        self = TimelineCategory(rawValue: storageValue).map(TimelineFilter.category) ?? .all
     }
 }
 
@@ -377,17 +373,9 @@ enum TimelinePresentation {
 
     static func detail(for event: TimelineEvent) -> String? {
         guard let data = event.data else { return nil }
-        var parts: [String] = []
-        if let title = data.title, !title.isEmpty {
-            parts.append(title)
-        } else if let digest = data.digest, !digest.isEmpty {
-            parts.append(digest)
-        }
-        let modelMode = [data.model, data.mode].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
-        if !modelMode.isEmpty { parts.append(modelMode) }
-        if let reason = data.reason, !reason.isEmpty { parts.append(reason) }
-        if let durationMs = data.durationMs { parts.append(StatsMath.duration(durationMs)) }
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+        return [data.title?.nilIfEmpty ?? data.digest?.nilIfEmpty, data.model?.nilIfEmpty, data.mode?.nilIfEmpty,
+                data.reason?.nilIfEmpty, data.durationMs.map(StatsMath.duration)]
+            .compactMap { $0 }.joined(separator: " · ").nilIfEmpty
     }
 
     static func categories(for event: TimelineEvent) -> [TimelineCategory] {
@@ -567,7 +555,7 @@ enum TimelineFeed {
         var supersededTaskIds: Set<String> = []
         var newerRowKeys: Set<String> = []
         var result: [TimelineEvent] = []
-        for event in newestFirst {
+        for var event in newestFirst {
             guard let taskId = event.anchor?.taskId else {
                 result.append(event)
                 continue
@@ -580,14 +568,9 @@ enum TimelineFeed {
                 supersededTaskIds.insert(taskId)
                 newerRowKeys.insert(contentKey)
                 if kind != "task.created", let start = startAnchors[taskId], event.anchor?.hasTranscriptTarget != true {
-                    var patched = event
-                    var anchor = event.anchor ?? TimelineAnchor()
-                    if let seq = start.historySequence { anchor.historySequence = seq }
-                    if let mid = start.messageId { anchor.messageId = mid }
-                    if let tcid = start.toolCallId { anchor.toolCallId = tcid }
-                    patched.anchor = anchor
-                    result.append(patched)
-                    continue
+                    event.anchor?.historySequence = start.historySequence
+                    event.anchor?.messageId = start.messageId
+                    event.anchor?.toolCallId = start.toolCallId
                 }
             }
             result.append(event)
@@ -646,11 +629,10 @@ enum TimelineFeed {
         while index < events.count {
             let event = events[index]
             let kind = TimelinePresentation.effectiveKind(event)
-
+            var end = index + 1
+            var machineryCount = 0
             if TimelinePresentation.machineryKinds.contains(kind) {
-                var run = [event]
-                var machineryCount = 1
-                var end = index + 1
+                machineryCount = 1
                 while end < events.count {
                     let nextKind = TimelinePresentation.effectiveKind(events[end])
                     if TimelinePresentation.machineryKinds.contains(nextKind) {
@@ -658,37 +640,18 @@ enum TimelineFeed {
                     } else if !TimelinePresentation.absorbedRuleKinds.contains(nextKind) {
                         break
                     }
-                    run.append(events[end])
                     end += 1
                 }
-                if machineryCount >= 2 {
-                    items.append(.collapsed(TimelineCollapsedRun(
-                        key: "\(event.id):machinery",
-                        kind: dominantMachineryKind(run),
-                        events: run.reversed()
-                    )))
-                } else {
-                    items.append(contentsOf: run.map(TimelineDayItem.event))
+            } else if !TimelinePresentation.isRuleKind(kind) {
+                while end < events.count && TimelinePresentation.effectiveKind(events[end]) == kind {
+                    end += 1
                 }
-                index = end
-                continue
-            }
-
-            if TimelinePresentation.isRuleKind(kind) {
-                items.append(.event(event))
-                index += 1
-                continue
-            }
-
-            var end = index + 1
-            while end < events.count && TimelinePresentation.effectiveKind(events[end]) == kind {
-                end += 1
             }
             let run = Array(events[index..<end])
-            if run.count >= 3 {
+            if machineryCount >= 2 || (machineryCount == 0 && run.count >= 3) {
                 items.append(.collapsed(TimelineCollapsedRun(
-                    key: "\(event.id):\(kind)",
-                    kind: kind,
+                    key: "\(event.id):\(machineryCount > 0 ? "machinery" : kind)",
+                    kind: machineryCount > 0 ? dominantMachineryKind(run) : kind,
                     events: run.reversed()
                 )))
             } else {
