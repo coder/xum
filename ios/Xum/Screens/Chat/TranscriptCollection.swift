@@ -499,15 +499,8 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
             let settledY = centeredOffset(forMidY: settledFrame.minY + latestToolFrame.midY)
             collectionView.setContentOffset(CGPoint(x: collectionView.contentOffset.x, y: settledY), animated: false)
             collectionView.layoutIfNeeded()
-            isAnimatingReveal = false
-            if clearOnImmediateSettle || (activeReveal?.deadline ?? 0) <= CACurrentMediaTime() {
-                activeReveal = nil
-            }
-            scroller.holdPlace()
-            reportScrolled()
-            return
         }
-        if abs(targetY - collectionView.contentOffset.y) <= 0.5 {
+        if farAway || abs(targetY - collectionView.contentOffset.y) <= 0.5 {
             isAnimatingReveal = false
             if clearOnImmediateSettle || (activeReveal?.deadline ?? 0) <= CACurrentMediaTime() {
                 activeReveal = nil
