@@ -106,50 +106,37 @@ final class PluginsSettingsModel {
     /// Update: review first. An update without capability changes applies right away; one with
     /// changes opens its review, and only the review's confirmation applies it.
     func update(_ name: String, _ s: ServerSettingsStore) async {
-        guard busyPlugin == nil else { return }
-        busyPlugin = name
-        startUpdate()
-        defer { busyPlugin = nil }
-        do {
+        await runAction(name) {
+            startUpdate()
             let r = try await s.perform(PluginCalls.previewUpdate(name))
             guard let review = PluginUpdateReview(json: r["data"]) else { throw APIError.decoding }
             if review.changes.isEmpty {
-                try await applyUpdate(name, consent: nil, settled: nil, s)
+                try await applyUpdate(name, reviewed: nil, s)
             } else {
                 reviewQueue.show([review])
             }
-        } catch {
-            self.error = error.localizedDescription
         }
     }
 
     /// Apply update: the consent names the reviewed SHAs and only the components the review showed.
     func confirmUpdate(_ review: PluginUpdateReview, _ s: ServerSettingsStore) async {
-        guard busyPlugin == nil else { return }
-        busyPlugin = review.name
-        error = nil
-        defer { busyPlugin = nil }
-        do {
-            try await applyUpdate(review.name, consent: PluginUpdateConsent(review: review), settled: review, s)
-        } catch {
-            self.error = error.localizedDescription
-        }
+        await runAction(review.name) { try await applyUpdate(review.name, reviewed: review, s) }
     }
 
     func cancelUpdateReview(_ review: PluginUpdateReview) { reviewQueue.settle(review) }
 
     /// Refreshes whatever the outcome (the swap may be partly visible), then shows the refusal,
     /// since a successful refresh clears the error. The next queued review opens only after that.
-    private func applyUpdate(_ name: String, consent: PluginUpdateConsent?, settled: PluginUpdateReview?, _ s: ServerSettingsStore) async throws {
+    private func applyUpdate(_ name: String, reviewed: PluginUpdateReview?, _ s: ServerSettingsStore) async throws {
         var refusal: String?
         do {
-            _ = try await s.perform(PluginCalls.update(name, consent: consent))
+            _ = try await s.perform(PluginCalls.update(name, reviewed: reviewed))
         } catch APIError.rejected(let message) {
             refusal = message
         }
         await refresh(s)
         await checkForUpdates(s)
-        if let refusal { error = refusal } else { reviewQueue.settle(settled) }
+        if let refusal { error = refusal } else { reviewQueue.settle(reviewed) }
     }
 
     func updateAll(_ s: ServerSettingsStore) async {
@@ -172,23 +159,20 @@ final class PluginsSettingsModel {
     /// Returns whether the plugin was uninstalled. A refusal keeps the confirmation open.
     @discardableResult
     func uninstall(_ name: String, deletePluginData: Bool, _ s: ServerSettingsStore) async -> Bool {
-        guard busyPlugin == nil else { return false }
-        busyPlugin = name
-        error = nil
-        defer { busyPlugin = nil }
-        do {
-            _ = try await s.perform(PluginCalls.uninstall(name, deletePluginData: deletePluginData))
-            uninstallTarget = nil
-            await refresh(s)
-            reviewQueue.drop(name)
-            return true
-        } catch APIError.rejected(let message) {
-            await refresh(s)
-            error = message
-        } catch {
-            self.error = error.localizedDescription
+        var uninstalled = false
+        await runAction(name) {
+            do {
+                _ = try await s.perform(PluginCalls.uninstall(name, deletePluginData: deletePluginData))
+                uninstallTarget = nil
+                await refresh(s)
+                reviewQueue.drop(name)
+                uninstalled = true
+            } catch APIError.rejected(let message) {
+                await refresh(s)
+                error = message
+            }
         }
-        return false
+        return uninstalled
     }
 
     private func runAction(_ name: String, _ action: () async throws -> Void) async {
@@ -436,9 +420,6 @@ final class PluginAddModel {
     /// `method`: the Install as choice; nil takes the first method that fits.
     func preview(_ method: PluginInstallMethod?, _ s: ServerSettingsStore) async {
         guard canPreview else { return }
-        busy = true
-        error = nil
-        defer { busy = false }
         await fetch(PluginCalls.preview(input: input, ref: ref, subpath: subpath, method: method), method: method, s)
     }
 
@@ -451,13 +432,13 @@ final class PluginAddModel {
             error = PluginBackupReview.notPreviewedMessage(entry)
             return
         }
-        busy = true
-        error = nil
-        defer { busy = false }
-        await fetch(request.call, method: request.method, s)
+        await fetch(request.call, method: nil, s)
     }
 
     private func fetch(_ call: SettingsCall, method: PluginInstallMethod?, _ s: ServerSettingsStore) async {
+        busy = true
+        error = nil
+        defer { busy = false }
         do {
             switch PluginSourcePreview(json: try await s.perform(call)["data"]) {
             case .marketplace(let listing):

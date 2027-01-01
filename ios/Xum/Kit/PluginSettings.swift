@@ -264,21 +264,9 @@ struct PluginUpdateReview: Identifiable, Equatable {
 
     /// The component references the review showed; confirming sends exactly these (#6498).
     var reviewed: [PluginComponentRef] { changes.compactMap(\.component) }
-}
 
-/// Ties an update confirmation to the exact trees the user reviewed (`AgentPluginUpdateConsentSchema`).
-struct PluginUpdateConsent: Equatable {
-    let fromSha: String
-    let toSha: String
-    let reviewed: [PluginComponentRef]
-
-    init(review: PluginUpdateReview) {
-        fromSha = review.fromSha
-        toSha = review.toSha
-        reviewed = review.reviewed
-    }
-
-    var json: JSONValue {
+    /// Ties an update confirmation to the exact trees the user reviewed (`AgentPluginUpdateConsentSchema`).
+    var consent: JSONValue {
         ["fromSha": .string(fromSha), "toSha": .string(toSha), "reviewed": .array(reviewed.map(\.json))]
     }
 }
@@ -705,8 +693,8 @@ enum PluginCalls {
     static func previewUpdate(_ name: String) -> SettingsCall { SettingsCall("agentPlugins/previewUpdate", ["name": .string(name)]) }
 
     /// The per-plugin Update: `consent` is null for an update without capability changes.
-    static func update(_ name: String, consent: PluginUpdateConsent?) -> SettingsCall {
-        SettingsCall("agentPlugins/update", ["name": .string(name), "consent": consent?.json ?? .null])
+    static func update(_ name: String, reviewed: PluginUpdateReview?) -> SettingsCall {
+        SettingsCall("agentPlugins/update", ["name": .string(name), "consent": reviewed?.consent ?? .null])
     }
 
     /// Update all sends no consent at all: it applies only updates whose review has no changes.

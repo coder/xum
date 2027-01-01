@@ -120,11 +120,11 @@ struct PluginSettingsTests {
 
     @Test func updateConsentNamesTheReviewedShasAndOnlyTheShownComponents() throws {
         let review = try #require(PluginUpdateReview(json: Self.review(changes: [Self.change, ["summary": "Removes a warning"]])["data"]))
-        #expect(PluginCalls.update("grill", consent: PluginUpdateConsent(review: review)) == SettingsCall("agentPlugins/update", [
+        #expect(PluginCalls.update("grill", reviewed: review) == SettingsCall("agentPlugins/update", [
             "name": "grill",
             "consent": ["fromSha": "aaa", "toSha": "bbb", "reviewed": [["kind": "skills", "name": "grill", "fingerprint": "fp1"]]],
         ]))
-        #expect(PluginCalls.update("grill", consent: nil) == SettingsCall("agentPlugins/update", ["name": "grill", "consent": .null]))
+        #expect(PluginCalls.update("grill", reviewed: nil) == SettingsCall("agentPlugins/update", ["name": "grill", "consent": .null]))
         #expect(PluginCalls.updateWithoutConsent("grill").body?["consent"] == nil)
         #expect(PluginCalls.confirmComponentReview(review) == SettingsCall("agentPlugins/confirmComponentReview", [
             "name": "grill", "expectedLockedSha": "aaa", "reviewed": [["kind": "skills", "name": "grill", "fingerprint": "fp1"]],
