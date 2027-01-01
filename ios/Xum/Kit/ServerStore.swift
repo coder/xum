@@ -154,9 +154,9 @@ final class ServerStore {
     private let now: () -> Date
     /// The Coder deployments servers added with "Connect with Coder" are reached through.
     let coderAccounts: CoderAccounts
-    /// What a Coder server's probes go over before the gate: redirects refused, so Coder's
-    /// sign-in redirect reaches the gate.
-    private let coderTransport: HTTPTransport
+    /// What a Coder server's probes go over before the gate, and what finds a pasted URL's Coder
+    /// deployment: redirects refused, so Coder's sign-in redirect reaches the gate.
+    let noRedirectTransport: HTTPTransport
 
     enum SaveError: Error, Equatable, LocalizedError {
         case keychain
@@ -178,7 +178,7 @@ final class ServerStore {
         // Beside a given servers file (tests), so stores never share accounts.
         let accountsFile = fileURL.map { $0.deletingPathExtension().appendingPathExtension("coder-accounts.json") }
         self.coderAccounts = coderAccounts ?? CoderAccounts(fileURL: accountsFile, secrets: secrets, transport: routeClients ? transport : APIClient.probeTransport)
-        coderTransport = routeClients ? transport : HTTPTransport(send: APIClient.live(APIClient.probeSession, followRedirects: false))
+        noRedirectTransport = routeClients ? transport : HTTPTransport(send: APIClient.live(APIClient.probeSession, followRedirects: false))
         if let d = try? Data(contentsOf: self.fileURL), let s = try? JSONDecoder().decode([ServerRecord].self, from: d) {
             servers = s
             if s.contains(where: \.decodedFromV1) { persist() }
@@ -234,19 +234,16 @@ final class ServerStore {
     /// Whether a workspace app or port answers `/version` as a Xum server, for the Connect
     /// with Coder picker. Only orders the list, so it gives up quickly.
     func answersAsXum(_ link: CoderLink, timeout: TimeInterval = 3) async -> Bool {
-        if case .xum = await ServerProbe.version(at: link.appURL, timeout: timeout, transport: coderGate(for: link).wrap(coderTransport)) {
+        if case .xum = await ServerProbe.version(at: link.appURL, timeout: timeout, transport: coderGate(for: link).wrap(noRedirectTransport)) {
             return true
         }
         return false
     }
 
-    /// Requests that must see a redirect instead of following it (Coder deployment discovery).
-    var noRedirectTransport: HTTPTransport { coderTransport }
-
     /// What requests made for a server outside its APIClient (probes, sign-in checks) go over.
     func transport(for server: ServerRecord) -> HTTPTransport {
         if server.isDemo { return demo.transport }
-        return coderGate(for: server)?.wrap(coderTransport) ?? transport
+        return coderGate(for: server)?.wrap(noRedirectTransport) ?? transport
     }
 
     /// The saved provider options of a server, by id (AppModel's server config).
@@ -480,11 +477,7 @@ final class ServerStore {
 
     /// Runs the probe sequence for one server. A server that already has a status keeps showing
     /// it while the probe runs.
-    func refresh(_ id: String) async {
-        await refresh(id, rereadCoderToken: true)
-    }
-
-    private func refresh(_ id: String, rereadCoderToken: Bool) async {
+    func refresh(_ id: String, rereadCoderToken: Bool = true) async {
         guard let rec = server(id) else { return }
         let firstCheck = status[id] == nil
         if firstCheck { status[id] = .checking }
