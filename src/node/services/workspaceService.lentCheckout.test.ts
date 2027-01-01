@@ -23,6 +23,7 @@ import {
 import type { WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
 import { createTestHistoryService } from "@/node/services/testHistoryService";
 import { WorkspaceLifecycleHooks } from "@/node/services/workspaceLifecycleHooks";
+import { WorktreeArchiveSnapshotService } from "@/node/services/worktreeArchiveSnapshotService";
 import type { WorkspaceService } from "@/node/services/workspaceService";
 import {
   createMockAIService,
@@ -33,9 +34,9 @@ import { workspaceUseLeasesFor } from "@/node/services/workspaceUseLeases";
 /**
  * A task(kind: "workspace") target with isolation "none" lives in its owner's checkout. Removing
  * the owner, or deleting its archived worktree, is refused while the target exists, archived or
- * not. An archive that would delete the checkout is refused while the target lives. Each refusal
- * names the target. Real git worktrees, a real TaskService for the sub-agent cascades, and the
- * archive hook production registers.
+ * not. Archiving the owner archives the target first, and is refused if a target still lives when
+ * it would delete the checkout. Each refusal names the target. Real git worktrees, a real
+ * TaskService for the sub-agent cascades, and the archive hook production registers.
  */
 
 const LENDER_ID = "lender";
@@ -162,20 +163,44 @@ describe("the owner of a living shared workspace", () => {
     }
   );
 
+  function isArchived(workspaceId: string): boolean {
+    const row = findWorkspaceInConfig(config, workspaceId);
+    return isWorkspaceArchived(row?.archivedAt, row?.unarchivedAt);
+  }
+
+  // The cascade archives the shared workspace first, so nothing works in the checkout any more
+  // when its owner's archive deletes it.
   test.each<WorktreeArchiveBehavior>(["delete", "snapshot"])(
-    "archiving it with the %s behavior is refused and names the shared workspace",
+    "archiving it with the %s behavior archives its shared workspace first, then deletes the checkout",
     async (behavior) => {
       await setArchiveBehavior(behavior);
+      workspaceService.setWorktreeArchiveSnapshotService(
+        new WorktreeArchiveSnapshotService(config)
+      );
       const borrowerId = await lendCheckout(LENDER_ID);
 
       const archived = await workspaceService.archive(LENDER_ID);
 
-      expect(archived.success).toBe(false);
-      expect(archived.success ? "" : archived.error).toContain(borrowerId);
-      expect(findWorkspaceInConfig(config, LENDER_ID)?.archivedAt).toBeUndefined();
-      expectCheckoutIntact(LENDER_ID);
+      expect(archived).toEqual(Ok({ kind: "archived" }));
+      expect([LENDER_ID, borrowerId].map(isArchived)).toEqual([true, true]);
+      expect(existsSync(checkouts.get(LENDER_ID) ?? "")).toBe(false);
     }
   );
+
+  test("a snapshot archive of it and its shared workspace restores both, the owner first", async () => {
+    await setArchiveBehavior("snapshot");
+    workspaceService.setWorktreeArchiveSnapshotService(new WorktreeArchiveSnapshotService(config));
+    const borrowerId = await lendCheckout(LENDER_ID);
+    expect((await workspaceService.archive(LENDER_ID)).success).toBe(true);
+
+    const early = await workspaceService.unarchive(borrowerId);
+    expect(early.success ? "" : early.error).toContain(LENDER_ID);
+
+    expect(await workspaceService.unarchive(LENDER_ID)).toEqual(Ok(undefined));
+    expect(await workspaceService.unarchive(borrowerId)).toEqual(Ok(undefined));
+    expect([LENDER_ID, borrowerId].map(isArchived)).toEqual([false, false]);
+    expectCheckoutIntact(LENDER_ID);
+  });
 
   test("archiving it with the keep behavior archives it with its shared workspace and keeps the checkout", async () => {
     await setArchiveBehavior("keep");
@@ -233,15 +258,15 @@ describe("the owner of a living shared workspace", () => {
     }
   );
 
-  test("a delete archive cascade stops at a sub-agent whose checkout is lent", async () => {
+  test("a delete archive cascade covers a sub-agent whose checkout is lent, and its shared workspace", async () => {
     await setArchiveBehavior("delete");
     const borrowerId = await lendCheckout(CHILD_ID);
 
     const archived = await workspaceService.archive(ROOT_ID);
 
-    expect(archived.success).toBe(false);
-    expect(archived.success ? "" : archived.error).toContain(borrowerId);
-    expectCheckoutIntact(CHILD_ID);
+    expect(archived).toEqual(Ok({ kind: "archived" }));
+    expect([ROOT_ID, CHILD_ID, borrowerId].map(isArchived)).toEqual([true, true, true]);
+    expect(existsSync(checkouts.get(CHILD_ID) ?? "")).toBe(false);
   });
 
   test("after a delete archive and an unarchive of its owner, an archived shared workspace stays archived instead of unarchiving into the deleted checkout", async () => {
