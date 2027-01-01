@@ -6,17 +6,13 @@ struct SpecialMessageView: View {
     @State private var open = false
     @State private var compact = false
     @Environment(\.dynamicTypeSize) private var type
-    @Environment(\.transcriptLayoutIntent) private var layoutIntent
 
     var body: some View {
         switch special {
         case .machine, .subagentReport, .subagentFailure, .peerMessage:
             if let event = ActivityEvent(message) {
                 VStack(alignment: .leading, spacing: 0) {
-                    ActivityEventRow(event: event, compact: compact || type.isAccessibilitySize, open: open) {
-                        layoutIntent?()
-                        open.toggle()
-                    }
+                    ActivityEventRow(event: event, compact: compact || type.isAccessibilitySize, open: open) { open.toggle() }
                     if open { ActivityDetails(event: event) { EmptyView() } }
                 }
                 .onGeometryChange(for: Bool.self) { $0.size.width < XumMetrics.eventCompactBelow } action: { compact = $0 }

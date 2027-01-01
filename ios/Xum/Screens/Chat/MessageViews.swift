@@ -140,7 +140,6 @@ struct ThinkingBlock: View {
     var inActivity = false
 
     @State private var expanded = false
-    @Environment(\.transcriptLayoutIntent) private var layoutIntent
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -181,10 +180,7 @@ struct ThinkingBlock: View {
     }
 
     private var header: some View {
-        Button {
-            layoutIntent?()
-            expanded.toggle()
-        } label: {
+        TranscriptToggle { expanded.toggle() } label: {
             HStack(spacing: 8) {
                 if inActivity {
                     Image(systemName: "sparkle").frame(width: XumMetrics.space20)
@@ -207,7 +203,6 @@ struct ThinkingBlock: View {
             .frame(minHeight: inActivity ? XumMetrics.touchTarget : XumMetrics.space32)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
         .accessibilityHint(expanded ? "Hides the reasoning" : "Shows the reasoning")
     }
 
@@ -331,10 +326,7 @@ struct CompactionCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Button {
-                layoutIntent?()
-                expanded.toggle()
-            } label: {
+            TranscriptToggle { expanded.toggle() } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "arrow.down.right.and.arrow.up.left").font(.system(size: 13, weight: .semibold))
                     Text(title).textStyle(.rowTitle, size: 14)
@@ -349,7 +341,6 @@ struct CompactionCard: View {
                 .frame(minHeight: 28)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
             Text("Earlier messages were summarized so the agent can keep going with a smaller context.")
                 .textStyle(.caption)
                 .foregroundStyle(XumColor.contentSecondary)

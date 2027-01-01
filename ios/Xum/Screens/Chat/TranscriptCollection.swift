@@ -119,6 +119,21 @@ extension EnvironmentValues {
     @Entry var transcriptLayoutIntent: TranscriptLayoutIntent?
 }
 
+/// A plain button that expands or collapses something in its transcript row.
+struct TranscriptToggle<Label: View>: View {
+    let action: () -> Void
+    @ViewBuilder let label: Label
+    @Environment(\.transcriptLayoutIntent) private var layoutIntent
+
+    var body: some View {
+        Button {
+            layoutIntent?()
+            action()
+        } label: { label }
+            .buttonStyle(.plain)
+    }
+}
+
 /// Reports every layout pass, so size, bounds and inset changes are corrected before the frame
 /// renders.
 final class TranscriptCollectionView: UICollectionView {

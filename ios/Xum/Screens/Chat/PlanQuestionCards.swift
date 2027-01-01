@@ -183,14 +183,10 @@ struct CardChipStyle: ButtonStyle {
 struct AnsweredQuestionsLine: View {
     let answered: AnsweredQuestions
     @State private var expanded = false
-    @Environment(\.transcriptLayoutIntent) private var layoutIntent
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Button {
-                layoutIntent?()
-                expanded.toggle()
-            } label: {
+            TranscriptToggle { expanded.toggle() } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold))
                     Text(answered.summary).textStyle(.caption)
@@ -200,7 +196,6 @@ struct AnsweredQuestionsLine: View {
                 .frame(minHeight: 32)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
             .accessibilityValue(expanded ? "Expanded" : "Collapsed")
             if expanded {
                 VStack(alignment: .leading, spacing: 12) {

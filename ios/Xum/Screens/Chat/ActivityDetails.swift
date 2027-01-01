@@ -73,13 +73,9 @@ private struct ActivityDisclosure<Content: View>: View {
     let symbol: String
     @ViewBuilder let content: () -> Content
     @State private var open = false
-    @Environment(\.transcriptLayoutIntent) private var layoutIntent
 
     var body: some View {
-        Button {
-            layoutIntent?()
-            open.toggle()
-        } label: {
+        TranscriptToggle { open.toggle() } label: {
             HStack(spacing: XumMetrics.space8) {
                 Image(systemName: symbol).frame(width: XumMetrics.space20)
                 Text(title)
@@ -91,7 +87,6 @@ private struct ActivityDisclosure<Content: View>: View {
             .frame(minHeight: XumMetrics.touchTarget)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
         .accessibilityValue(open ? "Expanded" : "Collapsed")
         if open { content() }
     }

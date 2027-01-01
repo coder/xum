@@ -35,7 +35,6 @@ struct ToolGroupCard: View {
     @State private var showAll = false
     /// The reader's toggles of folded task_await polls, by the segment id.
     @State private var pollsExpanded: [String: Bool] = [:]
-    @Environment(\.transcriptLayoutIntent) private var layoutIntent
 
     private var state: StepGroupState { StepGroupState.of(tools.map(\.state)) }
     private var revealedToolId: String? { revealedTool?.toolId }
@@ -79,11 +78,7 @@ struct ToolGroupCard: View {
     }
 
     @ViewBuilder private func card(segments: [StepSegment], hidden: Int) -> some View {
-        Button {
-            layoutIntent?()
-            userExpanded = !expanded
-        } label: { headerRow }
-            .buttonStyle(.plain)
+        TranscriptToggle { userExpanded = !expanded } label: { headerRow }
             .accessibilityLabel(headerAccessibility)
             .accessibilityValue(expanded ? "Expanded" : "Collapsed")
         if expanded { stepRows(segments, hidden: hidden).padding(.bottom, 4) }
@@ -92,17 +87,13 @@ struct ToolGroupCard: View {
     private func stepRows(_ segments: [StepSegment], hidden: Int) -> some View {
         VStack(spacing: 0) {
             if hidden > 0 {
-                Button {
-                    layoutIntent?()
-                    showAll = true
-                } label: {
+                TranscriptToggle { showAll = true } label: {
                     Text(StepWindow.earlierLabel(hidden))
                         .textStyle(.callout)
                         .foregroundStyle(XumColor.contentLink)
                         .frame(maxWidth: .infinity, minHeight: XumMetrics.touchTarget, alignment: .leading)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
             }
             ForEach(segments.suffix(segments.count - hidden)) { segment in
                 switch segment {
@@ -287,13 +278,9 @@ struct WorkBundleHeader: View {
     let bundle: WorkBundle
     let expanded: Bool
     var onToggle: () -> Void
-    @Environment(\.transcriptLayoutIntent) private var layoutIntent
 
     var body: some View {
-        Button {
-            layoutIntent?()
-            onToggle()
-        } label: {
+        TranscriptToggle(action: onToggle) {
             HStack(spacing: 8) {
                 if bundle.isActive, bundle.startedAt != nil {
                     TimelineView(.periodic(from: .now, by: 1)) { ctx in label(ctx.date) }
@@ -310,7 +297,6 @@ struct WorkBundleHeader: View {
             .contentShape(Rectangle())
             .overlay(alignment: .bottom) { Rectangle().fill(XumColor.border).frame(height: 1) }
         }
-        .buttonStyle(.plain)
         .accessibilityValue(expanded ? "Expanded" : "Collapsed")
     }
 
@@ -324,7 +310,6 @@ struct TaskAwaitPollsRow: View {
     let polls: TaskAwaitPolls
     let expanded: Bool
     var onToggle: () -> Void
-    @Environment(\.transcriptLayoutIntent) private var layoutIntent
 
     private var titleColor: Color {
         switch polls.tone {
@@ -335,10 +320,7 @@ struct TaskAwaitPollsRow: View {
     }
 
     var body: some View {
-        Button {
-            layoutIntent?()
-            onToggle()
-        } label: {
+        TranscriptToggle(action: onToggle) {
             HStack(spacing: 10) {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 11, weight: .semibold))
@@ -355,7 +337,6 @@ struct TaskAwaitPollsRow: View {
             .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
         .disabled(polls.alwaysExpanded)
         .accessibilityValue(expanded ? "Expanded" : "Collapsed")
     }
