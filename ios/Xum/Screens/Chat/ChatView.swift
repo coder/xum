@@ -170,7 +170,7 @@ struct ChatView: View {
         }
         // A checkout-affecting workspace change (name, paths, runtime, lifecycle) refreshes the
         // badge immediately, bypassing the TTLs; unrelated metadata events probe nothing.
-        .onChange(of: workspace?.statusRefreshInputs) { _, inputs in
+        .onChange(of: prStatusInputs) { _, inputs in
             guard let prBadge else { return }
             if let runtime = workspace?.runtime { prBadge.runtimeKind = runtime }
             guard let inputs else { return }
@@ -223,7 +223,7 @@ struct ChatView: View {
         .onChange(of: model.servers.currentID) { terminal = nil }
         .sheet(isPresented: toolSheetShown) {
             if let tool = selectedTool {
-                ToolDetailSheet(tool: tool, onAsk: askAbout, steps: ToolMeta.stepGroup(containing: tool.id, in: store?.structuralMessages ?? []), onNavigate: inspectTool)
+                ToolDetailSheet(tool: tool, onAsk: askAbout, steps: steps(around: tool), onNavigate: inspectTool)
                     // The step in full: the transcript came without large payloads. Again when an
                     // open step's result arrives.
                     .task(id: tool.wholeKey) { await store?.loadWhole(tool) }
@@ -306,6 +306,10 @@ struct ChatView: View {
         guard let store else { return }
         store.draft.setText(StepText.appending(reference, to: store.draft.text))
         composerFocus.focus()
+    }
+
+    private func steps(around tool: ToolCall) -> [ToolCall] {
+        ToolMeta.stepGroup(containing: tool.id, in: store?.structuralMessages ?? [])
     }
 
     private func questionCard(_ question: PendingQuestion, _ store: ChatStore, panel: Bool = false, maxHeight: CGFloat? = nil,
@@ -1802,6 +1806,9 @@ struct ChatView: View {
         #endif
         return topBarRoom
     }
+
+    /// A typed property: read inline, it makes `body` too complex for the type checker.
+    private var prStatusInputs: [JSONValue?]? { workspace?.statusRefreshInputs }
 
     private var workspacePRs: [PRBadgeEntry] {
         workspace?.isSideChat == true ? [] : prBadge?.all ?? []
