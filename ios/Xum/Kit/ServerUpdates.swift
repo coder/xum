@@ -66,10 +66,7 @@ enum UpdateStatus: Equatable, Sendable {
             guard let version = json?["info"]?["version"]?.string else { return nil }
             let blockers = (json?["blockers"]?.array ?? []).compactMap(blocker)
             return .installBlocked(version: version, blockers: blockers)
-        case "downloading":
-            let p = json?["percent"]
-            if p?.isNull == true { return .downloading(percent: nil) }
-            return .downloading(percent: p?.double)
+        case "downloading": return .downloading(percent: json?["percent"]?.double)
         case "downloaded": return json?["info"]?["version"]?.string.map { .downloaded(version: $0) }
         case "restarting": return json?["info"]?["version"]?.string.map { .restarting(version: $0) }
         case "error":

@@ -1,28 +1,18 @@
 import Foundation
 
-/// The state a steps card's header reads (docs/02 §3.2). Failed only when a tool reported a
-/// failure; a group cut short by Stop or a stream abort is Interrupted.
-enum StepGroupState: Equatable {
-    case running, done, interrupted, failed
+/// What a steps card's header shows: one state for all its steps.
+typealias StepGroupState = ToolState
 
-    static func of(_ states: [ToolState]) -> StepGroupState {
+extension ToolState {
+    /// The state a steps card's header reads (docs/02 §3.2). Failed only when a tool reported a
+    /// failure; a group cut short by Stop or a stream abort is Interrupted.
+    static func of(_ states: [ToolState]) -> ToolState {
         if states.contains(.running) { return .running }
         if states.contains(.failed) { return .failed }
         if states.contains(.interrupted) { return .interrupted }
         return .done
     }
 
-    var label: String {
-        switch self {
-        case .running: "Running"
-        case .done: "Done"
-        case .interrupted: "Interrupted"
-        case .failed: "Failed"
-        }
-    }
-}
-
-extension ToolState {
     var label: String {
         switch self {
         case .running: "Running"
