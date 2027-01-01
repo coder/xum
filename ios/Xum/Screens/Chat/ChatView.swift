@@ -373,35 +373,32 @@ struct ChatView: View {
         /// nil when it is not loaded.
         func find() async -> TimelineAnchorLoadResult? {
             while true {
-                if isCancelled() { return .cancelled }
+                if isCancelled() { return .stopped(.cancelled) }
                 if let message = findMessage() { return .found(message) }
                 guard anchor.toolCallId != nil, let turn = messages().first(where: { $0.id == anchor.messageId }), turn.earlier != nil else { return nil }
-                guard await loadEarlier(turn.id) else { return isCancelled() ? .cancelled : .error }
+                guard await loadEarlier(turn.id) else { return .stopped(isCancelled() ? .cancelled : .error) }
             }
         }
 
         if let result = await find() { return result }
 
         for _ in 0..<maxPages {
-            if isCancelled() { return .cancelled }
-            guard hasOlder() else { return .notFound }
+            if isCancelled() { return .stopped(.cancelled) }
+            guard hasOlder() else { return .stopped(.notFound) }
             let previousFirst = messages().first?.id
             await loadOlder()
             if let result = await find() { return result }
             if messages().first?.id == previousFirst {
-                return hasOlder() ? .error : .notFound
+                return .stopped(hasOlder() ? .error : .notFound)
             }
         }
 
-        return hasOlder() ? .notLoaded : .notFound
+        return .stopped(hasOlder() ? .notLoaded : .notFound)
     }
 
     enum TimelineAnchorLoadResult {
         case found(ChatMessage)
-        case cancelled
-        case notLoaded
-        case notFound
-        case error
+        case stopped(TimelineRevealOutcome)
     }
 
     /// Loads up to 10 older history pages (matching `DEFAULT_MAX_REVEAL_HISTORY_PAGES`) until the
@@ -436,14 +433,8 @@ struct ChatView: View {
             let target = activityExpansion.reveal(messageId: message.id, in: items)
             transcript.revealRow(target?.row ?? message.id, toolCallId: anchor.toolCallId ?? target.map { "event." + $0.event })
             return .revealed
-        case .cancelled:
-            return .cancelled
-        case .notLoaded:
-            return .notLoaded
-        case .notFound:
-            return .notFound
-        case .error:
-            return .error
+        case .stopped(let outcome):
+            return outcome
         }
     }
 
