@@ -170,7 +170,7 @@ struct ChatView: View {
         }
         // A checkout-affecting workspace change (name, paths, runtime, lifecycle) refreshes the
         // badge immediately, bypassing the TTLs; unrelated metadata events probe nothing.
-        .onChange(of: prStatusInputs) { _, inputs in
+        .onChange(of: workspace?.statusRefreshInputs) { _, inputs in
             guard let prBadge else { return }
             if let runtime = workspace?.runtime { prBadge.runtimeKind = runtime }
             guard let inputs else { return }
@@ -223,7 +223,7 @@ struct ChatView: View {
         .onChange(of: model.servers.currentID) { terminal = nil }
         .sheet(isPresented: toolSheetShown) {
             if let tool = selectedTool {
-                ToolDetailSheet(tool: tool, onAsk: askAbout, steps: steps(around: tool), onNavigate: inspectTool)
+                ToolDetailSheet(tool: tool, onAsk: askAbout, steps: ToolMeta.stepGroup(containing: tool.id, in: store?.structuralMessages ?? []), onNavigate: inspectTool)
                     // The step in full: the transcript came without large payloads. Again when an
                     // open step's result arrives.
                     .task(id: tool.wholeKey) { await store?.loadWhole(tool) }
@@ -306,10 +306,6 @@ struct ChatView: View {
         guard let store else { return }
         store.draft.setText(StepText.appending(reference, to: store.draft.text))
         composerFocus.focus()
-    }
-
-    private func steps(around tool: ToolCall) -> [ToolCall] {
-        ToolMeta.stepGroup(containing: tool.id, in: store?.structuralMessages ?? [])
     }
 
     private func questionCard(_ question: PendingQuestion, _ store: ChatStore, panel: Bool = false, maxHeight: CGFloat? = nil,
@@ -632,14 +628,10 @@ struct ChatView: View {
     private func chat(_ store: ChatStore) -> some View {
         VStack(spacing: 0) {
             if let error = store.lastError {
-                errorBanner(error)
-                    .onTapGesture { store.dismissError() }
-                    .accessibilityHint("Dismisses the error")
+                errorBanner(error) { store.dismissError() }
             }
             if let failure = model.serverSettings.chatSaveFailure(in: workspaceId) {
-                errorBanner(failure.text)
-                    .onTapGesture { model.serverSettings.dismissChatSaveFailure(failure.id) }
-                    .accessibilityHint("Dismisses the error")
+                errorBanner(failure.text) { model.serverSettings.dismissChatSaveFailure(failure.id) }
                     .task(id: failure.id) {
                         try? await Task.sleep(for: .seconds(max(0, failure.expiresAt.timeIntervalSinceNow)))
                         model.serverSettings.dismissChatSaveFailure(failure.id)
@@ -1369,7 +1361,7 @@ struct ChatView: View {
         .onChange(of: presentDocks(store)) { expandedDocksHeight = nil }
         .readableBottomColumn()
         .padding(.top, 4)
-        .padding(.bottom, composerBottomPadding)
+        .padding(.bottom, ComposerBottomPadding.value(keyboardUp: keyboardUp, homeIndicatorInset: homeIndicatorInset))
         .strayTapShield(bottomInset: homeIndicatorInset)
         .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.chatSpace)).minY } action: { bottomStackTop = $0 }
         .animation(.easeOut(duration: 0.25), value: keyboardUp)
@@ -1391,10 +1383,6 @@ struct ChatView: View {
             }
             withAnimation { openActivity = kind }
         })
-    }
-
-    private var composerBottomPadding: CGFloat {
-        ComposerBottomPadding.value(keyboardUp: keyboardUp, homeIndicatorInset: homeIndicatorInset)
     }
 
     @ViewBuilder private func dockView(_ dock: ChatDock, store: ChatStore, hidden: Int) -> some View {
@@ -1441,13 +1429,15 @@ struct ChatView: View {
         }
     }
 
-    private func errorBanner(_ text: String) -> some View {
+    private func errorBanner(_ text: String, dismiss: @escaping () -> Void) -> some View {
         ErrorAlertBox(message: text)
             .lineLimit(8)
             .accessibilityElement(children: .combine)
             .contentShape(Rectangle())
             .padding(.horizontal, 16)
             .padding(.top, 8)
+            .onTapGesture(perform: dismiss)
+            .accessibilityHint("Dismisses the error")
     }
 
     private func banner(_ text: String, style: ToastView.Style, icon: String) -> some View {
@@ -1828,8 +1818,6 @@ struct ChatView: View {
         #endif
         return topBarRoom
     }
-
-    private var prStatusInputs: [JSONValue?]? { workspace?.statusRefreshInputs }
 
     private var workspacePRs: [PRBadgeEntry] {
         workspace?.isSideChat == true ? [] : prBadge?.all ?? []
