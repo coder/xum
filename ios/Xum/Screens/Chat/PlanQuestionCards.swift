@@ -440,8 +440,7 @@ struct QuestionCard: View {
             .padding(.horizontal, 14)
             .padding(.vertical, Self.ownAnswerPadding)
             .frame(minHeight: 52)
-            .background(XumColor.surfacePrimary, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(XumColor.borderControl))
+            .card(radius: 14, fill: XumColor.surfacePrimary, stroke: XumColor.borderControl)
             .id(Self.otherFieldID)
     }
 
@@ -509,9 +508,7 @@ struct QuestionOptionLabel: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .frame(minHeight: 52)
-        .background(selected ? XumColor.surfaceTertiary : .clear, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
-            .strokeBorder(selected ? XumColor.contentSecondary : XumColor.borderSecondary))
+        .card(radius: 14, fill: selected ? XumColor.surfaceTertiary : .clear, stroke: selected ? XumColor.contentSecondary : XumColor.borderSecondary)
         .contentShape(Rectangle())
     }
 }
@@ -541,8 +538,7 @@ struct SandboxApprovalCard: View {
                     .padding(10)
             }
             .frame(maxHeight: 120)
-            .background(XumColor.surfacePrimary, in: RoundedRectangle(cornerRadius: XumMetrics.codeRadius, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: XumMetrics.codeRadius, style: .continuous).strokeBorder(XumColor.border))
+            .card(radius: XumMetrics.codeRadius, fill: XumColor.surfacePrimary)
             Text("Runs once outside the sandbox, with full access to your files, keys and network.")
                 .textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
                 .fixedSize(horizontal: false, vertical: true)

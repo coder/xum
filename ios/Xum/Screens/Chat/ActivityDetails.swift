@@ -20,8 +20,7 @@ struct WakePromptBox: View {
         }
         .frame(maxHeight: XumMetrics.eventContentLimit)
         .fixedSize(horizontal: false, vertical: true)
-        .background(XumColor.surfaceSecondary.opacity(0.5), in: RoundedRectangle(cornerRadius: XumMetrics.tileRadius))
-        .overlay(RoundedRectangle(cornerRadius: XumMetrics.tileRadius).strokeBorder(XumColor.border))
+        .card(radius: XumMetrics.tileRadius, fill: XumColor.surfaceSecondary.opacity(0.5))
     }
 }
 

@@ -4,7 +4,6 @@ import SwiftUI
 
 /// A rounded row above the composer (docs/05 §4: radius 18, padding 10 by 14).
 struct DockFrame<Content: View>: View {
-    var tint: Color?
     @ViewBuilder var content: Content
 
     var body: some View {
@@ -12,8 +11,7 @@ struct DockFrame<Content: View>: View {
             .padding(.vertical, 10)
             .padding(.horizontal, 14)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(tint.map { $0.opacity(0.08) } ?? XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(tint.map { $0.opacity(0.34) } ?? XumColor.border))
+            .card(radius: 18)
     }
 }
 

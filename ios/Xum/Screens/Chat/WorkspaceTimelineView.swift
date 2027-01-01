@@ -400,8 +400,7 @@ private struct TimelineEventRow: View {
                                     .foregroundStyle(agentTint)
                                     .padding(.horizontal, 5)
                                     .padding(.vertical, 2)
-                                    .background(agentTint.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
-                                    .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(agentTint.opacity(0.3)))
+                                    .card(radius: 4, fill: agentTint.opacity(0.12), stroke: agentTint.opacity(0.3))
                                     .fixedSize()
                             }
                             if let detail {
@@ -430,8 +429,7 @@ private struct TimelineEventRow: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
-            .background(rowBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(rowBorder))
+            .card(radius: 14, fill: rowBackground, stroke: rowBorder)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -531,8 +529,7 @@ private struct TimelineCollapsedRunView: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
-                .background(XumColor.surfaceSecondary.opacity(0.6), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(XumColor.border))
+                .card(radius: 14, fill: XumColor.surfaceSecondary.opacity(0.6))
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -665,8 +662,7 @@ private struct TimelinePreviewCard: View {
             }
         }
         .padding(12)
-        .background(XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(XumColor.border))
+        .card(radius: 16)
         .task(id: anchor) {
             guard let anchor, anchor.hasTranscriptTarget else {
                 previewState = .unavailable

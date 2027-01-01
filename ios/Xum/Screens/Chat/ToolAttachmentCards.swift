@@ -91,8 +91,7 @@ struct ToolAttachmentCards: View {
                     .padding(12)
                 }
                 .frame(maxHeight: 320)
-                .background(XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: XumMetrics.codeRadius, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: XumMetrics.codeRadius, style: .continuous).strokeBorder(XumColor.border))
+                .card(radius: XumMetrics.codeRadius)
                 .scrollBounceBehavior(.basedOnSize)
             }
             HStack(spacing: 8) {
@@ -111,8 +110,7 @@ struct ToolAttachmentCards: View {
             }
         }
         .padding(12)
-        .background(XumColor.surfacePrimary, in: RoundedRectangle(cornerRadius: XumMetrics.codeRadius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: XumMetrics.codeRadius, style: .continuous).strokeBorder(XumColor.border))
+        .card(radius: XumMetrics.codeRadius, fill: XumColor.surfacePrimary)
     }
 }
 

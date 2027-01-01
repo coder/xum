@@ -56,8 +56,7 @@ struct MermaidBlock: View {
             }
             .padding(.bottom, shown == nil ? 0 : XumMetrics.space12)
         }
-        .background(RoundedRectangle(cornerRadius: XumMetrics.codeRadius, style: .continuous).fill(XumColor.surfacePrimary))
-        .overlay(RoundedRectangle(cornerRadius: XumMetrics.codeRadius, style: .continuous).strokeBorder(XumColor.border))
+        .card(radius: XumMetrics.codeRadius, fill: XumColor.surfacePrimary)
         .opacity(shown == nil ? 0 : 1)
         .allowsHitTesting(shown != nil)
     }

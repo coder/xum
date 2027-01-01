@@ -90,8 +90,7 @@ struct DetailsBlock: View {
             }
         }
         .padding(.horizontal, 12)
-        .background(RoundedRectangle(cornerRadius: XumMetrics.codeRadius, style: .continuous).fill(XumColor.surfacePrimary))
-        .overlay(RoundedRectangle(cornerRadius: XumMetrics.codeRadius, style: .continuous).strokeBorder(XumColor.border))
+        .card(radius: XumMetrics.codeRadius, fill: XumColor.surfacePrimary)
     }
 }
 
@@ -115,8 +114,7 @@ struct CodeBlock: View {
             .padding(.trailing, 40)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: XumMetrics.codeRadius, style: .continuous).fill(XumColor.surfacePrimary))
-        .overlay(RoundedRectangle(cornerRadius: XumMetrics.codeRadius, style: .continuous).strokeBorder(XumColor.border))
+        .card(radius: XumMetrics.codeRadius, fill: XumColor.surfacePrimary)
         .overlay(alignment: .topTrailing) { CopyCodeButton(code: code) }
     }
 }

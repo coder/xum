@@ -291,8 +291,7 @@ struct StepCodeView: View {
             .frame(minWidth: wrapsLines ? nil : viewport, alignment: .leading)
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { viewport = $0 }
-        .background(XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: XumMetrics.cardRadius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: XumMetrics.cardRadius, style: .continuous).strokeBorder(XumColor.border))
+        .card()
         .clipShape(RoundedRectangle(cornerRadius: XumMetrics.cardRadius, style: .continuous))
     }
 
