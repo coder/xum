@@ -75,31 +75,23 @@ struct ActivityLine: View {
         case .todo:
             TodoChipLabel(todos: state.todos, isPresented: open == kind)
         case .subAgents:
-            HStack(spacing: 5) {
-                Image(systemName: state.tray.namesWorkflows ? "point.3.connected.trianglepath.dotted" : "person.2")
-                    .font(.system(size: 12, weight: .semibold))
-                Text("\(state.tray.count)").monospacedDigit()
-                if state.tray.isLive { LiveDot() }
-            }
-            .composerChip(isPresented: open == kind, floating: true)
+            iconChip(kind, state.tray.namesWorkflows ? "point.3.connected.trianglepath.dotted" : "person.2", count: state.tray.count, live: state.tray.isLive)
         case .bashes:
-            HStack(spacing: 5) {
-                Image(systemName: "terminal").font(.system(size: 12, weight: .semibold))
-                Text("\(state.bashes.count)").monospacedDigit()
-                if state.bashes.contains(where: \.isRunning) { LiveDot() }
-            }
-            .composerChip(isPresented: open == kind, floating: true)
+            iconChip(kind, "terminal", count: state.bashes.count, live: state.bashes.contains(where: \.isRunning))
         case .watchers:
-            HStack(spacing: 5) {
-                Image(systemName: "eye").font(.system(size: 12, weight: .semibold))
-                Text("\(state.watchers.count)").monospacedDigit()
-            }
-            .composerChip(isPresented: open == kind, floating: true)
+            iconChip(kind, "eye", count: state.watchers.count)
         case .instructions:
-            Image(systemName: "book")
-                .font(.system(size: 12, weight: .semibold))
-                .composerChip(isPresented: open == kind, floating: true)
+            iconChip(kind, "book")
         }
+    }
+
+    private func iconChip(_ kind: ActivityChipKind, _ icon: String, count: Int? = nil, live: Bool = false) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: icon).font(.system(size: 12, weight: .semibold))
+            if let count { Text("\(count)").monospacedDigit() }
+            if live { LiveDot() }
+        }
+        .composerChip(isPresented: open == kind, floating: true)
     }
 
     private func more(_ hidden: [ActivityChipKind]) -> some View {
@@ -560,18 +552,14 @@ private struct InstructionsEditor: View {
         // while it loads, as on the web); a failed read falls back to the last one.
         .task {
             await lineStore.loadInstructions()
-            seed()
+            guard !seeded, let current = lineStore.editorInstructions else { return }
+            draft = current
+            seeded = true
         }
         .onChange(of: draft) {
             // Seeding sets the draft to the editor's value, which needs no write.
             guard seeded, draft != lineStore.editorInstructions else { return }
             Task { await lineStore.queueInstructions(draft) }
         }
-    }
-
-    private func seed() {
-        guard !seeded, let current = lineStore.editorInstructions else { return }
-        draft = current
-        seeded = true
     }
 }

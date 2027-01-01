@@ -100,7 +100,7 @@ struct ArtifactMenu: View {
     @Binding var fullScreen: Bool
     let onUnpinned: () -> Void
     @State private var shelfError: String?
-    @State private var shareItem: ShareItem?
+    @State private var shareItem: SharedFile?
     @State private var preparingShare = false
     @State private var shareError: String?
 
@@ -140,35 +140,21 @@ struct ArtifactMenu: View {
         .task(id: preparingShare) {
             guard preparingShare else { return }
             do {
-                shareItem = ShareItem(url: try await store.shareFile(for: entry))
+                shareItem = SharedFile(url: try await store.shareFile(for: entry))
             } catch {
                 if !Task.isCancelled, !APIClient.isCancellation(error) { shareError = error.localizedDescription }
             }
             if !Task.isCancelled { preparingShare = false }
         }
         .sheet(item: $shareItem) { item in ShareSheet(url: item.url) }
-        .alert("Could not share file", isPresented: Binding(get: { shareError != nil }, set: { if !$0 { shareError = nil } })) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(shareError ?? "")
-        }
-        .alert("Could not update the shelf", isPresented: Binding(get: { shelfError != nil }, set: { if !$0 { shelfError = nil } })) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(shelfError ?? "")
-        }
+        .errorAlert("Could not share file", $shareError)
+        .errorAlert("Could not update the shelf", $shelfError)
     }
 
     private func shelfAction(_ action: @escaping () async throws -> Void) {
         Task {
             do { try await action() } catch { shelfError = error.localizedDescription }
         }
-    }
-
-    /// The artifact file a Share tap presents.
-    struct ShareItem: Identifiable {
-        let url: URL
-        var id: String { url.absoluteString }
     }
 }
 
@@ -434,7 +420,7 @@ struct SandboxedWebView: UIViewRepresentable {
     var bridge: ArtifactBridge.Host?
     /// The artifact preview's holder: re-adopts the same WKWebView instead of loading a fresh
     /// page, so the inline preview and the full-screen cover keep one page running.
-    var box: ArtifactWebViewBox?
+    let box: ArtifactWebViewBox
 
     private static let blockNetwork = #"[{"trigger":{"url-filter":"^https?://"},"action":{"type":"block"}},{"trigger":{"url-filter":"^wss?://"},"action":{"type":"block"}}]"#
 
@@ -451,8 +437,7 @@ struct SandboxedWebView: UIViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeUIView(context: Context) -> WKWebView {
-        let view = box?.acquire { Self.load(html, delegate: context.coordinator, bridge: bridge) }
-            ?? Self.load(html, delegate: context.coordinator, bridge: bridge)
+        let view = box.acquire { Self.load(html, delegate: context.coordinator, bridge: bridge) }
         view.navigationDelegate = context.coordinator
         return view
     }

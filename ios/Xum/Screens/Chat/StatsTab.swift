@@ -4,7 +4,7 @@ struct StatsTab: View {
     let store: WorkspaceInfoStore
     let chat: ChatStore?
     let workspace: Workspace?
-    let onCompact: (() -> Void)?
+    let onCompact: () -> Void
     let composerModel: String?
     let onOpenSideChat: ((Workspace) -> Void)?
     /// Opens the branch picker (the web BranchSelector's surface in Workspace Info).
@@ -92,11 +92,7 @@ struct StatsTab: View {
             StatsPanels(store: store)
         }
         .task { await store.followTiming() }
-        .alert("Could not close side chat", isPresented: Binding(get: { closeSideChatError != nil }, set: { if !$0 { closeSideChatError = nil } })) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(closeSideChatError ?? "")
-        }
+        .errorAlert("Could not close side chat", $closeSideChatError)
         .task(id: breakdownModel) { if let breakdownModel { await store.loadContextBreakdown(model: breakdownModel) } }
         // A finished turn changes the totals and what fills the context.
         .onChange(of: chat?.isStreaming) { _, streaming in
@@ -190,11 +186,9 @@ struct StatsTab: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 8)
-            if let onCompact {
-                Button("Compact", action: onCompact)
-                    .buttonStyle(CardChipStyle(kind: .secondary))
-                    .disabled(chat?.isStreaming == true)
-            }
+            Button("Compact", action: onCompact)
+                .buttonStyle(CardChipStyle(kind: .secondary))
+                .disabled(chat?.isStreaming == true)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)

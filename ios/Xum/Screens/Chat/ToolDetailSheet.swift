@@ -9,21 +9,16 @@ struct ToolDetailSheet: View {
     var onAsk: (String) -> Void = { _ in }
     /// The steps of the card `tool` is in, for "Step n of m" and previous / next.
     var steps: [ToolCall] = []
-    /// Previous / next move the selection here; without it the detail moves on its own.
-    var onNavigate: ((ToolCall) -> Void)?
+    /// Previous / next move the selection here.
+    var onNavigate: (ToolCall) -> Void = { _ in }
 
     @Environment(\.dismiss) private var dismiss
-    @State private var localId: String?
     @State private var pickedTab: StepTab?
     @State private var copied = false
 
     private var list: [ToolCall] { steps.contains(where: { $0.id == tool.id }) ? steps : [tool] }
-    private var current: ToolCall {
-        if onNavigate == nil, let localId, let t = list.first(where: { $0.id == localId }) { return t }
-        return tool
-    }
-    private var index: Int { list.firstIndex { $0.id == current.id } ?? 0 }
-    private var tabs: [StepTab] { StepTab.tabs(for: current.name) }
+    private var index: Int { list.firstIndex { $0.id == tool.id } ?? 0 }
+    private var tabs: [StepTab] { StepTab.tabs(for: tool.name) }
     private var tab: StepTab {
         let preferred = pickedTab ?? .output
         return tabs.contains(preferred) ? preferred : tabs[0]
@@ -68,7 +63,7 @@ struct ToolDetailSheet: View {
         let i = index + delta
         guard list.indices.contains(i) else { return }
         pickedTab = nil
-        if let onNavigate { onNavigate(list[i]) } else { localId = list[i].id }
+        onNavigate(list[i])
     }
 
     private var header: some View {
@@ -104,26 +99,26 @@ struct ToolDetailSheet: View {
     private var summary: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Image(systemName: ToolMeta.icon(current.name))
+                Image(systemName: ToolMeta.icon(tool.name))
                     .font(.system(size: 14))
                     .foregroundStyle(XumColor.contentSecondary)
-                if let headline = ToolHeadline.of(current) {
+                if let headline = ToolHeadline.of(tool) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(headline.title).textStyle(.rowTitle, size: 16).foregroundStyle(XumColor.contentPrimary).lineLimit(1)
                         if let detail = headline.detail { target(detail).textStyle(.code, size: 13).lineLimit(1) }
                     }
-                } else if current.name == "bash",
-                          case .intentCommand(let intent, _) = BashCollapsedSummary.of(current, mode: .intentCommand) {
+                } else if tool.name == "bash",
+                          case .intentCommand(let intent, _) = BashCollapsedSummary.of(tool, mode: .intentCommand) {
                     Text(intent).textStyle(.rowTitle, size: 16).foregroundStyle(XumColor.contentPrimary).lineLimit(2)
                 } else {
-                    target(ToolMeta.summary(current)).textStyle(.code, size: 16).lineLimit(2)
+                    target(ToolMeta.summary(tool)).textStyle(.code, size: 16).lineLimit(2)
                 }
             }
             HStack(spacing: 4) {
-                if let code = StepText.exitCode(current) {
+                if let code = StepText.exitCode(tool) {
                     Text("exit \(code)").foregroundStyle(code == 0 ? XumColor.success : XumColor.destructive)
-                } else if current.state != .done {
-                    Text(current.state.label).foregroundStyle(stateColor)
+                } else if tool.state != .done {
+                    Text(tool.state.label).foregroundStyle(stateColor)
                 }
                 if !metaTail.isEmpty {
                     Text((hasLead ? "· " : "") + metaTail).foregroundStyle(XumColor.contentSecondary)
@@ -142,10 +137,10 @@ struct ToolDetailSheet: View {
             .textSelection(.enabled)
     }
 
-    private var hasLead: Bool { StepText.exitCode(current) != nil || current.state != .done }
+    private var hasLead: Bool { StepText.exitCode(tool) != nil || tool.state != .done }
 
     private var stateColor: Color {
-        switch current.state {
+        switch tool.state {
         case .running: XumColor.contentLink
         case .failed: XumColor.destructive
         case .interrupted: XumColor.warning
@@ -155,26 +150,26 @@ struct ToolDetailSheet: View {
 
     private var metaTail: String {
         var parts: [String] = []
-        if let d = current.duration { parts.append(ChatFormat.duration(d)) }
-        if let s = current.startedAt { parts.append(ChatFormat.time.string(from: s)) }
+        if let d = tool.duration { parts.append(ChatFormat.duration(d)) }
+        if let s = tool.startedAt { parts.append(ChatFormat.time.string(from: s)) }
         return parts.joined(separator: " · ")
     }
 
-    private var diff: [StepDiffLine] { ToolMeta.diffLines(current) }
+    private var diff: [StepDiffLine] { ToolMeta.diffLines(tool) }
 
     private var outputText: String {
-        let out = StepText.output(current.output)
-        return out.isEmpty && current.state == .running ? current.liveOutput : out
+        let out = StepText.output(tool.output)
+        return out.isEmpty && tool.state == .running ? tool.liveOutput : out
     }
 
     private var fileLines: [StepFileLine] {
-        if StepKind.of(current.name) == .read { return StepFileLine.parse(StepText.output(current.output), numbered: true) }
-        let text = ToolMeta.editTexts(current)?.new ?? ""
+        if StepKind.of(tool.name) == .read { return StepFileLine.parse(StepText.output(tool.output), numbered: true) }
+        let text = ToolMeta.editTexts(tool)?.new ?? ""
         return StepFileLine.parse(text, numbered: false)
     }
 
     private var resultText: String {
-        guard let output = current.output, !output.isNull else { return "" }
+        guard let output = tool.output, !output.isNull else { return "" }
         let text = StepText.output(output)
         return text.isEmpty ? output.prettyString : text
     }
@@ -182,25 +177,25 @@ struct ToolDetailSheet: View {
     @ViewBuilder private var content: some View {
         switch tab {
         case .output:
-            if outputText.isEmpty { emptyText(current.state == .running ? "No output yet." : "No output.") } else {
+            if outputText.isEmpty { emptyText(tool.state == .running ? "No output yet." : "No output.") } else {
                 wrappedText(outputText)
             }
         case .command:
-            wrappedText(StepText.command(current))
+            wrappedText(StepText.command(tool))
         case .diff:
             if diff.isEmpty { emptyText("No file changes in this call.") } else {
-                StepCodeView(lines: diff.map(StepCodeView.Line.init), path: path)
+                StepCodeView(lines: diff.map { .init(text: $0.text, number: $0.kind == .del ? $0.oldNumber : $0.newNumber, kind: $0.kind) }, path: path)
             }
         case .file:
             if fileLines.isEmpty { emptyText("This call has no file content.") } else {
                 StepCodeView(lines: fileLines.map { .init(text: $0.text, number: $0.number) }, path: path)
             }
         case .result:
-            if resultText.isEmpty { emptyText(current.state == .running ? "No result yet." : "No result.") } else {
+            if resultText.isEmpty { emptyText(tool.state == .running ? "No result yet." : "No result.") } else {
                 wrappedText(resultText)
             }
         case .call:
-            wrappedText(current.input.prettyString)
+            wrappedText(tool.input.prettyString)
         }
     }
 
@@ -208,7 +203,7 @@ struct ToolDetailSheet: View {
         StepCodeView(lines: StepFileLine.parse(text, numbered: false).map { .init(text: $0.text) }, wrapsLines: true)
     }
 
-    private var path: String? { current.input["path"]?.string ?? current.input["file_path"]?.string }
+    private var path: String? { tool.input["path"]?.string ?? tool.input["file_path"]?.string }
 
     private func emptyText(_ s: String) -> some View {
         Text(s)
@@ -222,11 +217,11 @@ struct ToolDetailSheet: View {
     private var copyText: String {
         switch tab {
         case .output: outputText
-        case .command: StepText.command(current)
+        case .command: StepText.command(tool)
         case .diff: StepDiff.text(diff)
         case .file: fileLines.map(\.text).joined(separator: "\n")
         case .result: resultText
-        case .call: current.input.prettyString
+        case .call: tool.input.prettyString
         }
     }
 
@@ -240,7 +235,7 @@ struct ToolDetailSheet: View {
             }
             .secondaryActionStyle(controlSize: .large)
             Button {
-                onAsk(StepText.askReference(current))
+                onAsk(StepText.askReference(tool))
                 dismiss()
             } label: {
                 ActionLabel(title: "Ask About This")
@@ -256,16 +251,6 @@ struct StepCodeView: View {
         var text: String
         var number: Int?
         var kind: StepDiffLine.Kind?
-
-        init(text: String, number: Int? = nil, kind: StepDiffLine.Kind? = nil) {
-            self.text = text
-            self.number = number
-            self.kind = kind
-        }
-
-        init(_ d: StepDiffLine) {
-            self.init(text: d.text, number: d.kind == .del ? d.oldNumber : d.newNumber, kind: d.kind)
-        }
     }
 
     let lines: [Line]
@@ -291,8 +276,7 @@ struct StepCodeView: View {
             .frame(minWidth: wrapsLines ? nil : viewport, alignment: .leading)
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { viewport = $0 }
-        .background(XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: XumMetrics.cardRadius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: XumMetrics.cardRadius, style: .continuous).strokeBorder(XumColor.border))
+        .card()
         .clipShape(RoundedRectangle(cornerRadius: XumMetrics.cardRadius, style: .continuous))
     }
 
@@ -363,10 +347,7 @@ enum Diff {
         if b.last?.isEmpty == true { b.removeLast() }
         if a.isEmpty, b.isEmpty { return [] }
         if a.count * b.count > 250_000 {
-            var out: [DiffLine] = []
-            for l in a { out.append(DiffLine(kind: .del, text: l)) }
-            for l in b { out.append(DiffLine(kind: .add, text: l)) }
-            return out
+            return a.map { DiffLine(kind: .del, text: $0) } + b.map { DiffLine(kind: .add, text: $0) }
         }
         let n = a.count, m = b.count
         var table = [[Int]](repeating: [Int](repeating: 0, count: m + 1), count: n + 1)
@@ -390,14 +371,6 @@ enum Diff {
                 j += 1
             }
         }
-        while i < n {
-            out.append(DiffLine(kind: .del, text: a[i]))
-            i += 1
-        }
-        while j < m {
-            out.append(DiffLine(kind: .add, text: b[j]))
-            j += 1
-        }
-        return out
+        return out + a[i...].map { DiffLine(kind: .del, text: $0) } + b[j...].map { DiffLine(kind: .add, text: $0) }
     }
 }

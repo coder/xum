@@ -9,11 +9,11 @@ struct PlanCard: View {
     /// The plan file's current text (`workspace.getPlanContent`), for the latest plan only:
     /// current calls keep the plan in that file, not in their input or result.
     var fileContent: String?
-    var onImplement: () -> Void = {}
-    /// Focuses the composer to ask for changes; the agent stays Plan. Hidden when nil.
-    var onRevise: (() -> Void)?
-    /// The web's Start Here (`workspace.replaceChatHistory`); hidden from the menu when nil.
-    var onStartHere: (() async throws -> Void)?
+    let onImplement: () -> Void
+    /// Focuses the composer to ask for changes; the agent stays Plan.
+    let onRevise: () -> Void
+    /// The web's Start Here (`workspace.replaceChatHistory`).
+    let onStartHere: () async throws -> Void
     /// A turn is running or the transcript is not caught up (the web's useStartHereGate).
     var startHereDisabled = false
 
@@ -77,7 +77,7 @@ struct PlanCard: View {
                 // Implement only a plan the user can read.
                 if canImplement, !markdown.isEmpty {
                     Button("Implement", action: onImplement).buttonStyle(CardChipStyle(kind: .primary))
-                    if let onRevise { Button("Revise", action: onRevise).buttonStyle(CardChipStyle(kind: .secondary)) }
+                    Button("Revise", action: onRevise).buttonStyle(CardChipStyle(kind: .secondary))
                 }
                 Spacer(minLength: 0)
                 moreMenu
@@ -95,9 +95,7 @@ struct PlanCard: View {
         } message: {
             Text("This will start a new context from this message and preserve earlier chat history.")
         }
-        .alert("Something went wrong", isPresented: Binding(get: { startHereError != nil }, set: { if !$0 { startHereError = nil } })) {
-            Button("OK", role: .cancel) {}
-        } message: { Text(startHereError ?? "") }
+        .errorAlert("Something went wrong", $startHereError)
     }
 
     /// ProposePlanToolCall's Copy, Copy file path and Start Here, with the same inputs.
@@ -108,10 +106,8 @@ struct PlanCard: View {
             if let planPath {
                 Button { UIPasteboard.general.string = planPath } label: { Label("Copy File Path", systemImage: "link") }
             }
-            if onStartHere != nil {
-                Button { confirmingStartHere = true } label: { Label("Start Here", systemImage: "text.line.first.and.arrowtriangle.forward") }
-                    .disabled(startHereDisabled)
-            }
+            Button { confirmingStartHere = true } label: { Label("Start Here", systemImage: "text.line.first.and.arrowtriangle.forward") }
+                .disabled(startHereDisabled)
         } label: {
             Image(systemName: "ellipsis")
                 .font(.system(size: 14, weight: .semibold))
@@ -125,7 +121,6 @@ struct PlanCard: View {
     }
 
     private func startHere() {
-        guard let onStartHere else { return }
         Task {
             do { try await onStartHere() } catch { startHereError = error.localizedDescription }
         }
@@ -188,14 +183,10 @@ struct CardChipStyle: ButtonStyle {
 struct AnsweredQuestionsLine: View {
     let answered: AnsweredQuestions
     @State private var expanded = false
-    @Environment(\.transcriptLayoutIntent) private var layoutIntent
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Button {
-                layoutIntent?()
-                expanded.toggle()
-            } label: {
+            TranscriptToggle { expanded.toggle() } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold))
                     Text(answered.summary).textStyle(.caption)
@@ -205,7 +196,6 @@ struct AnsweredQuestionsLine: View {
                 .frame(minHeight: 32)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
             .accessibilityValue(expanded ? "Expanded" : "Collapsed")
             if expanded {
                 VStack(alignment: .leading, spacing: 12) {
@@ -337,26 +327,29 @@ struct QuestionCard: View {
         }
     }
 
-    private var header: some View {
-        HStack(spacing: 8) {
-            topicChip(q.header)
-            Spacer(minLength: 8)
-            Text("\(index + 1) of \(question.questions.count)")
-                .textStyle(.meta)
-                .monospacedDigit()
-                .foregroundStyle(XumColor.contentSecondary)
-            Image(systemName: "chevron.down")
-                .textStyle(.meta)
-                .foregroundStyle(XumColor.contentSecondary)
+    private var headerButton: some View {
+        Button(action: onToggle) {
+            HStack(spacing: 8) {
+                topicChip(q.header)
+                Spacer(minLength: 8)
+                pageCount(chevron: "chevron.down")
+            }
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Question card")
+        .accessibilityValue("Expanded")
+        .accessibilityHint("Collapses the question card")
     }
 
-    private var headerButton: some View {
-        Button(action: onToggle) { header.contentShape(Rectangle()) }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Question card")
-            .accessibilityValue("Expanded")
-            .accessibilityHint("Collapses the question card")
+    @ViewBuilder private func pageCount(chevron: String) -> some View {
+        Text("\(index + 1) of \(question.questions.count)")
+            .textStyle(.meta)
+            .monospacedDigit()
+            .foregroundStyle(XumColor.contentSecondary)
+        Image(systemName: chevron)
+            .textStyle(.meta)
+            .foregroundStyle(XumColor.contentSecondary)
     }
 
     /// The card collapsed to one bar: topic, the first question, "1 of N" and the chevron.
@@ -370,13 +363,7 @@ struct QuestionCard: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Spacer(minLength: 8)
-                Text("\(index + 1) of \(question.questions.count)")
-                    .textStyle(.meta)
-                    .monospacedDigit()
-                    .foregroundStyle(XumColor.contentSecondary)
-                Image(systemName: "chevron.up")
-                    .textStyle(.meta)
-                    .foregroundStyle(XumColor.contentSecondary)
+                pageCount(chevron: "chevron.up")
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 13)
@@ -442,8 +429,7 @@ struct QuestionCard: View {
             .padding(.horizontal, 14)
             .padding(.vertical, Self.ownAnswerPadding)
             .frame(minHeight: 52)
-            .background(XumColor.surfacePrimary, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(XumColor.borderControl))
+            .card(radius: 14, fill: XumColor.surfacePrimary, stroke: XumColor.borderControl)
             .id(Self.otherFieldID)
     }
 
@@ -511,9 +497,7 @@ struct QuestionOptionLabel: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .frame(minHeight: 52)
-        .background(selected ? XumColor.surfaceTertiary : .clear, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
-            .strokeBorder(selected ? XumColor.contentSecondary : XumColor.borderSecondary))
+        .card(radius: 14, fill: selected ? XumColor.surfaceTertiary : .clear, stroke: selected ? XumColor.contentSecondary : XumColor.borderSecondary)
         .contentShape(Rectangle())
     }
 }
@@ -543,8 +527,7 @@ struct SandboxApprovalCard: View {
                     .padding(10)
             }
             .frame(maxHeight: 120)
-            .background(XumColor.surfacePrimary, in: RoundedRectangle(cornerRadius: XumMetrics.codeRadius, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: XumMetrics.codeRadius, style: .continuous).strokeBorder(XumColor.border))
+            .card(radius: XumMetrics.codeRadius, fill: XumColor.surfacePrimary)
             Text("Runs once outside the sandbox, with full access to your files, keys and network.")
                 .textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
                 .fixedSize(horizontal: false, vertical: true)

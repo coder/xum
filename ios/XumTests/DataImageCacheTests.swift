@@ -21,8 +21,8 @@ struct DataImageCacheTests {
     @Test func imagesThatShareLengthAndTailDecodeApart() async throws {
         let red = bmp(bottom: 0x00), white = bmp(bottom: 0xFF)
         #expect(red.url.count == white.url.count && red.url.suffix(64) == white.url.suffix(64) && red.url != white.url)
-        let a = try #require(await DataImageCache.image(red, maxPixel: 16))
-        let b = try #require(await DataImageCache.image(white, maxPixel: 16))
+        let a = try #require(await DataImageCache.image(red.url, maxPixel: 16))
+        let b = try #require(await DataImageCache.image(white.url, maxPixel: 16))
         #expect(a.pngData() != b.pngData())
     }
 }

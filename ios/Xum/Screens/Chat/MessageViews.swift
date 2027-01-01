@@ -140,33 +140,30 @@ struct ThinkingBlock: View {
     var inActivity = false
 
     @State private var expanded = false
-    @Environment(\.transcriptLayoutIntent) private var layoutIntent
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             header
             if expanded {
-                if isStreaming {
-                    // Live reasoning shows only its newest lines in a fixed-height window, so the
-                    // block does not grow past the screen while it is still being written.
-                    StreamingText(text: text, liveReplayVersion: replayVersion) { Text($0) }
-                        .textStyle(.callout)
-                        .foregroundStyle(XumColor.contentSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .frame(maxHeight: Self.liveHeight, alignment: .bottom)
-                        .clipped()
-                        .padding(.leading, 12)
-                        .overlay(alignment: .leading) { Rectangle().fill(XumColor.border).frame(width: 2) }
-                } else {
-                    Text(text)
-                        .textStyle(.callout)
-                        .foregroundStyle(XumColor.contentSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled)
-                        .padding(.leading, 12)
-                        .overlay(alignment: .leading) { Rectangle().fill(XumColor.border).frame(width: 2) }
+                Group {
+                    if isStreaming {
+                        // Live reasoning shows only its newest lines in a fixed-height window, so the
+                        // block does not grow past the screen while it is still being written.
+                        StreamingText(text: text, liveReplayVersion: replayVersion) { Text($0) }
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .frame(maxHeight: Self.liveHeight, alignment: .bottom)
+                            .clipped()
+                    } else {
+                        Text(text)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    }
                 }
+                .textStyle(.callout)
+                .foregroundStyle(XumColor.contentSecondary)
+                .padding(.leading, 12)
+                .overlay(alignment: .leading) { Rectangle().fill(XumColor.border).frame(width: 2) }
             }
         }
     }
@@ -183,10 +180,7 @@ struct ThinkingBlock: View {
     }
 
     private var header: some View {
-        Button {
-            layoutIntent?()
-            expanded.toggle()
-        } label: {
+        TranscriptToggle { expanded.toggle() } label: {
             HStack(spacing: 8) {
                 if inActivity {
                     Image(systemName: "sparkle").frame(width: XumMetrics.space20)
@@ -209,7 +203,6 @@ struct ThinkingBlock: View {
             .frame(minHeight: inActivity ? XumMetrics.touchTarget : XumMetrics.space32)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
         .accessibilityHint(expanded ? "Hides the reasoning" : "Shows the reasoning")
     }
 
@@ -229,7 +222,7 @@ struct MessageFooter: View {
     /// AssistantMessage's response fork; nil where the web hides it (scratch chats).
     var onFork: (() -> Void)?
     var forkDisabled = false
-    var onStartHere: (() -> Void)?
+    let onStartHere: () -> Void
     var startHereDisabled = false
     @Binding var showSource: Bool
 
@@ -242,10 +235,8 @@ struct MessageFooter: View {
                     .disabled(forkDisabled)
             }
             Menu {
-                if let onStartHere {
-                    Button(action: onStartHere) { Label("Start Here", systemImage: "text.line.first.and.arrowtriangle.forward") }
-                        .disabled(startHereDisabled)
-                }
+                Button(action: onStartHere) { Label("Start Here", systemImage: "text.line.first.and.arrowtriangle.forward") }
+                    .disabled(startHereDisabled)
                 Toggle(isOn: $showSource) { Label("Show Markdown source", systemImage: "doc.plaintext") }
             } label: {
                 Image(systemName: "ellipsis").font(.system(size: 13))
@@ -269,7 +260,7 @@ struct MessageFooter: View {
         return time.isEmpty ? model : "\(model) · \(time)"
     }
 
-    private func iconButton(_ symbol: String, _ label: String, action: @escaping () -> Void = {}) -> some View {
+    private func iconButton(_ symbol: String, _ label: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.system(size: 13))
@@ -281,13 +272,14 @@ struct MessageFooter: View {
     }
 }
 
-/// Show Markdown source: the reply as typed, in mono.
-struct MarkdownSourceView: View {
+/// Text as typed, in mono: a reply's Markdown source or a local command's output.
+struct MonoTextBox: View {
     let text: String
+    let style: XumTextStyle
 
     var body: some View {
         Text(text)
-            .textStyle(.codeBlock)
+            .textStyle(style)
             .foregroundStyle(XumColor.contentPrimary)
             .textSelection(.enabled)
             .padding(12)
@@ -335,10 +327,7 @@ struct CompactionCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Button {
-                layoutIntent?()
-                expanded.toggle()
-            } label: {
+            TranscriptToggle { expanded.toggle() } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "arrow.down.right.and.arrow.up.left").font(.system(size: 13, weight: .semibold))
                     Text(title).textStyle(.rowTitle, size: 14)
@@ -353,7 +342,6 @@ struct CompactionCard: View {
                 .frame(minHeight: 28)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
             Text("Earlier messages were summarized so the agent can keep going with a smaller context.")
                 .textStyle(.caption)
                 .foregroundStyle(XumColor.contentSecondary)

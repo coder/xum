@@ -20,8 +20,7 @@ struct WakePromptBox: View {
         }
         .frame(maxHeight: XumMetrics.eventContentLimit)
         .fixedSize(horizontal: false, vertical: true)
-        .background(XumColor.surfaceSecondary.opacity(0.5), in: RoundedRectangle(cornerRadius: XumMetrics.tileRadius))
-        .overlay(RoundedRectangle(cornerRadius: XumMetrics.tileRadius).strokeBorder(XumColor.border))
+        .card(radius: XumMetrics.tileRadius, fill: XumColor.surfaceSecondary.opacity(0.5))
     }
 }
 
@@ -74,13 +73,9 @@ private struct ActivityDisclosure<Content: View>: View {
     let symbol: String
     @ViewBuilder let content: () -> Content
     @State private var open = false
-    @Environment(\.transcriptLayoutIntent) private var layoutIntent
 
     var body: some View {
-        Button {
-            layoutIntent?()
-            open.toggle()
-        } label: {
+        TranscriptToggle { open.toggle() } label: {
             HStack(spacing: XumMetrics.space8) {
                 Image(systemName: symbol).frame(width: XumMetrics.space20)
                 Text(title)
@@ -92,7 +87,6 @@ private struct ActivityDisclosure<Content: View>: View {
             .frame(minHeight: XumMetrics.touchTarget)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
         .accessibilityValue(open ? "Expanded" : "Collapsed")
         if open { content() }
     }

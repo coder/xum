@@ -7,8 +7,8 @@ struct WorkspaceInfoView: View {
     let store: WorkspaceInfoStore
     let chat: ChatStore?
     var onClose: () -> Void
-    /// Runs `/compact` with the composer's send options; the Compact button hides without it.
-    var onCompact: (() -> Void)?
+    /// Runs `/compact` with the composer's send options.
+    let onCompact: () -> Void
     /// The composer's model, whose compaction threshold the Stats tab edits.
     var composerModel: String?
 
@@ -19,9 +19,9 @@ struct WorkspaceInfoView: View {
     /// detail column takes over (and hides) the chat's navigation bar.
     @State private var detail: Detail?
     /// Scrolls the chat transcript to an anchored message/tool when the user taps Reveal.
-    var onRevealAnchor: ((TimelineAnchor) async -> TimelineRevealOutcome)?
+    let onRevealAnchor: (TimelineAnchor) async -> TimelineRevealOutcome
     /// Opens a child workspace when the user taps Open child workspace on a sub-agent event.
-    var onOpenChildWorkspace: ((String) -> Void)?
+    let onOpenChildWorkspace: (String) -> Void
     /// Reopens one of this chat's side chats over it; the Side chats list hides without it.
     var onOpenSideChat: ((Workspace) -> Void)?
     /// A bare `/goal complete` opens the Goal tab's completion summary editor.
@@ -83,7 +83,7 @@ struct WorkspaceInfoView: View {
     }
 
     /// The Memory tab shows only while the memory experiment is on, as the web right sidebar does.
-    private var tabs: [Tab] { Self.visibleTabs(memoryOn: model.serverConfig?["experiments"]?[Experiment.memory]?.bool == true) }
+    private var tabs: [Tab] { Self.visibleTabs(memoryOn: model.serverSettings.experiment(Experiment.memory)) }
 
     static func visibleTabs(memoryOn: Bool) -> [Tab] {
         Tab.allCases.filter { $0 != .memory || memoryOn }
@@ -241,7 +241,7 @@ struct WorkspaceInfoView: View {
 
     private func refresh() async {
         await Self.refresh(tab, visible: tabs, store: store,
-                           consolidationOn: model.serverConfig?["experiments"]?[Experiment.memoryConsolidation]?.bool == true)
+                           consolidationOn: model.serverSettings.experiment(Experiment.memoryConsolidation))
     }
 
     /// Reloads the tab on screen: a selection that left the menu refreshes the Stats fallback it shows.
@@ -261,6 +261,17 @@ struct WorkspaceInfoView: View {
 }
 
 // MARK: - Shared pieces
+
+extension View {
+    /// Shows `message` under `title` while there is one; OK clears it.
+    func errorAlert(_ title: String, _ message: Binding<String?>) -> some View {
+        alert(title, isPresented: Binding(get: { message.wrappedValue != nil }, set: { if !$0 { message.wrappedValue = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(message.wrappedValue ?? "")
+        }
+    }
+}
 
 struct InfoSection<Content: View>: View {
     let title: String
@@ -287,6 +298,8 @@ struct InfoSection<Content: View>: View {
 struct EmptyNote: View {
     let icon: String
     let text: String
+    /// The side padding; the Goal, Memory and Workflows tabs use none.
+    var inset: CGFloat = 20
 
     var body: some View {
         VStack(spacing: 10) {
@@ -295,7 +308,7 @@ struct EmptyNote: View {
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 40)
-        .padding(.horizontal, 20)
+        .padding(.horizontal, inset)
     }
 }
 

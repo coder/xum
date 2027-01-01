@@ -13,8 +13,8 @@ enum TimelineRevealOutcome: Equatable, Sendable {
 /// collapsed machinery/repeated runs, rule rows, pagination, and a bottom preview card with Reveal / Open child workspace.
 struct TimelineTab: View {
     let store: WorkspaceInfoStore
-    var onRevealAnchor: ((TimelineAnchor) async -> TimelineRevealOutcome)?
-    var onOpenChildWorkspace: ((String) -> Void)?
+    let onRevealAnchor: (TimelineAnchor) async -> TimelineRevealOutcome
+    let onOpenChildWorkspace: (String) -> Void
 
     @Environment(AppModel.self) private var model
     @State private var filter: TimelineFilter = .all
@@ -35,10 +35,6 @@ struct TimelineTab: View {
     private var selectedEvent: TimelineEvent? {
         guard let id = selectedEventId else { return nil }
         return filteredEvents.first { $0.id == id }
-    }
-
-    private var dayGroups: [TimelineDayGroup] {
-        TimelineFeed.groupEventsByDay(filteredEvents)
     }
 
     var body: some View {
@@ -134,42 +130,28 @@ struct TimelineTab: View {
             .frame(maxWidth: .infinity)
             .padding(.vertical, 44)
         } else if store.timelineEvents.isEmpty {
-            if let error = store.timelineError {
-                VStack(spacing: 10) {
-                    Image(systemName: "exclamationmark.triangle")
-                        .font(.system(size: 26))
-                        .foregroundStyle(XumColor.destructive)
-                    Text("Timeline unavailable")
-                        .textStyle(.rowTitle, size: 15)
-                        .foregroundStyle(XumColor.contentPrimary)
-                    Text(error)
-                        .textStyle(.caption)
-                        .foregroundStyle(XumColor.destructive)
-                        .multilineTextAlignment(.center)
+            let error = store.timelineError
+            let tint = error == nil ? XumColor.contentSecondary : XumColor.destructive
+            VStack(spacing: 10) {
+                Image(systemName: error == nil ? "clock.arrow.circlepath" : "exclamationmark.triangle")
+                    .font(.system(size: 26))
+                    .foregroundStyle(tint)
+                Text(error == nil ? "No timeline events yet" : "Timeline unavailable")
+                    .textStyle(.rowTitle, size: 15)
+                    .foregroundStyle(XumColor.contentPrimary)
+                Text(error ?? "Prompts, agent events, goals, heartbeats, sub-agents, and workflows land here.")
+                    .textStyle(error == nil ? .callout : .caption)
+                    .foregroundStyle(tint)
+                    .multilineTextAlignment(.center)
+                if error != nil {
                     Button("Retry") { subscriptionGeneration += 1 }
                         .buttonStyle(CardChipStyle(kind: .secondary))
                         .padding(.top, 4)
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 40)
-                .padding(.horizontal, 20)
-            } else {
-                VStack(spacing: 10) {
-                    Image(systemName: "clock.arrow.circlepath")
-                        .font(.system(size: 26))
-                        .foregroundStyle(XumColor.contentSecondary)
-                    Text("No timeline events yet")
-                        .textStyle(.rowTitle, size: 15)
-                        .foregroundStyle(XumColor.contentPrimary)
-                    Text("Prompts, agent events, goals, heartbeats, sub-agents, and workflows land here.")
-                        .textStyle(.callout)
-                        .foregroundStyle(XumColor.contentSecondary)
-                        .multilineTextAlignment(.center)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 40)
-                .padding(.horizontal, 20)
             }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 40)
+            .padding(.horizontal, 20)
         } else {
             VStack(alignment: .leading, spacing: 0) {
                 if filteredEvents.isEmpty {
@@ -179,7 +161,7 @@ struct TimelineTab: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 28)
                 }
-                ForEach(dayGroups) { group in
+                ForEach(TimelineFeed.groupEventsByDay(filteredEvents)) { group in
                     VStack(alignment: .leading, spacing: 8) {
                         SectionLabel(group.label)
                             .padding(.horizontal, 4)
@@ -191,25 +173,12 @@ struct TimelineTab: View {
                                         run: run,
                                         expanded: expandedRuns.contains(run.key),
                                         selectedEventId: selectedEventId,
-                                        onToggle: { toggleRun(run.key) },
+                                        onToggle: { expandedRuns.formSymmetricDifference([run.key]) },
                                         onSelect: { selectEvent($0) }
                                     )
                                 case .event(let event):
-                                    if TimelinePresentation.isRuleKind(TimelinePresentation.effectiveKind(event)) {
-                                        TimelineRuleRow(
-                                            event: event,
-                                            selected: selectedEventId == event.id,
-                                            onSelect: { selectEvent($0) }
-                                        )
+                                    TimelineRow(event: event, selected: selectedEventId == event.id, onSelect: { selectEvent($0) })
                                         .id(event.id)
-                                    } else {
-                                        TimelineEventRow(
-                                            event: event,
-                                            selected: selectedEventId == event.id,
-                                            onSelect: { selectEvent($0) }
-                                        )
-                                        .id(event.id)
-                                    }
                                 }
                             }
                         }
@@ -252,20 +221,27 @@ struct TimelineTab: View {
         .padding(.bottom, 8)
     }
 
-    private func toggleRun(_ key: String) {
-        if expandedRuns.contains(key) {
-            expandedRuns.remove(key)
-        } else {
-            expandedRuns.insert(key)
-        }
-    }
-
     private func selectEvent(_ id: String) {
         selectedEventId = selectedEventId == id ? nil : id
     }
 }
 
 // MARK: - Event rows
+
+/// An event as its rule line or its card.
+private struct TimelineRow: View {
+    let event: TimelineEvent
+    let selected: Bool
+    let onSelect: (String) -> Void
+
+    var body: some View {
+        if TimelinePresentation.isRuleKind(TimelinePresentation.effectiveKind(event)) {
+            TimelineRuleRow(event: event, selected: selected, onSelect: onSelect)
+        } else {
+            TimelineEventRow(event: event, selected: selected, onSelect: onSelect)
+        }
+    }
+}
 
 private struct TimelineRuleRow: View {
     let event: TimelineEvent
@@ -336,8 +312,6 @@ private struct TimelineEventRow: View {
     private var title: String { TimelinePresentation.title(for: event) }
     private var detail: String? { TimelinePresentation.detail(for: event) }
     private var isAgentAuthored: Bool { event.source.system == "agent" }
-    private var isFailed: Bool { event.status == "failed" }
-    private var isInterrupted: Bool { event.status == "interrupted" }
 
     private var iconName: String {
         if isAgentAuthored, let categoryIcon = TimelinePresentation.agentCategoryIcon(event.data?.category) {
@@ -356,16 +330,11 @@ private struct TimelineEventRow: View {
         }
     }
 
-    private struct RowPalette {
-        var accent: Color?
-        var borderOpacity: Double
-    }
-
-    private var palette: RowPalette {
-        if isFailed { return RowPalette(accent: XumColor.destructive, borderOpacity: 0.4) }
-        if isInterrupted { return RowPalette(accent: XumColor.warning, borderOpacity: 0.4) }
-        if isAgentAuthored { return RowPalette(accent: agentTint, borderOpacity: 0.28) }
-        return RowPalette(accent: nil, borderOpacity: 0)
+    private var palette: (accent: Color?, borderOpacity: Double) {
+        if event.status == "failed" { return (XumColor.destructive, 0.4) }
+        if event.status == "interrupted" { return (XumColor.warning, 0.4) }
+        if isAgentAuthored { return (agentTint, 0.28) }
+        return (nil, 0)
     }
 
     private var rowBackground: Color {
@@ -416,8 +385,7 @@ private struct TimelineEventRow: View {
                                     .foregroundStyle(agentTint)
                                     .padding(.horizontal, 5)
                                     .padding(.vertical, 2)
-                                    .background(agentTint.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
-                                    .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(agentTint.opacity(0.3)))
+                                    .card(radius: 4, fill: agentTint.opacity(0.12), stroke: agentTint.opacity(0.3))
                                     .fixedSize()
                             }
                             if let detail {
@@ -446,8 +414,7 @@ private struct TimelineEventRow: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
-            .background(rowBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(rowBorder))
+            .card(radius: 14, fill: rowBackground, stroke: rowBorder)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -522,21 +489,8 @@ private struct TimelineCollapsedRunView: View {
                 .accessibilityValue("Expanded")
 
                 ForEach(run.events) { event in
-                    if TimelinePresentation.isRuleKind(TimelinePresentation.effectiveKind(event)) {
-                        TimelineRuleRow(
-                            event: event,
-                            selected: selectedEventId == event.id,
-                            onSelect: onSelect
-                        )
+                    TimelineRow(event: event, selected: selectedEventId == event.id, onSelect: onSelect)
                         .id(event.id)
-                    } else {
-                        TimelineEventRow(
-                            event: event,
-                            selected: selectedEventId == event.id,
-                            onSelect: onSelect
-                        )
-                        .id(event.id)
-                    }
                 }
             }
         } else {
@@ -560,8 +514,7 @@ private struct TimelineCollapsedRunView: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
-                .background(XumColor.surfaceSecondary.opacity(0.6), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(XumColor.border))
+                .card(radius: 14, fill: XumColor.surfaceSecondary.opacity(0.6))
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -576,8 +529,8 @@ private struct TimelinePreviewCard: View {
     let store: WorkspaceInfoStore
     let event: TimelineEvent
     let childWorkspaceExists: Bool
-    var onRevealAnchor: ((TimelineAnchor) async -> TimelineRevealOutcome)?
-    var onOpenChildWorkspace: ((String) -> Void)?
+    let onRevealAnchor: (TimelineAnchor) async -> TimelineRevealOutcome
+    let onOpenChildWorkspace: (String) -> Void
     var onDismiss: () -> Void
 
     private enum PreviewState: Equatable {
@@ -668,15 +621,15 @@ private struct TimelinePreviewCard: View {
 
             if let anchor, anchor.hasTranscriptTarget || anchor.childWorkspaceId != nil {
                 HStack(spacing: 8) {
-                    if anchor.hasTranscriptTarget, let onRevealAnchor {
+                    if anchor.hasTranscriptTarget {
                         Button(revealing ? "Revealing…" : "Reveal in transcript") {
                             revealTask?.cancel()
-                            revealTask = Task { await performReveal(anchor, using: onRevealAnchor) }
+                            revealTask = Task { await performReveal(anchor) }
                         }
                         .buttonStyle(CardChipStyle(kind: .secondary))
                         .disabled(revealing)
                     }
-                    if let childId = anchor.childWorkspaceId, let onOpenChildWorkspace {
+                    if let childId = anchor.childWorkspaceId {
                         Button("Open child workspace") {
                             onOpenChildWorkspace(childId)
                         }
@@ -694,23 +647,14 @@ private struct TimelinePreviewCard: View {
             }
         }
         .padding(12)
-        .background(XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(XumColor.border))
+        .card(radius: 16)
         .task(id: anchor) {
             guard let anchor, anchor.hasTranscriptTarget else {
                 previewState = .unavailable
                 return
             }
             previewState = .loading
-            do {
-                if let preview = try await store.loadTimelinePreview(anchor: anchor) {
-                    previewState = .ready(preview)
-                } else {
-                    previewState = .unavailable
-                }
-            } catch {
-                previewState = .unavailable
-            }
+            previewState = (try? await store.loadTimelinePreview(anchor: anchor)).map(PreviewState.ready) ?? .unavailable
         }
         .onDisappear {
             revealTask?.cancel()
@@ -718,7 +662,7 @@ private struct TimelinePreviewCard: View {
         }
     }
 
-    private func performReveal(_ anchor: TimelineAnchor, using action: (TimelineAnchor) async -> TimelineRevealOutcome) async {
+    private func performReveal(_ anchor: TimelineAnchor) async {
         guard !revealing else { return }
         revealing = true
         revealNote = nil
@@ -726,17 +670,13 @@ private struct TimelinePreviewCard: View {
             revealing = false
             revealTask = nil
         }
-        let outcome = await action(anchor)
+        let outcome = await onRevealAnchor(anchor)
         guard !Task.isCancelled else { return }
-        switch outcome {
-        case .revealed, .cancelled:
-            revealNote = nil
-        case .notLoaded:
-            revealNote = "Too far back; showing preview only"
-        case .notFound:
-            revealNote = "Not in the transcript; showing preview only"
-        case .error:
-            revealNote = "Reveal unavailable"
+        revealNote = switch outcome {
+        case .revealed, .cancelled: nil
+        case .notLoaded: "Too far back; showing preview only"
+        case .notFound: "Not in the transcript; showing preview only"
+        case .error: "Reveal unavailable"
         }
     }
 }

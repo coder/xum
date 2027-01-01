@@ -234,16 +234,7 @@ struct ChatView: View {
         // Full height only: the medium detent left the info sections half the phone.
         .sheet(isPresented: sizeClass == .regular ? .constant(false) : $showInfo, onDismiss: presentReopenedSideChat) {
             if let info {
-                WorkspaceInfoView(
-                    store: info,
-                    chat: store,
-                    onClose: { showInfo = false },
-                    onCompact: compactFromInfo,
-                    composerModel: modelId,
-                    onRevealAnchor: revealTimelineAnchor,
-                    onOpenChildWorkspace: openChildFromInfo,
-                    onOpenSideChat: sideChatOpener
-                )
+                infoPanel(info) { showInfo = false }
                     .presentationDetents([.large])
                     // A presentation does not inherit the root's opt-out: on the Duo's cover it kept the
                     // 84 pt status column, so the cards stopped short of the right edge.
@@ -253,11 +244,9 @@ struct ChatView: View {
         }
         .sheet(isPresented: Binding(get: { sizeClass != .regular && openActivity != nil }, set: { if !$0 { openActivity = nil } })) {
             if let store, let lineStore {
-                ObservationScope {
-                    ActivityPanel(state: activityState(store), lineStore: lineStore, open: $openActivity, onOpenWorkspace: { model.open($0) })
-                }
-                .presentationDetents([.medium, .large])
-                .presentationBackground(XumColor.surfacePrimary)
+                activityPanel(store, lineStore)
+                    .presentationDetents([.medium, .large])
+                    .presentationBackground(XumColor.surfacePrimary)
             }
         }
         .sheet(item: Binding(get: { sideChat }, set: { if $0 == nil { sideChatClosed() } })) { opened in
@@ -277,30 +266,12 @@ struct ChatView: View {
     @ViewBuilder private var sidePanel: some View {
         Group {
             if openActivity != nil, let store, let lineStore {
-                ObservationScope {
-                    ActivityPanel(state: activityState(store), lineStore: lineStore, open: $openActivity, onOpenWorkspace: { model.open($0) })
-                }
+                activityPanel(store, lineStore)
             } else if showInfo, let info {
-                WorkspaceInfoView(
-                    store: info,
-                    chat: store,
-                    onClose: { withAnimation { showInfo = false } },
-                    onCompact: compactFromInfo,
-                    composerModel: modelId,
-                    onRevealAnchor: revealTimelineAnchor,
-                    onOpenChildWorkspace: openChildFromInfo,
-                    onOpenSideChat: sideChatOpener
-                )
+                infoPanel(info) { withAnimation { showInfo = false } }
             } else if let question = pendingQuestion, let store {
-                QuestionCard(question: question, panel: true, form: formBinding(store, question.toolCallId),
-                             busy: store.answersInFlight.contains(question.toolCallId),
-                             expanded: store.questionExpanded,
-                             onToggle: { store.toggleQuestionCollapse() }) { answers in
-                    guard modelReady(store) else { return }
-                    Task { try? await store.answer(question, answers: answers, options: sendOptions) }
-                }
-                .id(question.toolCallId)
-                .padding(.top, 8)
+                questionCard(question, store, panel: true) { store.toggleQuestionCollapse() }
+                    .padding(.top, 8)
             }
         }
         .frame(width: XumMetrics.sidePanelWidth)
@@ -309,6 +280,25 @@ struct ChatView: View {
         .background { XumColor.surfacePrimary.ignoresSafeArea() }
         .overlay(alignment: .leading) { Rectangle().fill(XumColor.border).frame(width: 1).ignoresSafeArea() }
         .transition(.move(edge: .trailing))
+    }
+
+    private func infoPanel(_ info: WorkspaceInfoStore, onClose: @escaping () -> Void) -> some View {
+        WorkspaceInfoView(
+            store: info,
+            chat: store,
+            onClose: onClose,
+            onCompact: compactFromInfo,
+            composerModel: modelId,
+            onRevealAnchor: revealTimelineAnchor,
+            onOpenChildWorkspace: openChildFromInfo,
+            onOpenSideChat: sideChatOpener
+        )
+    }
+
+    private func activityPanel(_ store: ChatStore, _ lineStore: ActivityLineStore) -> some View {
+        ObservationScope {
+            ActivityPanel(state: activityState(store), lineStore: lineStore, open: $openActivity, onOpenWorkspace: { model.open($0) })
+        }
     }
 
     /// Ask About This appends the quoted step to what is already typed.
@@ -322,8 +312,17 @@ struct ChatView: View {
         ToolMeta.stepGroup(containing: tool.id, in: store?.structuralMessages ?? [])
     }
 
-    private func formBinding(_ store: ChatStore, _ toolCallId: String) -> Binding<QuestionForm> {
-        Binding(get: { store.questionForms[toolCallId] ?? QuestionForm() }, set: { store.questionForms[toolCallId] = $0 })
+    private func questionCard(_ question: PendingQuestion, _ store: ChatStore, panel: Bool = false, maxHeight: CGFloat? = nil,
+                              onToggle: @escaping () -> Void) -> some View {
+        let id = question.toolCallId
+        return QuestionCard(question: question, panel: panel,
+                            form: Binding(get: { store.questionForms[id] ?? QuestionForm() }, set: { store.questionForms[id] = $0 }),
+                            busy: store.answersInFlight.contains(id), maxHeight: maxHeight, expanded: store.questionExpanded, onToggle: onToggle) { answers in
+            guard modelReady(store) else { return }
+            Task { try? await store.answer(question, answers: answers, options: sendOptions) }
+        }
+        // A new call gets fresh state: the old page index could be out of its range.
+        .id(id)
     }
 
     /// The info panel's Compact runs `/compact` as typed, without touching the draft.
@@ -378,35 +377,32 @@ struct ChatView: View {
         /// nil when it is not loaded.
         func find() async -> TimelineAnchorLoadResult? {
             while true {
-                if isCancelled() { return .cancelled }
+                if isCancelled() { return .stopped(.cancelled) }
                 if let message = findMessage() { return .found(message) }
                 guard anchor.toolCallId != nil, let turn = messages().first(where: { $0.id == anchor.messageId }), turn.earlier != nil else { return nil }
-                guard await loadEarlier(turn.id) else { return isCancelled() ? .cancelled : .error }
+                guard await loadEarlier(turn.id) else { return .stopped(isCancelled() ? .cancelled : .error) }
             }
         }
 
         if let result = await find() { return result }
 
         for _ in 0..<maxPages {
-            if isCancelled() { return .cancelled }
-            guard hasOlder() else { return .notFound }
+            if isCancelled() { return .stopped(.cancelled) }
+            guard hasOlder() else { return .stopped(.notFound) }
             let previousFirst = messages().first?.id
             await loadOlder()
             if let result = await find() { return result }
             if messages().first?.id == previousFirst {
-                return hasOlder() ? .error : .notFound
+                return .stopped(hasOlder() ? .error : .notFound)
             }
         }
 
-        return hasOlder() ? .notLoaded : .notFound
+        return .stopped(hasOlder() ? .notLoaded : .notFound)
     }
 
     enum TimelineAnchorLoadResult {
         case found(ChatMessage)
-        case cancelled
-        case notLoaded
-        case notFound
-        case error
+        case stopped(TimelineRevealOutcome)
     }
 
     /// Loads up to 10 older history pages (matching `DEFAULT_MAX_REVEAL_HISTORY_PAGES`) until the
@@ -441,14 +437,8 @@ struct ChatView: View {
             let target = activityExpansion.reveal(messageId: message.id, in: items)
             transcript.revealRow(target?.row ?? message.id, toolCallId: anchor.toolCallId ?? target.map { "event." + $0.event })
             return .revealed
-        case .cancelled:
-            return .cancelled
-        case .notLoaded:
-            return .notLoaded
-        case .notFound:
-            return .notFound
-        case .error:
-            return .error
+        case .stopped(let outcome):
+            return outcome
         }
     }
 
@@ -542,7 +532,8 @@ struct ChatView: View {
                                       aiSettingsByAgent: workspace?.raw["aiSettingsByAgent"])
     }
 
-    private func rememberPick() {
+    /// `deliberate` marks the dimension the user picked by hand.
+    private func rememberPick(_ deliberate: WritableKeyPath<ComposerChoiceMemory.Choice, Bool>? = nil) {
         settingsEdited = true
         var pick = ComposerChoiceMemory.Choice(agent: agent, model: pickedModel, thinking: thinking, selection: selection)
         // Deliberate picks stay the pending intent for the same agent; an agent switch re-resolves
@@ -553,6 +544,7 @@ struct ChatView: View {
             pick.thinkingPicked = old.thinkingPicked
             pick.reasoningPicked = old.reasoningPicked
         }
+        if let deliberate { pick[keyPath: deliberate] = true }
         choices.picks[workspaceId] = pick
     }
 
@@ -579,7 +571,7 @@ struct ChatView: View {
 
     /// The auto model routing experiment gates the picker's Auto row and the send's Auto flags.
     private var autoRoutingOn: Bool {
-        model.serverConfig?["experiments"]?[Experiment.autoModelRouting]?.bool == true
+        model.serverSettings.experiment(Experiment.autoModelRouting)
     }
 
     /// The composer's speed wiring (FastMode.SpeedRows): which speed rows the popover shows and
@@ -600,8 +592,7 @@ struct ChatView: View {
     /// next send's reasoning mode from the selection like the tier does.
     private func pickPro() {
         selection.reasoningMode = ReasoningModes.toggledMode(from: proRows.shownMode, target: "pro")
-        rememberPick()
-        choices.picks[workspaceId]?.reasoningPicked = true
+        rememberPick(\.reasoningPicked)
     }
 
     /// The deliberate picks' intent for the next send (getAiSelectionIntentForSendOptions); nil
@@ -623,8 +614,7 @@ struct ChatView: View {
 
     private func setSpeed(_ next: String) {
         selection.serviceTier = next
-        rememberPick()
-        choices.picks[workspaceId]?.tierPicked = true
+        rememberPick(\.tierPicked)
         if let store, store.isStreaming { store.setActiveTurnServiceTier(next) }
     }
 
@@ -633,14 +623,10 @@ struct ChatView: View {
     private func chat(_ store: ChatStore) -> some View {
         VStack(spacing: 0) {
             if let error = store.lastError {
-                errorBanner(error)
-                    .onTapGesture { store.dismissError() }
-                    .accessibilityHint("Dismisses the error")
+                errorBanner(error) { store.dismissError() }
             }
             if let failure = model.serverSettings.chatSaveFailure(in: workspaceId) {
-                errorBanner(failure.text)
-                    .onTapGesture { model.serverSettings.dismissChatSaveFailure(failure.id) }
-                    .accessibilityHint("Dismisses the error")
+                errorBanner(failure.text) { model.serverSettings.dismissChatSaveFailure(failure.id) }
                     .task(id: failure.id) {
                         try? await Task.sleep(for: .seconds(max(0, failure.expiresAt.timeIntervalSinceNow)))
                         model.serverSettings.dismissChatSaveFailure(failure.id)
@@ -1040,7 +1026,7 @@ struct ChatView: View {
                 }
                 VStack(spacing: 6) {
                     ForEach(m.files.filter(\.isTrimmedImage), id: \.trimmedIndex) { file in
-                        TrimmedPartLoader(size: 96) { await store.loadWhole([file], of: m.id) }
+                        TrimmedPartLoader { await store.loadWhole([file], of: m.id) }
                             .frame(maxWidth: .infinity, alignment: .trailing)
                     }
                     if !images.isEmpty {
@@ -1166,7 +1152,7 @@ struct ChatView: View {
         switch el.kind {
         case .text(let text):
             if showSource {
-                MarkdownSourceView(text: text)
+                MonoTextBox(text: text, style: .codeBlock)
             } else {
                 let live = m.isStreaming && el.id == m.parts.last?.id
                 StreamingText(text: text, liveReplayVersion: live ? store.replayVersion : nil) {
@@ -1265,19 +1251,10 @@ struct ChatView: View {
                 if let question {
                     // The stack's top stays below the bars: with the keyboard up, 55% of the window
                     // put the card's header under them.
-                    QuestionCard(question: question, form: formBinding(store, question.toolCallId),
-                                 busy: store.answersInFlight.contains(question.toolCallId),
-                                 maxHeight: questionCardHeight > 0 ? questionCardHeight + bottomStackTop - 8 : nil,
-                                 expanded: store.questionExpanded,
-                                 onToggle: {
-                                     composerFocused = false
-                                     store.toggleQuestionCollapse()
-                                 }) { answers in
-                        guard modelReady(store) else { return }
-                        Task { try? await store.answer(question, answers: answers, options: sendOptions) }
+                    questionCard(question, store, maxHeight: questionCardHeight > 0 ? questionCardHeight + bottomStackTop - 8 : nil) {
+                        composerFocused = false
+                        store.toggleQuestionCollapse()
                     }
-                    // A new call gets fresh state: the old page index could be out of its range.
-                    .id(question.toolCallId)
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { questionCardHeight = $0 }
                 }
                 let text = store.draft.text
@@ -1297,7 +1274,7 @@ struct ChatView: View {
                     // Each agent has its own saved model and thinking, as Implement applies them.
                     agent: Binding(get: { agent }, set: { if $0 != agent { applySettings(for: $0); rememberPick() } }),
                     // A concrete pick ends Auto for its dimension, as the web composer's pick does.
-                    modelId: Binding(get: { modelId }, set: { pickedModel = $0; selection.autoModel = false; rememberPick(); choices.picks[workspaceId]?.modelPicked = true }),
+                    modelId: Binding(get: { modelId }, set: { pickedModel = $0; selection.autoModel = false; rememberPick(\.modelPicked) }),
                     thinking: Binding(get: { effectiveThinking }, set: { thinking = $0; selection.autoThinking = false; rememberPick() }),
                     agents: store.agents,
                     // The Auto row turns Auto back on and keeps the current model as the fallback.
@@ -1335,8 +1312,7 @@ struct ChatView: View {
                     // a model row applies is not a pick (web setThinkingLevel, ThinkingContext.tsx:90,
                     // vs setWorkspaceModelWithOrigin, modelChange.ts:96, which marks only model).
                     onPickThinking: { level in
-                        rememberPick()
-                        choices.picks[workspaceId]?.thinkingPicked = true
+                        rememberPick(\.thinkingPicked)
                         // Mid-turn nudge with the picked level (not the stale binding value): the
                         // new level also applies to the running turn's next step (web
                         // requestActiveTurnThinkingLevel, best effort, silent on errors).
@@ -1379,7 +1355,7 @@ struct ChatView: View {
         .onChange(of: presentDocks(store)) { expandedDocksHeight = nil }
         .readableBottomColumn()
         .padding(.top, 4)
-        .padding(.bottom, composerBottomPadding)
+        .padding(.bottom, ComposerBottomPadding.value(keyboardUp: keyboardUp, homeIndicatorInset: homeIndicatorInset))
         .strayTapShield(bottomInset: homeIndicatorInset)
         .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.chatSpace)).minY } action: { bottomStackTop = $0 }
         .animation(.easeOut(duration: 0.25), value: keyboardUp)
@@ -1401,10 +1377,6 @@ struct ChatView: View {
             }
             withAnimation { openActivity = kind }
         })
-    }
-
-    private var composerBottomPadding: CGFloat {
-        ComposerBottomPadding.value(keyboardUp: keyboardUp, homeIndicatorInset: homeIndicatorInset)
     }
 
     @ViewBuilder private func dockView(_ dock: ChatDock, store: ChatStore, hidden: Int) -> some View {
@@ -1451,13 +1423,15 @@ struct ChatView: View {
         }
     }
 
-    private func errorBanner(_ text: String) -> some View {
+    private func errorBanner(_ text: String, dismiss: @escaping () -> Void) -> some View {
         ErrorAlertBox(message: text)
             .lineLimit(8)
             .accessibilityElement(children: .combine)
             .contentShape(Rectangle())
             .padding(.horizontal, 16)
             .padding(.top, 8)
+            .onTapGesture(perform: dismiss)
+            .accessibilityHint("Dismisses the error")
     }
 
     private func banner(_ text: String, style: ToastView.Style, icon: String) -> some View {
@@ -1680,8 +1654,7 @@ struct ChatView: View {
         guard await session?.prepareModelSelection(newModel, typed: typed, model: model) == true else { return }
         pickedModel = newModel
         selection.autoModel = false
-        rememberPick()
-        choices.picks[workspaceId]?.modelPicked = true
+        rememberPick(\.modelPicked)
         store.notice("Model changed to \(newModel)")
     }
 
@@ -1774,18 +1747,13 @@ struct ChatView: View {
     /// Closed elsewhere (the web closed its tab, or the main chat was archived): say so, as the
     /// sheet would otherwise vanish under the user. A server switch only takes it along.
     private func sideChatGone() {
-        guard let opened = sideChat else { return }
-        let closedElsewhere = model.list === opened.list
+        // After a server switch the side chat still lives on its own server.
+        guard let opened = sideChat, model.list === opened.list else { return sideChatClosed() }
         closeSideChatSheet(opened)
-        if closedElsewhere {
-            // The server already dropped it: close the local traces and say so, but send no
-            // second forced remove for a side chat that is no longer there.
-            model.sideChatDropped(opened.workspace, on: opened.list)
-            store?.notice("The side chat was closed elsewhere.", kind: .info)
-        } else {
-            // A server switch took the sheet along: the side chat still lives on its own server.
-            Task { await model.discardSideChat(opened.workspace, on: opened.list) }
-        }
+        // The server already dropped it: close the local traces and say so, but send no
+        // second forced remove for a side chat that is no longer there.
+        model.sideChatDropped(opened.workspace, on: opened.list)
+        store?.notice("The side chat was closed elsewhere.", kind: .info)
     }
 
     // MARK: - Toolbar
@@ -1809,7 +1777,7 @@ struct ChatView: View {
                 .id(foldRoom)
             }
         }
-        if showsTrailing {
+        if fold.showsInfo || workspace?.isSideChat != true {
             ToolbarItem(placement: .topBarTrailing) {
                 HStack(spacing: barMetrics.spacing) {
                     if fold.showsStackBadge, let stack = prBadge?.stack {
@@ -1839,6 +1807,7 @@ struct ChatView: View {
         return topBarRoom
     }
 
+    /// A typed property: read inline, it makes `body` too complex for the type checker.
     private var prStatusInputs: [JSONValue?]? { workspace?.statusRefreshInputs }
 
     private var workspacePRs: [PRBadgeEntry] {
@@ -1858,10 +1827,6 @@ struct ChatView: View {
                                       stackBranchDigits: prBadge?.stack.map { String($0.branches.count).count } ?? 1,
                                       hasMenu: mainChat,
                                       hasBell: workspace?.isSideChat != true, metrics: barMetrics)
-    }
-
-    private var showsTrailing: Bool {
-        fold.showsInfo || workspace?.isSideChat != true
     }
 
     private var infoButton: some View {
@@ -1942,15 +1907,10 @@ struct ChatView: View {
     }
 
     @ViewBuilder private var subtitle: some View {
-        if let waitingOn {
-            Text("WAITING ON YOU · \(waitingOn)")
+        if let text = waitingOn.map({ "WAITING ON YOU · \($0)" }) ?? workspace?.chatSubtitle(branch: info?.branch) {
+            Text(text)
                 .textStyle(.code, size: 11)
-                .foregroundStyle(XumColor.warning)
-                .lineLimit(1)
-        } else if let workspace, let context = workspace.chatSubtitle(branch: info?.branch) {
-            Text(context)
-                .textStyle(.code, size: 11)
-                .foregroundStyle(XumColor.contentSecondary)
+                .foregroundStyle(waitingOn == nil ? XumColor.contentSecondary : XumColor.warning)
                 .lineLimit(1)
         }
     }

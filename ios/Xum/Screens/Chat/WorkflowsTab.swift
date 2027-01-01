@@ -12,7 +12,7 @@ struct WorkflowsTab: View {
         let focused = opened ?? WorkflowRun.primary(runs)
         VStack(alignment: .leading, spacing: 14) {
             if let error = store.error, !store.loaded {
-                note("exclamationmark.triangle", "Failed to load workflows: \(error)")
+                EmptyNote(icon: "exclamationmark.triangle", text: "Failed to load workflows: \(error)", inset: 0)
             } else if !store.loaded {
                 ProgressView().frame(maxWidth: .infinity).padding(.vertical, 40)
             } else if let focused {
@@ -26,7 +26,7 @@ struct WorkflowsTab: View {
                 let others = runs.filter { $0.id != focused.id }
                 if !others.isEmpty { history(others) }
             } else {
-                note("point.3.connected.trianglepath.dotted", "No workflow runs in this workspace yet.")
+                EmptyNote(icon: "point.3.connected.trianglepath.dotted", text: "No workflow runs in this workspace yet.", inset: 0)
             }
         }
         .padding(.top, 8)
@@ -57,15 +57,6 @@ struct WorkflowsTab: View {
             .padding(.vertical, 2)
             .card(radius: 24)
         }
-    }
-
-    private func note(_ icon: String, _ text: String) -> some View {
-        VStack(spacing: 10) {
-            Image(systemName: icon).font(.system(size: 26)).foregroundStyle(XumColor.contentSecondary)
-            Text(text).textStyle(.callout).foregroundStyle(XumColor.contentSecondary).multilineTextAlignment(.center)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 40)
     }
 }
 

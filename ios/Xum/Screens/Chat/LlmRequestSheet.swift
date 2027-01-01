@@ -15,10 +15,10 @@ struct LlmRequestSheet: View {
                         .foregroundStyle(XumColor.contentSecondary)
                     if let snapshot {
                         summary(snapshot)
-                        section("System message", snapshot["systemMessage"]?.string ?? "", expanded: true)
-                        section("Messages", (snapshot["messages"] ?? []).prettyString)
-                        section("Response", snapshot["response"].map(\.prettyString) ?? "No response captured yet (wait for the stream to finish).")
-                        section("Full JSON", snapshot.prettyString)
+                        LlmRequestSection("System message", snapshot["systemMessage"]?.string ?? "", expanded: true)
+                        LlmRequestSection("Messages", (snapshot["messages"] ?? []).prettyString)
+                        LlmRequestSection("Response", snapshot["response"].map(\.prettyString) ?? "No response captured yet (wait for the stream to finish).")
+                        LlmRequestSection("Full JSON", snapshot.prettyString)
                     } else {
                         Text("No request captured yet. Send a message, then open this again.")
                             .textStyle(.body)
@@ -61,10 +61,6 @@ struct LlmRequestSheet: View {
         .padding(12)
         .background(XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: 10))
     }
-
-    private func section(_ title: String, _ text: String, expanded: Bool = false) -> some View {
-        LlmRequestSection(title: title, text: text, expanded: expanded)
-    }
 }
 
 private struct LlmRequestSection: View {
@@ -72,7 +68,7 @@ private struct LlmRequestSection: View {
     let text: String
     @State private var expanded: Bool
 
-    init(title: String, text: String, expanded: Bool) {
+    init(_ title: String, _ text: String, expanded: Bool = false) {
         self.title = title
         self.text = text
         _expanded = State(initialValue: expanded)

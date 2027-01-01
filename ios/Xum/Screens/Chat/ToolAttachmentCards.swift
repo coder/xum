@@ -91,8 +91,7 @@ struct ToolAttachmentCards: View {
                     .padding(12)
                 }
                 .frame(maxHeight: 320)
-                .background(XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: XumMetrics.codeRadius, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: XumMetrics.codeRadius, style: .continuous).strokeBorder(XumColor.border))
+                .card(radius: XumMetrics.codeRadius)
                 .scrollBounceBehavior(.basedOnSize)
             }
             HStack(spacing: 8) {
@@ -111,8 +110,7 @@ struct ToolAttachmentCards: View {
             }
         }
         .padding(12)
-        .background(XumColor.surfacePrimary, in: RoundedRectangle(cornerRadius: XumMetrics.codeRadius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: XumMetrics.codeRadius, style: .continuous).strokeBorder(XumColor.border))
+        .card(radius: XumMetrics.codeRadius, fill: XumColor.surfacePrimary)
     }
 }
 
@@ -136,9 +134,10 @@ struct ShareAttachmentButton: View {
         .outlineActionStyle(minHeight: 28)
         .sheet(item: $file) { shared in ShareSheet(url: shared.url) }
     }
+}
 
-    private struct SharedFile: Identifiable {
-        let url: URL
-        var id: String { url.absoluteString }
-    }
+/// The file a Share tap wrote, which its sheet presents.
+struct SharedFile: Identifiable {
+    let url: URL
+    var id: String { url.absoluteString }
 }

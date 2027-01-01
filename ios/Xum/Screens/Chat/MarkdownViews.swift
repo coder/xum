@@ -51,7 +51,6 @@ struct DetailsBlock: View {
 
     /// Nil until the user toggles it.
     @State private var toggled: Bool?
-    @Environment(\.transcriptLayoutIntent) private var layoutIntent
     @Environment(\.detailsDepth) private var depth
 
     private var expanded: Bool { toggled ?? Self.startsOpen(open, depth: depth) }
@@ -62,10 +61,7 @@ struct DetailsBlock: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Button {
-                layoutIntent?()
-                toggled = !expanded
-            } label: {
+            TranscriptToggle { toggled = !expanded } label: {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Image(systemName: "chevron.right")
                         .font(.system(size: 11, weight: .semibold))
@@ -80,7 +76,6 @@ struct DetailsBlock: View {
                 .frame(minHeight: XumMetrics.touchTarget)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
             .textSelection(.disabled)
             .accessibilityValue(expanded ? "Expanded" : "Collapsed")
             if expanded, !text.isEmpty {
@@ -90,8 +85,7 @@ struct DetailsBlock: View {
             }
         }
         .padding(.horizontal, 12)
-        .background(RoundedRectangle(cornerRadius: XumMetrics.codeRadius, style: .continuous).fill(XumColor.surfacePrimary))
-        .overlay(RoundedRectangle(cornerRadius: XumMetrics.codeRadius, style: .continuous).strokeBorder(XumColor.border))
+        .card(radius: XumMetrics.codeRadius, fill: XumColor.surfacePrimary)
     }
 }
 
@@ -115,8 +109,7 @@ struct CodeBlock: View {
             .padding(.trailing, 40)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: XumMetrics.codeRadius, style: .continuous).fill(XumColor.surfacePrimary))
-        .overlay(RoundedRectangle(cornerRadius: XumMetrics.codeRadius, style: .continuous).strokeBorder(XumColor.border))
+        .card(radius: XumMetrics.codeRadius, fill: XumColor.surfacePrimary)
         .overlay(alignment: .topTrailing) { CopyCodeButton(code: code) }
     }
 }

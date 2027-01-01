@@ -18,7 +18,6 @@ struct ActivityGroupView<Details: View>: View {
     @State private var narrow = false
     @Environment(\.dynamicTypeSize) private var type
     @Environment(\.displayScale) private var scale
-    @Environment(\.transcriptLayoutIntent) private var layoutIntent
 
     private var group: ActivityGroup { row.group }
     private var compact: Bool { narrow || type.isAccessibilitySize }
@@ -29,13 +28,10 @@ struct ActivityGroupView<Details: View>: View {
             if row.expanded {
                 ForEach(group.events) { event in
                     let open = row.openEvents.contains(event.id)
-                    ActivityEventRow(event: event, compact: compact, open: open) {
-                        layoutIntent?()
-                        toggleEvent(event.id)
-                    }
-                    .overlay(alignment: .top) {
-                        if event.id != group.events.first?.id { hairline }
-                    }
+                    ActivityEventRow(event: event, compact: compact, open: open) { toggleEvent(event.id) }
+                        .overlay(alignment: .top) {
+                            if event.id != group.events.first?.id { hairline }
+                        }
                     if open { details(event, compact) }
                 }
             }
@@ -68,10 +64,7 @@ struct ActivityGroupView<Details: View>: View {
     private var header: some View {
         let steps = group.stepCount
         let count = "\(group.events.count) events · \(steps) " + (steps == 1 ? "step" : "steps")
-        return Button {
-            layoutIntent?()
-            toggleGroup()
-        } label: {
+        return TranscriptToggle(action: toggleGroup) {
             Group {
                 if type.isAccessibilitySize {
                     VStack(alignment: .leading, spacing: XumMetrics.space4) {
@@ -93,7 +86,6 @@ struct ActivityGroupView<Details: View>: View {
             .frame(maxWidth: .infinity, minHeight: XumMetrics.touchTarget, alignment: .leading)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
         .accessibilityLabel("Background activity, " + count)
         .activityDisclosure(row.expanded)
     }
@@ -125,12 +117,11 @@ struct ActivityEventRow: View {
     var body: some View {
         let time = event.trigger.timestamp.map(ChatFormat.time.string)
         let detail = event.detail
-        Button(action: toggle) {
+        TranscriptToggle(action: toggle) {
             ActivityLineItem(title: event.title, detail: detail, compact: compact, event: event) {
                 if let time { Text(time) }
             }
         }
-        .buttonStyle(.plain)
         .accessibilityLabel([event.title, detail, event.result?.text, time].compactMap { $0 }.joined(separator: ", "))
         .activityDisclosure(open)
         .contextMenu {

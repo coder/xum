@@ -16,7 +16,7 @@ struct MemoryTab: View {
         ("global", "Global"), ("project", "Project"), ("workspace", "Workspace"), ("session", "Session"),
     ]
 
-    private var consolidationOn: Bool { model.serverConfig?["experiments"]?[Experiment.memoryConsolidation]?.bool == true }
+    private var consolidationOn: Bool { model.serverSettings.experiment(Experiment.memoryConsolidation) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -26,9 +26,9 @@ struct MemoryTab: View {
                 ProgressView().frame(maxWidth: .infinity).padding(.vertical, 40)
             } else {
                 if let error = store.memoryError {
-                    note("exclamationmark.triangle", error)
+                    EmptyNote(icon: "exclamationmark.triangle", text: error, inset: 0)
                 } else if store.memories.isEmpty {
-                    note("brain", "No memory files yet. The agent records durable facts and preferences here as it works.")
+                    EmptyNote(icon: "brain", text: "No memory files yet. The agent records durable facts and preferences here as it works.", inset: 0)
                 } else {
                     ForEach(Self.scopes, id: \.id) { scope in
                         let files = store.memories.filter { $0.scope == scope.id }
@@ -165,14 +165,5 @@ struct MemoryTab: View {
         }
         await store.loadMemory()
         await store.loadConsolidation()
-    }
-
-    private func note(_ icon: String, _ text: String) -> some View {
-        VStack(spacing: 10) {
-            Image(systemName: icon).font(.system(size: 26)).foregroundStyle(XumColor.contentSecondary)
-            Text(text).textStyle(.callout).foregroundStyle(XumColor.contentSecondary).multilineTextAlignment(.center)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 40)
     }
 }

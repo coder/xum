@@ -197,50 +197,53 @@ struct ModelPicker: View {
     /// The web pins an Auto row above the models (ModelSelector): routes each prompt by difficulty,
     /// with the picker's model as its fallback. A concrete pick below ends Auto (the owner clears it).
     private func autoRow(active: Bool) -> some View {
-        Button {
+        PickerRow(selected: active) {
             onPickAuto?()
             finishPick()
-        } label: {
-            HStack(spacing: 10) {
-                Text("Auto").textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary).lineLimit(1)
-                Text("Route by difficulty").textStyle(.caption).foregroundStyle(XumColor.contentSecondary).lineLimit(1)
-                Spacer(minLength: 8)
-                Image(systemName: "checkmark")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(XumColor.contentPrimary)
-                    .opacity(active ? 1 : 0)
-                    .accessibilityHidden(true)
-            }
-            .padding(.horizontal, 16)
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
+        } content: {
+            Text("Auto").textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary).lineLimit(1)
+            Text("Route by difficulty").textStyle(.caption).foregroundStyle(XumColor.contentSecondary).lineLimit(1)
+            Spacer(minLength: 8)
         }
-        .buttonStyle(.plain)
         .accessibilityIdentifier("model-picker-auto")
         .accessibilityLabel("Auto, route by difficulty")
-        .accessibilityAddTraits(active ? .isSelected : [])
     }
 
     private func row(_ id: String, selected: Bool, showProvider: Bool) -> some View {
-        Button {
+        PickerRow(selected: selected) {
             pickModel(id)
-        } label: {
+        } content: {
+            Text(ModelName.display(id)).textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary).lineLimit(isSheet ? 2 : 1)
+            if showProvider {
+                Text(ProviderDefinitions.displayName(ModelName.provider(id)))
+                    .textStyle(.caption).foregroundStyle(XumColor.contentSecondary).lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            if id == defaultModel {
+                Text("Default")
+                    .textStyle(.meta)
+                    .dynamicTypeSize(...(isSheet ? DynamicTypeSize.xxxLarge : .accessibility5))
+                    .foregroundStyle(XumColor.contentPrimary)
+                    .padding(.horizontal, 8)
+                    .frame(height: 22)
+                    .background(XumColor.surfaceQuaternary, in: Capsule())
+            }
+        }
+        // The web dims a hidden model shown through "Show all models".
+        .opacity(hidden.contains(id) ? 0.5 : 1)
+    }
+}
+
+/// A row of the picker: its content, then a checkmark while it is selected.
+private struct PickerRow<Content: View>: View {
+    let selected: Bool
+    let action: () -> Void
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        Button(action: action) {
             HStack(spacing: 10) {
-                Text(ModelName.display(id)).textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary).lineLimit(isSheet ? 2 : 1)
-                if showProvider {
-                    Text(ProviderDefinitions.displayName(ModelName.provider(id)))
-                        .textStyle(.caption).foregroundStyle(XumColor.contentSecondary).lineLimit(1)
-                }
-                Spacer(minLength: 8)
-                if id == defaultModel {
-                    Text("Default")
-                        .textStyle(.meta)
-                        .dynamicTypeSize(...(isSheet ? DynamicTypeSize.xxxLarge : .accessibility5))
-                        .foregroundStyle(XumColor.contentPrimary)
-                        .padding(.horizontal, 8)
-                        .frame(height: 22)
-                        .background(XumColor.surfaceQuaternary, in: Capsule())
-                }
+                content
                 Image(systemName: "checkmark")
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(XumColor.contentPrimary)
@@ -252,9 +255,25 @@ struct ModelPicker: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        // The web dims a hidden model shown through "Show all models".
-        .opacity(hidden.contains(id) ? 0.5 : 1)
         .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+/// A Speed or Pro row: a title over what it does.
+private struct ModeRow: View {
+    let title: String
+    let detail: String
+    let selected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        PickerRow(selected: selected, action: action) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary).lineLimit(1)
+                Text(detail).textStyle(.caption).foregroundStyle(XumColor.contentSecondary).lineLimit(1)
+            }
+            Spacer(minLength: 8)
+        }
     }
 }
 
@@ -334,37 +353,12 @@ struct SpeedControl: View {
     let shownTier: String?
     let onPick: (String) -> Void
 
-    private func row(_ title: String, detail: String, tier: String) -> some View {
-        let selected = shownTier == tier
-        return Button {
-            onPick(tier)
-        } label: {
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title).textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary).lineLimit(1)
-                    Text(detail).textStyle(.caption).foregroundStyle(XumColor.contentSecondary).lineLimit(1)
-                }
-                Spacer(minLength: 8)
-                Image(systemName: "checkmark")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(XumColor.contentPrimary)
-                    .opacity(selected ? 1 : 0)
-                    .accessibilityHidden(true)
-            }
-            .padding(.horizontal, 16)
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(selected ? .isSelected : [])
-    }
-
     var body: some View {
         VStack(spacing: 0) {
-            row("Fast mode", detail: "Faster responses at higher cost", tier: "priority")
+            ModeRow(title: "Fast mode", detail: "Faster responses at higher cost", selected: shownTier == "priority") { onPick("priority") }
             if ultrafast {
                 Divider().padding(.leading, 16)
-                row("Ultrafast mode", detail: "Fastest responses, highest cost", tier: "ultrafast")
+                ModeRow(title: "Ultrafast mode", detail: "Fastest responses, highest cost", selected: shownTier == "ultrafast") { onPick("ultrafast") }
             }
         }
         .overlay(alignment: .top) { Divider() }
@@ -379,28 +373,8 @@ struct ProControl: View {
     let onPick: () -> Void
 
     var body: some View {
-        Button {
-            onPick()
-        } label: {
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Pro mode").textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary).lineLimit(1)
-                    Text("More reliable on difficult tasks").textStyle(.caption).foregroundStyle(XumColor.contentSecondary).lineLimit(1)
-                }
-                Spacer(minLength: 8)
-                Image(systemName: "checkmark")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(XumColor.contentPrimary)
-                    .opacity(active ? 1 : 0)
-                    .accessibilityHidden(true)
-            }
-            .padding(.horizontal, 16)
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(active ? .isSelected : [])
-        .accessibilityLabel("Pro mode, more reliable on difficult tasks")
+        ModeRow(title: "Pro mode", detail: "More reliable on difficult tasks", selected: active, action: onPick)
+            .accessibilityLabel("Pro mode, more reliable on difficult tasks")
     }
 }
 

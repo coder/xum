@@ -451,7 +451,7 @@ struct WorkspaceTimelineTests {
         )
 
         #expect(loadedPages == 2)
-        if case .cancelled = result {
+        if case .stopped(.cancelled) = result {
             // expected
         } else {
             Issue.record("expected .cancelled when user drags mid-pagination, got \(result)")
@@ -506,7 +506,7 @@ struct WorkspaceTimelineTests {
             loadOlder: {},
             isCancelled: { false }
         )
-        if case .notFound = emptyResult {
+        if case .stopped(.notFound) = emptyResult {
             // expected
         } else {
             Issue.record("expected empty unrendered assistant message to return .notFound, got \(emptyResult)")
