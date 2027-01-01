@@ -325,12 +325,12 @@ struct WorkspaceDialogs: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .alert("Edit workspace title", isPresented: binding { if case .rename = $0 { true } else { false } }, presenting: renaming) { w in
+            .alert("Edit workspace title", isPresented: binding(renaming != nil), presenting: renaming) { w in
                 TextField("Title", text: $title)
                 Button("Cancel", role: .cancel) {}
                 Button("Save") { model.rename(w, to: title) }
             }
-            .confirmationDialog(archiveText?.title ?? "", isPresented: binding { if case .archive = $0 { true } else { false } },
+            .confirmationDialog(archiveText?.title ?? "", isPresented: binding(archiving != nil),
                                 titleVisibility: .visible, presenting: archiving) { pending in
                 Button(archiveText?.confirmLabel ?? "Archive", role: .destructive) {
                     Task { await model.performArchive(pending.0, acknowledging: pending.1) }
@@ -339,14 +339,14 @@ struct WorkspaceDialogs: ViewModifier {
             } message: { _ in
                 Text(archiveText?.message ?? "")
             }
-            .confirmationDialog(deleting.map { "Delete \($0.displayName)?" } ?? "", isPresented: binding { if case .delete = $0 { true } else { false } },
+            .confirmationDialog(deleting.map { "Delete \($0.displayName)?" } ?? "", isPresented: binding(deleting != nil),
                                 titleVisibility: .visible, presenting: deleting) { w in
                 Button("Delete", role: .destructive) { Task { await model.delete(w) } }
                 Button("Cancel", role: .cancel) {}
             } message: { _ in
                 Text("This permanently removes the workspace, its chat history and its local branch.")
             }
-            .alert(forceTitle, isPresented: binding { if case .forceDelete = $0 { true } else { false } }, presenting: forcing) { pending in
+            .alert(forceTitle, isPresented: binding(forcing != nil), presenting: forcing) { pending in
                 Button(pending.1.descendants.isEmpty ? "Force Delete" : "Delete Workspace and Descendants", role: .destructive) {
                     Task { await model.forceDelete(pending.0, pending.1) }
                 }
@@ -354,7 +354,7 @@ struct WorkspaceDialogs: ViewModifier {
             } message: { pending in
                 Text(Self.forceMessage(pending.1))
             }
-            .alert("\(unknown?.1.action.capitalized ?? "") workspace with unknown process activity?", isPresented: binding { if case .unknownProcesses = $0 { true } else { false } },
+            .alert("\(unknown?.1.action.capitalized ?? "") workspace with unknown process activity?", isPresented: binding(unknown != nil),
                    presenting: unknown) { pending in
                 Button("Accept risk and \(pending.1.action) workspace", role: .destructive) {
                     let paths = pending.2.map(\.recordPath)
@@ -372,16 +372,16 @@ struct WorkspaceDialogs: ViewModifier {
                      + pending.2.map { "\($0.recordPath): \($0.reason)" }.joined(separator: "\n")
                      + "\n\nCommands can still run. Continuing can cause data loss.")
             }
-            .alert(notice?.0 ?? "", isPresented: binding { if case .notice = $0 { true } else { false } }, presenting: notice) { _ in
+            .alert(notice?.0 ?? "", isPresented: binding(notice != nil), presenting: notice) { _ in
                 Button("OK", role: .cancel) {}
             } message: { Text($0.1) }
-            .sheet(isPresented: binding { if case .heartbeat = $0 { true } else { false } }) {
+            .sheet(isPresented: binding(heartbeat != nil)) {
                 if let w = heartbeat, let client = model.list?.client {
                     WorkspaceHeartbeatSheet(workspaceId: w.id, client: client)
                         .xumPresentationTheme()
                 }
             }
-            .sheet(isPresented: binding { if case .mcp = $0 { true } else { false } }) {
+            .sheet(isPresented: binding(mcp != nil)) {
                 if let w = mcp, let client = model.list?.client {
                     WorkspaceMCPSheet(workspace: w, client: client)
                         .xumPresentationTheme()
@@ -428,7 +428,7 @@ struct WorkspaceDialogs: ViewModifier {
         return parts.joined(separator: "\n\n")
     }
 
-    private func binding(_ matches: @escaping (WorkspaceDialog) -> Bool) -> Binding<Bool> {
-        Binding(get: { model.workspaceDialog.map(matches) == true }, set: { if !$0 { model.workspaceDialog = nil } })
+    private func binding(_ shown: @autoclosure @escaping () -> Bool) -> Binding<Bool> {
+        Binding(get: { shown() }, set: { if !$0 { model.workspaceDialog = nil } })
     }
 }
