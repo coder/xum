@@ -39,8 +39,9 @@ export function RowArrowSlot(props: { depth: number; isExpanded: boolean; testId
 
 /**
  * Folds or unfolds a workspace's nested rows without opening the workspace. The target covers the
- * row's full height; touch gets a wider one, over the status dot. Not a tab stop: the focused row
- * does the same with the left and right arrow keys.
+ * row's full height, so hover only brightens the arrow: a fill would be a slab against the avatar.
+ * With a mouse it ends before the avatar or status dot; touch gets a wider one, over them. Not a
+ * tab stop: the focused row does the same with the left and right arrow keys.
  */
 export function SubAgentArrow(props: {
   workspaceId: string;
@@ -58,7 +59,7 @@ export function SubAgentArrow(props: {
       aria-expanded={props.isUnfolded}
       aria-label={`${props.isUnfolded ? "Hide" : "Show"} sub-agents of ${props.title}`}
       data-testid={`sub-agents-arrow-${props.workspaceId}`}
-      className="text-muted hover:text-foreground hover:bg-hover absolute inset-y-0 z-30 flex w-6 cursor-pointer items-center justify-start rounded-sm border-none bg-transparent p-0 pl-[5px] [@media(pointer:coarse)]:w-9"
+      className="text-muted hover:text-foreground absolute inset-y-0 z-30 flex w-5 cursor-pointer items-center justify-start border-none bg-transparent p-0 pl-[5px] [@media(pointer:coarse)]:w-9"
       style={{ left: getSidebarArrowCenterX(props.depth) - ARROW_WIDTH_PX / 2 }}
       onKeyDown={stopKeyboardPropagation}
       onDoubleClick={(event) => event.stopPropagation()}
