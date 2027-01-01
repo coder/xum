@@ -357,10 +357,7 @@ enum Diff {
         if b.last?.isEmpty == true { b.removeLast() }
         if a.isEmpty, b.isEmpty { return [] }
         if a.count * b.count > 250_000 {
-            var out: [DiffLine] = []
-            for l in a { out.append(DiffLine(kind: .del, text: l)) }
-            for l in b { out.append(DiffLine(kind: .add, text: l)) }
-            return out
+            return a.map { DiffLine(kind: .del, text: $0) } + b.map { DiffLine(kind: .add, text: $0) }
         }
         let n = a.count, m = b.count
         var table = [[Int]](repeating: [Int](repeating: 0, count: m + 1), count: n + 1)
@@ -384,14 +381,6 @@ enum Diff {
                 j += 1
             }
         }
-        while i < n {
-            out.append(DiffLine(kind: .del, text: a[i]))
-            i += 1
-        }
-        while j < m {
-            out.append(DiffLine(kind: .add, text: b[j]))
-            j += 1
-        }
-        return out
+        return out + a[i...].map { DiffLine(kind: .del, text: $0) } + b[j...].map { DiffLine(kind: .add, text: $0) }
     }
 }
