@@ -401,35 +401,25 @@ struct AnalyticsRawResultView: View {
                 }
                 .frame(height: 260)
                 AnalyticsView.legend(rows.map { Self.text($0[xName]) })
-            case .line:
+            case .line, .area:
                 Chart {
                     // One series per y-axis, colored like the web's seriesLines (per axis, not
                     // row); series: keeps measures from being drawn as one connected line.
                     ForEach(Array(yNames.enumerated()), id: \.offset) { yAxisIndex, yAxis in
+                        let color = AnalyticsView.palette[yAxisIndex % AnalyticsView.palette.count]
                         ForEach(rows.indices, id: \.self) { rowIndex in
                             if let value = Self.number(rows[rowIndex][yAxis]) {
-                                LineMark(x: .value(xName, Self.text(rows[rowIndex][xName])),
-                                         y: .value(yAxis, value),
-                                         series: .value("Series", yAxis))
-                                    .foregroundStyle(AnalyticsView.palette[yAxisIndex % AnalyticsView.palette.count])
-                            }
-                        }
-                    }
-                }
-                .frame(height: 260)
-                AnalyticsView.legend(yNames)
-            case .area:
-                Chart {
-                    ForEach(Array(yNames.enumerated()), id: \.offset) { yAxisIndex, yAxis in
-                        ForEach(rows.indices, id: \.self) { rowIndex in
-                            if let value = Self.number(rows[rowIndex][yAxis]) {
-                                AreaMark(x: .value(xName, Self.text(rows[rowIndex][xName])),
-                                         y: .value(yAxis, value),
-                                         series: .value("Series", yAxis),
-                                         // Measures are independent (DynamicChart.tsx's areas have
-                                         // no stackId); Swift Charts stacks areas by default.
-                                         stacking: .unstacked)
-                                    .foregroundStyle(AnalyticsView.palette[yAxisIndex % AnalyticsView.palette.count].opacity(0.28))
+                                let x = PlottableValue.value(xName, Self.text(rows[rowIndex][xName]))
+                                let y = PlottableValue.value(yAxis, value)
+                                if chartType == .line {
+                                    LineMark(x: x, y: y, series: .value("Series", yAxis))
+                                        .foregroundStyle(color)
+                                } else {
+                                    // Measures are independent (DynamicChart.tsx's areas have
+                                    // no stackId); Swift Charts stacks areas by default.
+                                    AreaMark(x: x, y: y, series: .value("Series", yAxis), stacking: .unstacked)
+                                        .foregroundStyle(color.opacity(0.28))
+                                }
                             }
                         }
                     }
