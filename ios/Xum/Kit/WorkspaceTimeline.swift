@@ -5,12 +5,9 @@ import Foundation
 struct TimelineSource: Hashable, Sendable {
     var system: String
     var key: String?
+}
 
-    init(system: String, key: String? = nil) {
-        self.system = system
-        self.key = key
-    }
-
+extension TimelineSource {
     init?(json: JSONValue?) {
         guard let system = json?["system"]?.string, !system.isEmpty else { return nil }
         self.system = system
@@ -24,24 +21,6 @@ struct TimelineAnchor: Hashable, Sendable {
     var toolCallId: String?
     var taskId: String?
     var childWorkspaceId: String?
-
-    init(historySequence: Int? = nil, messageId: String? = nil, toolCallId: String? = nil,
-         taskId: String? = nil, childWorkspaceId: String? = nil) {
-        self.historySequence = historySequence
-        self.messageId = messageId
-        self.toolCallId = toolCallId
-        self.taskId = taskId
-        self.childWorkspaceId = childWorkspaceId
-    }
-
-    init?(json: JSONValue?) {
-        guard let obj = json?.object else { return nil }
-        self.historySequence = obj["historySequence"]?.int
-        self.messageId = obj["messageId"]?.string
-        self.toolCallId = obj["toolCallId"]?.string
-        self.taskId = obj["taskId"]?.string
-        self.childWorkspaceId = obj["childWorkspaceId"]?.string
-    }
 
     var hasTranscriptTarget: Bool {
         toolCallId != nil || messageId != nil || historySequence != nil
@@ -59,19 +38,25 @@ struct TimelineAnchor: Hashable, Sendable {
     }
 }
 
+extension TimelineAnchor {
+    init?(json: JSONValue?) {
+        guard let obj = json?.object else { return nil }
+        self.historySequence = obj["historySequence"]?.int
+        self.messageId = obj["messageId"]?.string
+        self.toolCallId = obj["toolCallId"]?.string
+        self.taskId = obj["taskId"]?.string
+        self.childWorkspaceId = obj["childWorkspaceId"]?.string
+    }
+}
+
 struct PromptCacheBlockData: Hashable, Sendable {
     var role: String
     var type: String
     var length: Int
     var toolName: String?
+}
 
-    init(role: String, type: String, length: Int, toolName: String? = nil) {
-        self.role = role
-        self.type = type
-        self.length = length
-        self.toolName = toolName
-    }
-
+extension PromptCacheBlockData {
     init?(json: JSONValue?) {
         guard let role = json?["role"]?.string, !role.isEmpty,
               let type = json?["type"]?.string, !type.isEmpty,
@@ -87,13 +72,9 @@ struct PromptCacheChangedOption: Hashable, Sendable {
     var key: String
     var previous: JSONValue?
     var next: JSONValue?
+}
 
-    init(key: String, previous: JSONValue? = nil, next: JSONValue? = nil) {
-        self.key = key
-        self.previous = previous
-        self.next = next
-    }
-
+extension PromptCacheChangedOption {
     init?(json: JSONValue?) {
         guard let obj = json?.object, let key = obj["key"]?.string, !key.isEmpty else { return nil }
         self.key = key
@@ -111,19 +92,9 @@ struct PromptCacheBreakData: Hashable, Sendable {
     var previous: PromptCacheBlockData
     var next: PromptCacheBlockData?
     var changedOptions: [PromptCacheChangedOption]?
+}
 
-    init(section: String, boundary: String, blockIndex: Int, previousBlockCount: Int, nextBlockCount: Int,
-         previous: PromptCacheBlockData, next: PromptCacheBlockData? = nil, changedOptions: [PromptCacheChangedOption]? = nil) {
-        self.section = section
-        self.boundary = boundary
-        self.blockIndex = blockIndex
-        self.previousBlockCount = previousBlockCount
-        self.nextBlockCount = nextBlockCount
-        self.previous = previous
-        self.next = next
-        self.changedOptions = changedOptions
-    }
-
+extension PromptCacheBreakData {
     init?(json: JSONValue?) {
         guard let section = json?["section"]?.string, !section.isEmpty,
               let boundary = json?["boundary"]?.string, !boundary.isEmpty,
@@ -163,32 +134,9 @@ struct TimelineEventData: Hashable, Sendable {
     var runId: String?
     var goalId: String?
     var promptCacheBreak: PromptCacheBreakData?
+}
 
-    init(model: String? = nil, mode: String? = nil, agentId: String? = nil, reason: String? = nil,
-         errorKind: String? = nil, durationMs: Double? = nil, title: String? = nil, digest: String? = nil,
-         description: String? = nil, category: String? = nil, usagePercent: Double? = nil,
-         newUsagePercent: Double? = nil, attempt: Int? = nil, delayMs: Double? = nil, scheduledAt: Double? = nil,
-         runId: String? = nil, goalId: String? = nil, promptCacheBreak: PromptCacheBreakData? = nil) {
-        self.model = model
-        self.mode = mode
-        self.agentId = agentId
-        self.reason = reason
-        self.errorKind = errorKind
-        self.durationMs = durationMs
-        self.title = title
-        self.digest = digest
-        self.description = description
-        self.category = category
-        self.usagePercent = usagePercent
-        self.newUsagePercent = newUsagePercent
-        self.attempt = attempt
-        self.delayMs = delayMs
-        self.scheduledAt = scheduledAt
-        self.runId = runId
-        self.goalId = goalId
-        self.promptCacheBreak = promptCacheBreak
-    }
-
+extension TimelineEventData {
     init?(json: JSONValue?) {
         guard let obj = json?.object else { return nil }
         self.model = obj["model"]?.string
@@ -223,19 +171,10 @@ struct TimelineEvent: Identifiable, Hashable, Sendable {
     var status: String?
     var data: TimelineEventData?
 
-    init(id: String, seq: Int, ts: Double, kind: String, source: TimelineSource,
-         anchor: TimelineAnchor? = nil, epoch: Int? = nil, status: String? = nil, data: TimelineEventData? = nil) {
-        self.id = id
-        self.seq = seq
-        self.ts = ts
-        self.kind = kind
-        self.source = source
-        self.anchor = anchor
-        self.epoch = epoch
-        self.status = status
-        self.data = data
-    }
+    var date: Date { Date(timeIntervalSince1970: ts / 1000) }
+}
 
+extension TimelineEvent {
     init?(json: JSONValue) {
         guard let id = json["id"]?.string, !id.isEmpty,
               let seq = json["seq"]?.int, seq > 0,
@@ -252,19 +191,14 @@ struct TimelineEvent: Identifiable, Hashable, Sendable {
         self.status = json["status"]?.string
         self.data = TimelineEventData(json: json["data"])
     }
-
-    var date: Date { Date(timeIntervalSince1970: ts / 1000) }
 }
 
 struct TimelinePreview: Hashable, Sendable {
     var role: String
     var textExcerpt: String
+}
 
-    init(role: String, textExcerpt: String) {
-        self.role = role
-        self.textExcerpt = textExcerpt
-    }
-
+extension TimelinePreview {
     init?(json: JSONValue) {
         guard let role = json["role"]?.string, let excerpt = json["textExcerpt"]?.string else { return nil }
         self.role = role

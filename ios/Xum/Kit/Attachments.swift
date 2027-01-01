@@ -45,17 +45,6 @@ nonisolated struct FilePart: Hashable, Sendable {
     var mediaType: String
     var filename: String?
 
-    init(url: String, mediaType: String, filename: String?) {
-        self.url = url
-        self.mediaType = mediaType
-        self.filename = filename
-    }
-
-    init?(json: JSONValue) {
-        guard let url = json["url"]?.string, let mediaType = json["mediaType"]?.string else { return nil }
-        self.init(url: url, mediaType: mediaType, filename: json["filename"]?.string)
-    }
-
     var json: JSONValue {
         var o: [String: JSONValue] = ["url": .string(url), "mediaType": .string(mediaType)]
         if let filename { o["filename"] = .string(filename) }
@@ -66,6 +55,13 @@ nonisolated struct FilePart: Hashable, Sendable {
     var data: Data? {
         guard url.hasPrefix("data:"), let comma = url.firstIndex(of: ","), url[..<comma].hasSuffix(";base64") else { return nil }
         return Data(base64Encoded: String(url[url.index(after: comma)...]))
+    }
+}
+
+nonisolated extension FilePart {
+    init?(json: JSONValue) {
+        guard let url = json["url"]?.string, let mediaType = json["mediaType"]?.string else { return nil }
+        self.init(url: url, mediaType: mediaType, filename: json["filename"]?.string)
     }
 }
 

@@ -118,20 +118,6 @@ struct GoalDefaults: Hashable, Sendable {
     var defaultTurnCap: Int?
     var alwaysRequireExplicitBudget: Bool
 
-    init(defaultBudgetCents: Int, defaultTurnCap: Int?, alwaysRequireExplicitBudget: Bool) {
-        self.defaultBudgetCents = defaultBudgetCents
-        self.defaultTurnCap = defaultTurnCap
-        self.alwaysRequireExplicitBudget = alwaysRequireExplicitBudget
-    }
-
-    init(json j: JSONValue?) {
-        let f = Self.fallback
-        defaultBudgetCents = j?["defaultBudgetCents"]?.int.flatMap { $0 >= 0 ? $0 : nil } ?? f.defaultBudgetCents
-        let cap = j?["defaultTurnCap"]
-        defaultTurnCap = cap == nil || cap?.isNull == true ? nil : cap?.int.flatMap { $0 > 0 ? $0 : nil } ?? f.defaultTurnCap
-        alwaysRequireExplicitBudget = j?["alwaysRequireExplicitBudget"]?.bool ?? f.alwaysRequireExplicitBudget
-    }
-
     var json: JSONValue {
         ["defaultBudgetCents": .number(Double(defaultBudgetCents)), "defaultTurnCap": defaultTurnCap.map { .number(Double($0)) } ?? .null,
          "alwaysRequireExplicitBudget": .bool(alwaysRequireExplicitBudget)]
@@ -162,18 +148,24 @@ struct GoalDefaults: Hashable, Sendable {
     }
 }
 
+extension GoalDefaults {
+    init(json j: JSONValue?) {
+        let f = Self.fallback
+        defaultBudgetCents = j?["defaultBudgetCents"]?.int.flatMap { $0 >= 0 ? $0 : nil } ?? f.defaultBudgetCents
+        let cap = j?["defaultTurnCap"]
+        defaultTurnCap = cap == nil || cap?.isNull == true ? nil : cap?.int.flatMap { $0 > 0 ? $0 : nil } ?? f.defaultTurnCap
+        alwaysRequireExplicitBudget = j?["alwaysRequireExplicitBudget"]?.bool ?? f.alwaysRequireExplicitBudget
+    }
+}
+
 /// The workspace's override of the global defaults (`workspace.goalDefaults`); nil fields inherit.
 struct GoalDefaultsOverride: Hashable, Sendable {
     var defaultBudgetCents: Int?
     var defaultTurnCap: Int?
     var alwaysRequireExplicitBudget: Bool?
+}
 
-    init(defaultBudgetCents: Int? = nil, defaultTurnCap: Int? = nil, alwaysRequireExplicitBudget: Bool? = nil) {
-        self.defaultBudgetCents = defaultBudgetCents
-        self.defaultTurnCap = defaultTurnCap
-        self.alwaysRequireExplicitBudget = alwaysRequireExplicitBudget
-    }
-
+extension GoalDefaultsOverride {
     init(json j: JSONValue?) {
         self.init(defaultBudgetCents: j?["defaultBudgetCents"]?.int, defaultTurnCap: j?["defaultTurnCap"]?.int,
                   alwaysRequireExplicitBudget: j?["alwaysRequireExplicitBudget"]?.bool)

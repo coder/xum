@@ -23,24 +23,6 @@ nonisolated struct InvocableSkill: Equatable, Sendable {
     /// The Agent Plugin that provides it.
     var pluginName: String?
 
-    init(name: String, description: String, scope: String, displayName: String? = nil, argumentHint: String? = nil, userInvocable: Bool? = nil,
-         pluginName: String? = nil) {
-        self.name = name
-        self.description = description
-        self.scope = scope
-        self.displayName = displayName
-        self.argumentHint = argumentHint
-        self.userInvocable = userInvocable
-        self.pluginName = pluginName
-    }
-
-    init?(json v: JSONValue, name override: String? = nil) {
-        guard let name = v["name"]?.string, let scope = v["scope"]?.string else { return nil }
-        self.init(name: override ?? name, description: v["description"]?.string ?? "", scope: scope,
-                  displayName: v["displayName"]?.string, argumentHint: v["argumentHint"]?.string,
-                  userInvocable: v["userInvocable"]?.bool, pluginName: v["pluginName"]?.string)
-    }
-
     /// `agentSkills.list`: the winning skills, then each shadowed plugin skill as `<plugin>:<name>`.
     static func list(_ result: JSONValue) -> [InvocableSkill] {
         let skills = (result["skills"]?.array ?? []).compactMap { InvocableSkill(json: $0) }
@@ -52,6 +34,15 @@ nonisolated struct InvocableSkill: Equatable, Sendable {
     }
 }
 
+nonisolated extension InvocableSkill {
+    init?(json v: JSONValue, name override: String? = nil) {
+        guard let name = v["name"]?.string, let scope = v["scope"]?.string else { return nil }
+        self.init(name: override ?? name, description: v["description"]?.string ?? "", scope: scope,
+                  displayName: v["displayName"]?.string, argumentHint: v["argumentHint"]?.string,
+                  userInvocable: v["userInvocable"]?.bool, pluginName: v["pluginName"]?.string)
+    }
+}
+
 /// A plugin's slash command (`PluginSlashCommandDescriptorSchema`): picking it inserts its expansion.
 nonisolated struct PluginSlashCommand: Equatable, Sendable {
     var name: String
@@ -59,19 +50,15 @@ nonisolated struct PluginSlashCommand: Equatable, Sendable {
     var expansion: String
     var pluginName: String
 
+}
+
+nonisolated extension PluginSlashCommand {
     init?(json v: JSONValue) {
         guard let name = v["name"]?.string, let expansion = v["expansion"]?.string, let plugin = v["pluginName"]?.string else { return nil }
         self.name = name
         description = v["description"]?.string
         self.expansion = expansion
         pluginName = plugin
-    }
-
-    init(name: String, description: String?, expansion: String, pluginName: String) {
-        self.name = name
-        self.description = description
-        self.expansion = expansion
-        self.pluginName = pluginName
     }
 }
 

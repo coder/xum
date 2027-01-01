@@ -452,16 +452,6 @@ struct ChatInstructions: Equatable, Sendable {
     var content: String
     var enabled: Bool
 
-    init(content: String, enabled: Bool) {
-        self.content = content
-        self.enabled = enabled
-    }
-
-    init(json: JSONValue) {
-        content = json["content"]?.string ?? ""
-        enabled = json["enabled"]?.bool ?? false
-    }
-
     /// isChatInstructionsActive: the chip shows only for enabled, non-blank instructions.
     var isActive: Bool { enabled && !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
@@ -469,6 +459,13 @@ struct ChatInstructions: Equatable, Sendable {
         let line = content.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "\n", omittingEmptySubsequences: false).first ?? ""
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         return trimmed.isEmpty ? "(blank first line)" : trimmed
+    }
+}
+
+extension ChatInstructions {
+    init(json: JSONValue) {
+        content = json["content"]?.string ?? ""
+        enabled = json["enabled"]?.bool ?? false
     }
 }
 
