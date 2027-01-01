@@ -9,11 +9,11 @@ struct PlanCard: View {
     /// The plan file's current text (`workspace.getPlanContent`), for the latest plan only:
     /// current calls keep the plan in that file, not in their input or result.
     var fileContent: String?
-    var onImplement: () -> Void = {}
-    /// Focuses the composer to ask for changes; the agent stays Plan. Hidden when nil.
-    var onRevise: (() -> Void)?
-    /// The web's Start Here (`workspace.replaceChatHistory`); hidden from the menu when nil.
-    var onStartHere: (() async throws -> Void)?
+    let onImplement: () -> Void
+    /// Focuses the composer to ask for changes; the agent stays Plan.
+    let onRevise: () -> Void
+    /// The web's Start Here (`workspace.replaceChatHistory`).
+    let onStartHere: () async throws -> Void
     /// A turn is running or the transcript is not caught up (the web's useStartHereGate).
     var startHereDisabled = false
 
@@ -77,7 +77,7 @@ struct PlanCard: View {
                 // Implement only a plan the user can read.
                 if canImplement, !markdown.isEmpty {
                     Button("Implement", action: onImplement).buttonStyle(CardChipStyle(kind: .primary))
-                    if let onRevise { Button("Revise", action: onRevise).buttonStyle(CardChipStyle(kind: .secondary)) }
+                    Button("Revise", action: onRevise).buttonStyle(CardChipStyle(kind: .secondary))
                 }
                 Spacer(minLength: 0)
                 moreMenu
@@ -106,10 +106,8 @@ struct PlanCard: View {
             if let planPath {
                 Button { UIPasteboard.general.string = planPath } label: { Label("Copy File Path", systemImage: "link") }
             }
-            if onStartHere != nil {
-                Button { confirmingStartHere = true } label: { Label("Start Here", systemImage: "text.line.first.and.arrowtriangle.forward") }
-                    .disabled(startHereDisabled)
-            }
+            Button { confirmingStartHere = true } label: { Label("Start Here", systemImage: "text.line.first.and.arrowtriangle.forward") }
+                .disabled(startHereDisabled)
         } label: {
             Image(systemName: "ellipsis")
                 .font(.system(size: 14, weight: .semibold))
@@ -123,7 +121,6 @@ struct PlanCard: View {
     }
 
     private func startHere() {
-        guard let onStartHere else { return }
         Task {
             do { try await onStartHere() } catch { startHereError = error.localizedDescription }
         }

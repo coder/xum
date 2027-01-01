@@ -229,7 +229,7 @@ struct MessageFooter: View {
     /// AssistantMessage's response fork; nil where the web hides it (scratch chats).
     var onFork: (() -> Void)?
     var forkDisabled = false
-    var onStartHere: (() -> Void)?
+    let onStartHere: () -> Void
     var startHereDisabled = false
     @Binding var showSource: Bool
 
@@ -242,10 +242,8 @@ struct MessageFooter: View {
                     .disabled(forkDisabled)
             }
             Menu {
-                if let onStartHere {
-                    Button(action: onStartHere) { Label("Start Here", systemImage: "text.line.first.and.arrowtriangle.forward") }
-                        .disabled(startHereDisabled)
-                }
+                Button(action: onStartHere) { Label("Start Here", systemImage: "text.line.first.and.arrowtriangle.forward") }
+                    .disabled(startHereDisabled)
                 Toggle(isOn: $showSource) { Label("Show Markdown source", systemImage: "doc.plaintext") }
             } label: {
                 Image(systemName: "ellipsis").font(.system(size: 13))
@@ -269,7 +267,7 @@ struct MessageFooter: View {
         return time.isEmpty ? model : "\(model) · \(time)"
     }
 
-    private func iconButton(_ symbol: String, _ label: String, action: @escaping () -> Void = {}) -> some View {
+    private func iconButton(_ symbol: String, _ label: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.system(size: 13))
