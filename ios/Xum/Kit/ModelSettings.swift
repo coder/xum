@@ -119,18 +119,13 @@ enum ModelSettings {
     }
 
     /// parseContextWindowTokensInput: nil for empty (inherit), .failure for a bad number.
-    static func parseContextWindow(_ text: String) -> Result<Int?, EditError> {
+    static func parseContextWindow(_ text: String) -> Result<Int?, SettingInputError> {
         let t = text.trimmingCharacters(in: .whitespaces)
         if t.isEmpty { return .success(nil) }
         guard let d = Double(t), d.isFinite, d == d.rounded(), d > 0, d < Double(Int.max) else {
-            return .failure(EditError("Context window must be a positive integer"))
+            return .failure(SettingInputError("Context window must be a positive integer"))
         }
         return .success(Int(d))
-    }
-
-    struct EditError: Error, Equatable {
-        let message: String
-        init(_ message: String) { self.message = message }
     }
 
     /// buildProviderModelEntry.
@@ -145,15 +140,15 @@ enum ModelSettings {
     /// handleSaveEdit: validates the edit and returns the provider's replacement list, with the
     /// edited entry in the original's place (appended when the original is gone).
     static func savingEdit(_ providers: JSONValue?, provider: String, originalId: String, newId: String,
-                           context: String, mappedTo: String) -> Result<[JSONValue], EditError> {
+                           context: String, mappedTo: String) -> Result<[JSONValue], SettingInputError> {
         let id = newId.trimmingCharacters(in: .whitespacesAndNewlines)
-        if id.isEmpty { return .failure(EditError("Model ID cannot be empty")) }
+        if id.isEmpty { return .failure(SettingInputError("Model ID cannot be empty")) }
         let ctx: Int?
         switch parseContextWindow(context) {
         case .success(let c): ctx = c
         case .failure(let e): return .failure(e)
         }
-        if id != originalId, let e = addError(providers, provider, id) { return .failure(EditError(e)) }
+        if id != originalId, let e = addError(providers, provider, id) { return .failure(SettingInputError(e)) }
         let mapped = mappedTo.trimmingCharacters(in: .whitespacesAndNewlines)
         let replacement = entry(id, contextWindowTokens: ctx, mappedToModel: mapped.isEmpty ? nil : mapped)
         var replaced = false

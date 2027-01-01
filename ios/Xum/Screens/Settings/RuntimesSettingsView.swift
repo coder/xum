@@ -11,7 +11,6 @@ struct RuntimesSettingsView: View {
     @State private var coderInfo: JSONValue?
     @State private var defaultDir: String?
     @State private var defaultDirFailed = false
-    @State private var actionError: String?
     /// Runtime writes not yet read back, per scope ("" is All), like the web's override cache.
     /// Every request sends the whole enablement map, so a toggle made while an earlier one saves
     /// must build on it, or it sends the old value back.
@@ -54,7 +53,6 @@ struct RuntimesSettingsView: View {
                     }
                 }
             }
-            if let actionError { Section { SettingsFooter(actionError).foregroundStyle(XumColor.destructive) } }
             defaultIsolationSection(projectPath: projectPath, effective: effective, current: effectiveDefault, disabled: rowsDisabled)
             rowsSection("Project isolation", "Where workspaces run. Local is always available.", RuntimeSettings.projectRows,
                         anchor: .projectIsolation,
@@ -94,8 +92,8 @@ struct RuntimesSettingsView: View {
             }
             SettingPicker(title: "Workspace",
                           options: RuntimeSettings.workspaceIsolations.filter { RuntimeSettings.workspaceEnabled(effective, $0) }.map { w in
-                              let reason = RuntimeSettings.unsupportedReason(.init(project: shown.project, workspace: w))
-                              return SettingOption(value: w, label: (RuntimeSettings.workspaceLabels[w] ?? w) + (reason == nil ? "" : " (not yet supported)"))
+                              let supported = RuntimeSettings.isSupported(.init(project: shown.project, workspace: w))
+                              return SettingOption(value: w, label: (RuntimeSettings.workspaceLabels[w] ?? w) + (supported ? "" : " (not yet supported)"))
                           },
                           selection: shown.workspace) { v in
                 await write(RuntimeSettings.defaultIsolationChange(.init(project: shown.project, workspace: v), projectPath: projectPath, effective: effective))
@@ -226,7 +224,6 @@ struct RuntimesSettingsView: View {
             held = (scope, pendingToken)
         }
         await s.send(call)
-        actionError = nil
         if let p = try? await s.perform(RuntimeCalls.listProjects) { projects = p }
         // Only the last write of a scope clears it: an earlier one reads back before the rest saved.
         if let held, pending[held.scope]?.token == held.token { pending[held.scope] = nil }

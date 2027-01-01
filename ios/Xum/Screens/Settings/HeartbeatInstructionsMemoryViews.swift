@@ -91,7 +91,7 @@ struct InstructionsSettingsView: View {
     }
 
     private func load() async {
-        guard let res = try? await model.serverSettings.perform(InstructionsCalls.listProjects) else { return }
+        guard let res = try? await model.serverSettings.perform(RuntimeCalls.listProjects) else { return }
         projects = InstructionsCalls.projects(res)
         if selected == nil || !projects.contains(where: { $0.path == selected }) { selected = projects.first?.path }
     }

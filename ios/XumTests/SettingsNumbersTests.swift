@@ -22,7 +22,7 @@ struct SettingsNumbersTests {
     }
 
     @Test func aContextWindowOfTwoToThe63IsRejected() {
-        #expect(ModelSettings.parseContextWindow("9223372036854775808") == .failure(ModelSettings.EditError("Context window must be a positive integer")))
+        #expect(ModelSettings.parseContextWindow("9223372036854775808") == .failure(SettingInputError("Context window must be a positive integer")))
         #expect(ModelSettings.parseContextWindow("200000") == .success(200_000))
     }
 

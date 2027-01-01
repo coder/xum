@@ -78,10 +78,6 @@ enum RuntimeSettings {
         }
     }
 
-    static func unsupportedReason(_ c: Isolation) -> String? {
-        isSupported(c) ? nil : "Not yet supported on \(projectLabels[c.project] ?? c.project) projects"
-    }
-
     static func nearestSupported(_ c: Isolation) -> Isolation {
         if isSupported(c) { return c }
         let w = ([defaultIsolation.workspace] + workspaceIsolations).first { isSupported(Isolation(project: c.project, workspace: $0)) }

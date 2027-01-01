@@ -193,10 +193,8 @@ enum MCPCalls {
         SettingsCall("mcpOauth/logout", ["serverUrl": .string(url)])
     }
 
-    static func startServerFlow(name: String, flowId: String, pending: (MCPServer.Transport, String)?) -> SettingsCall {
-        var o: [String: JSONValue] = ["serverName": .string(name), "flowId": .string(flowId)]
-        if let (t, url) = pending { o["pendingServer"] = ["transport": .string(t.rawValue), "url": .string(url)] }
-        return SettingsCall("mcpOauth/startServerFlow", .object(o))
+    static func startServerFlow(name: String, flowId: String) -> SettingsCall {
+        SettingsCall("mcpOauth/startServerFlow", ["serverName": .string(name), "flowId": .string(flowId)])
     }
 
     static func waitForServerFlow(_ flowId: String) -> SettingsCall {

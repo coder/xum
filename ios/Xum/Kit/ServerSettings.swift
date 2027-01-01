@@ -18,6 +18,12 @@ struct SettingOption: Hashable {
     let label: String
 }
 
+/// Why typed text is not a value a setting takes.
+struct SettingInputError: Error, Equatable {
+    let message: String
+    init(_ message: String) { self.message = message }
+}
+
 nonisolated extension JSONValue {
     /// RFC 7386 merge patch, as the server applies `config.updateUserPreferences` patches: objects
     /// merge key by key, `null` removes a key, anything else replaces.
