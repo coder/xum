@@ -168,9 +168,10 @@ const SHOW_INLINE_ACTIONS_ON_WIDE_TOUCH =
 // Flat-mode rows (design "2a"): the arrow in the left padding, a project avatar column and a
 // full-width text column. Rows keep
 // their background in `--row-bg` so the avatar dot's ring and the action scrim match it in every
-// state (rest, hover, focus, selected, menu open).
+// state (rest, hover, focus, selected, menu open). The transparent border keeps a gap between the
+// backgrounds of adjacent rows (hovered next to selected) without a dead zone for the pointer.
 const AVATAR_ROW_BASE_CLASSES =
-  "group/row relative grid grid-cols-[22px_minmax(0,1fr)] items-center gap-x-2.5 rounded-md py-2 pr-2 pl-[22px] select-none bg-(--row-bg) transition-colors duration-150";
+  "group/row relative grid grid-cols-[22px_minmax(0,1fr)] items-center gap-x-2.5 rounded-md border-y border-transparent bg-clip-padding py-[7px] pr-2 pl-[22px] select-none bg-(--row-bg) transition-colors duration-150";
 const AVATAR_ROW_ACTIVE_BG = "[--row-bg:var(--color-surface-secondary)]";
 const AVATAR_ROW_REST_BG =
   "[--row-bg:var(--color-surface-primary)] hover:[--row-bg:var(--color-surface-secondary)] focus-within:[--row-bg:var(--color-surface-secondary)]";
@@ -204,9 +205,9 @@ function RowActionOverlay(props: {
     <div
       className={cn(
         // The 24px buttons center on the title line. A one-line row centers its 18px title on the
-        // 22px avatar (title center 19px below the row top); a two-line row's title starts at the
-        // 8px padding edge (center 17px).
-        "absolute top-[7px] right-1.5 z-10 group-has-[[data-row-subtitle]]/row:top-[5px] flex items-center gap-1 pl-6 transition-opacity duration-100",
+        // 22px avatar (title center 19px below the row top); a two-line row's title starts 8px
+        // below the row top (center 17px). Offsets count from inside the row's 1px border.
+        "absolute top-[6px] right-1.5 z-10 group-has-[[data-row-subtitle]]/row:top-[4px] flex items-center gap-1 pl-6 transition-opacity duration-100",
         props.forceVisible === true
           ? "opacity-100"
           : cn(

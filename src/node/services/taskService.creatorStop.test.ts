@@ -1825,8 +1825,9 @@ describe("a creator's Stop and the work it delegated", () => {
         });
       }
       // The creator's drain waits out its read, so wait for the other one's wake alone, yielding
-      // to file I/O, which the fake timers leave running.
-      for (let tick = 0; tick < 2_000 && next.wakes().length === 0; tick++) {
+      // to file I/O, which the fake timers leave running. The fake timers freeze every clock, so
+      // the bound counts stats, with room for a runner whose stats outpace the drain.
+      for (let tick = 0; tick < 50_000 && next.wakes().length === 0; tick++) {
         await fsPromises.stat(fx.config.rootDir);
       }
       const whileStalled = next.wakes();
