@@ -78,10 +78,7 @@ nonisolated enum AnalyticsFormat {
     }
 
     /// A project's display name is its last path segment (analyticsUtils.ts formatProjectDisplayName).
-    static func projectDisplayName(_ path: String) -> String {
-        let segments = path.split(whereSeparator: { $0 == "/" || $0 == "\\" }).map(String.init)
-        return segments.last ?? path
-    }
+    static func projectDisplayName(_ path: String) -> String { path.lastPathSegment }
 
     private static let timeComponentPattern = try! NSRegularExpression(pattern: "(?:^|[ T])[0-9]{2}:[0-9]{2}")
     // Keep only the last locale for each fixed pattern. Never reconfigure an in-use formatter.

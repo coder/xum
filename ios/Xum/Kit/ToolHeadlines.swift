@@ -114,7 +114,3 @@ struct ToolHeadline: Equatable {
         path.split(separator: "/").last.map(String.init) ?? path
     }
 }
-
-private extension String {
-    var nilIfEmpty: String? { isEmpty ? nil : self }
-}

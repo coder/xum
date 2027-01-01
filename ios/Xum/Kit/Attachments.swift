@@ -196,8 +196,6 @@ nonisolated enum AttachmentRules {
     static let maxSvgChars = 50_000
     static let svgMediaType = "image/svg+xml"
     static let pdfMediaType = "application/pdf"
-    /// The characters encodeURIComponent leaves as they are.
-    private static let uriComponentSafe = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~*'()")
 
     private static let extensionMediaTypes: [String: String] = [
         "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif", "webp": "image/webp",
@@ -237,7 +235,7 @@ nonisolated enum AttachmentRules {
         if mediaType == svgMediaType {
             let text = String(decoding: data, as: UTF8.self)
             if text.count > maxSvgChars { throw Failure.svgTooLong(text.count) }
-            let encoded = text.addingPercentEncoding(withAllowedCharacters: uriComponentSafe) ?? ""
+            let encoded = text.addingPercentEncoding(withAllowedCharacters: .uriComponentAllowed) ?? ""
             return DraftAttachment(kind: .provider(url: "data:\(svgMediaType),\(encoded)"), mediaType: mediaType, filename: name)
         }
         guard mediaType.hasPrefix("image/") else {

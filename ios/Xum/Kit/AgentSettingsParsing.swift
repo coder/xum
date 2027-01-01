@@ -21,8 +21,7 @@ enum HeartbeatSettings {
 
     /// Trimmed; an empty prompt clears it.
     static func promptCall(_ draft: String) -> SettingsCall {
-        let t = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        return SettingsCall("config/updateHeartbeatDefaultPrompt", ["defaultPrompt": .optional(t.isEmpty ? nil : t)])
+        SettingsCall("config/updateHeartbeatDefaultPrompt", ["defaultPrompt": .optional(draft.trimmed.nilIfEmpty)])
     }
 }
 

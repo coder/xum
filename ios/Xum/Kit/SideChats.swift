@@ -20,10 +20,7 @@ enum SideChats {
         let chats = workspaces
             .filter { $0.isSideChat && $0.parentWorkspaceId == parentId }
             .sorted { ($0.raw["createdAt"]?.string ?? "") > ($1.raw["createdAt"]?.string ?? "") }
-        let labels = chats.map { w in
-            if let t = w.title, !t.isEmpty { return t }
-            return initialTitle
-        }
+        let labels = chats.map { $0.title?.nilIfEmpty ?? initialTitle }
         var total: [String: Int] = [:]
         for label in labels { total[label, default: 0] += 1 }
         var seen: [String: Int] = [:]
