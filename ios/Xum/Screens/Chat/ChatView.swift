@@ -528,7 +528,8 @@ struct ChatView: View {
                                       aiSettingsByAgent: workspace?.raw["aiSettingsByAgent"])
     }
 
-    private func rememberPick() {
+    /// `deliberate` marks the dimension the user picked by hand.
+    private func rememberPick(_ deliberate: WritableKeyPath<ComposerChoiceMemory.Choice, Bool>? = nil) {
         settingsEdited = true
         var pick = ComposerChoiceMemory.Choice(agent: agent, model: pickedModel, thinking: thinking, selection: selection)
         // Deliberate picks stay the pending intent for the same agent; an agent switch re-resolves
@@ -539,6 +540,7 @@ struct ChatView: View {
             pick.thinkingPicked = old.thinkingPicked
             pick.reasoningPicked = old.reasoningPicked
         }
+        if let deliberate { pick[keyPath: deliberate] = true }
         choices.picks[workspaceId] = pick
     }
 
@@ -586,8 +588,7 @@ struct ChatView: View {
     /// next send's reasoning mode from the selection like the tier does.
     private func pickPro() {
         selection.reasoningMode = ReasoningModes.toggledMode(from: proRows.shownMode, target: "pro")
-        rememberPick()
-        choices.picks[workspaceId]?.reasoningPicked = true
+        rememberPick(\.reasoningPicked)
     }
 
     /// The deliberate picks' intent for the next send (getAiSelectionIntentForSendOptions); nil
@@ -609,8 +610,7 @@ struct ChatView: View {
 
     private func setSpeed(_ next: String) {
         selection.serviceTier = next
-        rememberPick()
-        choices.picks[workspaceId]?.tierPicked = true
+        rememberPick(\.tierPicked)
         if let store, store.isStreaming { store.setActiveTurnServiceTier(next) }
     }
 
@@ -1270,7 +1270,7 @@ struct ChatView: View {
                     // Each agent has its own saved model and thinking, as Implement applies them.
                     agent: Binding(get: { agent }, set: { if $0 != agent { applySettings(for: $0); rememberPick() } }),
                     // A concrete pick ends Auto for its dimension, as the web composer's pick does.
-                    modelId: Binding(get: { modelId }, set: { pickedModel = $0; selection.autoModel = false; rememberPick(); choices.picks[workspaceId]?.modelPicked = true }),
+                    modelId: Binding(get: { modelId }, set: { pickedModel = $0; selection.autoModel = false; rememberPick(\.modelPicked) }),
                     thinking: Binding(get: { effectiveThinking }, set: { thinking = $0; selection.autoThinking = false; rememberPick() }),
                     agents: store.agents,
                     // The Auto row turns Auto back on and keeps the current model as the fallback.
@@ -1308,8 +1308,7 @@ struct ChatView: View {
                     // a model row applies is not a pick (web setThinkingLevel, ThinkingContext.tsx:90,
                     // vs setWorkspaceModelWithOrigin, modelChange.ts:96, which marks only model).
                     onPickThinking: { level in
-                        rememberPick()
-                        choices.picks[workspaceId]?.thinkingPicked = true
+                        rememberPick(\.thinkingPicked)
                         // Mid-turn nudge with the picked level (not the stale binding value): the
                         // new level also applies to the running turn's next step (web
                         // requestActiveTurnThinkingLevel, best effort, silent on errors).
@@ -1651,8 +1650,7 @@ struct ChatView: View {
         guard await session?.prepareModelSelection(newModel, typed: typed, model: model) == true else { return }
         pickedModel = newModel
         selection.autoModel = false
-        rememberPick()
-        choices.picks[workspaceId]?.modelPicked = true
+        rememberPick(\.modelPicked)
         store.notice("Model changed to \(newModel)")
     }
 
