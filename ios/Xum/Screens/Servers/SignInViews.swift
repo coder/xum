@@ -488,12 +488,7 @@ struct GitHubCodeView: View {
 
     /// Swaps this screen for another in its stack, so Back still returns to the choice.
     private func replace(with route: ServersRoute) {
-        switch stack {
-        case .welcome: model.welcomePath = Array(model.welcomePath.dropLast()) + [route]
-        case .servers: model.serversPath = Array(model.serversPath.dropLast()) + [route]
-        case .signIn: model.signInPath = Array(model.signInPath.dropLast()) + [route]
-        case .signInSheet: model.signInSheetPath = Array(model.signInSheetPath.dropLast()) + [route]
-        }
+        model[keyPath: stack.path] = Array(model[keyPath: stack.path].dropLast()) + [route]
     }
 }
 
