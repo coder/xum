@@ -181,12 +181,11 @@ final class GitHubSignIn {
     private(set) var phase: Phase = .idle
     let client: ServerLoginClient
     /// The server this sign-in is for, so a screen rebuilt by a fold picks up the same flow.
-    let serverURL: URL
+    var serverURL: URL { client.baseURL }
     private var task: Task<Void, Never>?
 
     init(client: ServerLoginClient) {
         self.client = client
-        serverURL = client.baseURL
     }
 
     /// `onSession` stores the session; it returns an error when that failed (Keychain).

@@ -151,7 +151,8 @@ struct NewChatView: View {
                         .accessibilityLabel("Cancel")
                 }
             }
-            .confirmationDialog(trustPrompt.map { "Trust \($0.project.name) on this server?" } ?? "", isPresented: trustBinding,
+            .confirmationDialog(trustPrompt.map { "Trust \($0.project.name) on this server?" } ?? "",
+                                isPresented: Binding(get: { trustPrompt != nil }, set: { if !$0 { trustPrompt = nil } }),
                                 titleVisibility: .visible, presenting: trustPrompt) { pending in
                 Button("Trust and Create") { Task { await trustAndCreate(pending) } }
                 Button("Cancel", role: .cancel) {}
@@ -710,10 +711,6 @@ struct NewChatView: View {
             let failures = outcomes.compactMap { o -> String? in if case .failure(let e) = o { e.localizedDescription } else { nil } }
             if let f = failures.first ?? error { self.error = f }
         }
-    }
-
-    private var trustBinding: Binding<Bool> {
-        Binding(get: { trustPrompt != nil }, set: { if !$0 { trustPrompt = nil } })
     }
 
     private func trustAndCreate(_ pending: PendingTrust) async {
