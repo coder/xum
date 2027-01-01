@@ -332,26 +332,29 @@ struct QuestionCard: View {
         }
     }
 
-    private var header: some View {
-        HStack(spacing: 8) {
-            topicChip(q.header)
-            Spacer(minLength: 8)
-            Text("\(index + 1) of \(question.questions.count)")
-                .textStyle(.meta)
-                .monospacedDigit()
-                .foregroundStyle(XumColor.contentSecondary)
-            Image(systemName: "chevron.down")
-                .textStyle(.meta)
-                .foregroundStyle(XumColor.contentSecondary)
+    private var headerButton: some View {
+        Button(action: onToggle) {
+            HStack(spacing: 8) {
+                topicChip(q.header)
+                Spacer(minLength: 8)
+                pageCount(chevron: "chevron.down")
+            }
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Question card")
+        .accessibilityValue("Expanded")
+        .accessibilityHint("Collapses the question card")
     }
 
-    private var headerButton: some View {
-        Button(action: onToggle) { header.contentShape(Rectangle()) }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Question card")
-            .accessibilityValue("Expanded")
-            .accessibilityHint("Collapses the question card")
+    @ViewBuilder private func pageCount(chevron: String) -> some View {
+        Text("\(index + 1) of \(question.questions.count)")
+            .textStyle(.meta)
+            .monospacedDigit()
+            .foregroundStyle(XumColor.contentSecondary)
+        Image(systemName: chevron)
+            .textStyle(.meta)
+            .foregroundStyle(XumColor.contentSecondary)
     }
 
     /// The card collapsed to one bar: topic, the first question, "1 of N" and the chevron.
@@ -365,13 +368,7 @@ struct QuestionCard: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Spacer(minLength: 8)
-                Text("\(index + 1) of \(question.questions.count)")
-                    .textStyle(.meta)
-                    .monospacedDigit()
-                    .foregroundStyle(XumColor.contentSecondary)
-                Image(systemName: "chevron.up")
-                    .textStyle(.meta)
-                    .foregroundStyle(XumColor.contentSecondary)
+                pageCount(chevron: "chevron.up")
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 13)
