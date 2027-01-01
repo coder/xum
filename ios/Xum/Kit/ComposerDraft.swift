@@ -434,7 +434,7 @@ final class ComposerDraft {
         }
         triggerResolution()
         guard retained.count < sendIds.count else { return }
-        let rest = withoutRetainedSends(retained, text: pending.text, attachments: pending.attachments)
+        let rest = withoutSends(pendingSends.filter { retained.contains($0.sendId) }, text: pending.text, attachments: pending.attachments)
         setText(Self.join(rest.text, text))
         addAttachmentsInFront(rest.attachments)
     }
@@ -444,12 +444,8 @@ final class ComposerDraft {
         updateAttachments { added + $0 }
     }
 
-    /// DraftStore.withoutRetainedSends: what a restored input holds beyond these pending sends.
+    /// DraftStore.withoutRetainedSends: what a restored input holds beyond these sends.
     /// Text goes only where removeSentText finds it, file parts by url, staged files by path.
-    func withoutRetainedSends(_ sendIds: [String], text input: String, attachments input2: [DraftAttachment]) -> (text: String, attachments: [DraftAttachment]) {
-        withoutSends(pendingSends.filter { sendIds.contains($0.sendId) }, text: input, attachments: input2)
-    }
-
     private func withoutSends(_ sends: [PendingSend], text input: String, attachments input2: [DraftAttachment]) -> (text: String, attachments: [DraftAttachment]) {
         var text = input
         var rest = input2
@@ -699,20 +695,22 @@ final class ComposerDraft {
     }
 
     private func issue(_ send: PendingSend) async {
-        var reply: String?
-        do {
-            _ = try await call("workspace/sendMessage", await sendMessageBody(send))
-        } catch {
-            reply = error.localizedDescription
-        }
+        let reply = await attempt(send)
         issuing.remove(send.sendId)
         unconfirmed.removeValue(forKey: send.sendId)
         settling[send.sendId] = .some(nil)
         await resolve()
-        if let accepted = definitiveOutcome(send.sendId, reply: reply, status: settling[send.sendId] ?? nil) {
-            settleOutcome(send.sendId, accepted)
+        settleAttempt(send.sendId, reply: reply)
+    }
+
+    /// Sends the stored request; what its failure said, if it failed.
+    private func attempt(_ send: PendingSend) async -> String? {
+        do {
+            _ = try await call("workspace/sendMessage", await sendMessageBody(send))
+            return nil
+        } catch {
+            return error.localizedDescription
         }
-        reportRefusal(send.sendId, reply: reply)
     }
 
     private var outcomes: [String: Bool] = [:]
@@ -742,8 +740,9 @@ final class ComposerDraft {
     }
 
     /// Reads the answer the lookup after an attempt recorded, and reports a refusal once.
-    private func reportRefusal(_ sendId: String, reply: String?) {
+    private func settleAttempt(_ sendId: String, reply: String?) {
         let status = settling.removeValue(forKey: sendId) ?? nil
+        if let accepted = definitiveOutcome(sendId, reply: reply, status: status) { settleOutcome(sendId, accepted) }
         if status == "not-accepted", !discardedIds.contains(sendId) {
             onNotAccepted?(reply ?? "The server did not take the message.", sendId)
         }
@@ -921,12 +920,7 @@ final class ComposerDraft {
                     issuing.remove(send.sendId)
                     resending.removeValue(forKey: send.sendId)
                 }
-                var reply: String?
-                do {
-                    _ = try await call("workspace/sendMessage", await sendMessageBody(send))
-                } catch {
-                    reply = error.localizedDescription
-                }
+                let reply = await attempt(send)
                 settling[send.sendId] = .some(nil)
                 replies.append((send.sendId, reply))
             } catch {
@@ -934,10 +928,7 @@ final class ComposerDraft {
             }
         }
         if !retriesStopped { await resolve() }
-        for r in replies {
-            if let accepted = definitiveOutcome(r.sendId, reply: r.reply, status: settling[r.sendId] ?? nil) { settleOutcome(r.sendId, accepted) }
-            reportRefusal(r.sendId, reply: r.reply)
-        }
+        for r in replies { settleAttempt(r.sendId, reply: r.reply) }
     }
 
     /// Stop: no automatic re-send or lookup until the next load, reconnect or send. A send or

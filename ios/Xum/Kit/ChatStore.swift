@@ -39,6 +39,7 @@ enum ChatPart: Hashable, Sendable, Identifiable {
         case .tool(let t): t.id
         }
     }
+    var tool: ToolCall? { if case .tool(let t) = self { t } else { nil } }
 }
 
 enum ChatRole: String, Sendable { case user, assistant, system }
@@ -100,7 +101,7 @@ struct ChatMessage: Identifiable, Hashable, Sendable {
             return text.rangeOfCharacter(from: .whitespacesAndNewlines.inverted) != nil
         }
     }
-    var tools: [ToolCall] { parts.compactMap { if case .tool(let t) = $0 { return t }; return nil } }
+    var tools: [ToolCall] { parts.compactMap(\.tool) }
 }
 
 /// What the server left out of a long turn so that a chat opens on its newest steps
@@ -122,7 +123,7 @@ extension ChatMessage {
         guard let through = earlier?.through, let cut = held.parts.firstIndex(where: { $0.id == through }) else { return }
         let kept = held.parts[...cut]
         // Its result is in the server's copy only.
-        guard !kept.contains(where: { if case .tool(let t) = $0 { t.state == .running } else { false } }) else { return }
+        guard !kept.contains(where: { $0.tool?.state == .running }) else { return }
         parts = kept + parts
         earlier = held.earlier
         files = held.files + files.filter { !held.files.contains($0) }
@@ -591,8 +592,7 @@ class ChatReplay {
             mutate(ev["messageId"]?.string) { m in
                 if let parts = ev["parts"]?.array {
                     // Keep the end times measured live; the persisted parts have none.
-                    var live: [String: ToolCall] = [:]
-                    for case .tool(let t) in m.parts { live[t.id] = t }
+                    let live = Dictionary(m.tools.map { ($0.id, $0) }) { $1 }
                     let watched = m
                     m.earlier = Self.earlierSteps(ev["earlier"], messageId: m.id, forDisplay: forDisplay)
                     var parsed = Self.parseTimedParts(parts, messageId: Self.partsId(m.id, after: m.earlier), forDisplay: forDisplay)
@@ -840,7 +840,7 @@ class ChatReplay {
         let calls = parseTimedParts(json?["parts"]?.array ?? [], messageId: messageId, forDisplay: forDisplay).parts
         return EarlierSteps(through: through, count: json?["count"]?.int ?? 0, steps: json?["steps"]?.int ?? 0,
                             hasText: json?["hasText"]?.bool == true,
-                            calls: calls.compactMap { if case .tool(let t) = $0 { t } else { nil } })
+                            calls: calls.compactMap(\.tool))
     }
 
     /// Puts a page of `history.earlierParts` in front of the steps it was cut from. False when the
@@ -883,7 +883,7 @@ class ChatReplay {
                 t.isTrimmed = p["trimmed"]?.bool == true
                 prepareResult(&t, forDisplay: forDisplay)
                 // A persisted part has no end time; the next call the model emitted came after this result.
-                if let prev = out.lastIndex(where: { if case .tool = $0 { true } else { false } }),
+                if let prev = out.lastIndex(where: { $0.tool != nil }),
                    case .tool(var pt) = out[prev], pt.state != .running, pt.endedAt == nil,
                    let s = pt.startedAt, let next = date(p["timestamp"]), next >= s {
                     pt.endedAt = next
@@ -1429,8 +1429,7 @@ final class ChatStore: ChatReplay {
         loadingOlder = true
         defer { loadingOlder = false }
         do {
-            let res = try await call("workspace/history/loadMore", [
-                "workspaceId": .string(workspaceId),
+            let res = try await ask("workspace/history/loadMore", [
                 "cursor": ["beforeHistorySequence": .number(Double(seq)), "beforeMessageId": .string(first.id)], "detail": "trimmed", "recentSteps": true,
             ])
             // A replay that began meanwhile rebuilt the rows: this page no longer joins the oldest one.
@@ -1466,9 +1465,7 @@ final class ChatStore: ChatReplay {
 
     private func fetchEarlier(_ messageId: String, before cut: EarlierSteps) async -> Bool {
         do {
-            let page = try await call("workspace/history/earlierParts", [
-                "workspaceId": .string(workspaceId), "messageId": .string(messageId), "throughToolCallId": .string(cut.through),
-            ])
+            let page = try await ask("workspace/history/earlierParts", ["messageId": .string(messageId), "throughToolCallId": .string(cut.through)])
             // Null: the call the cut was named by is gone. The steps are missing, not loaded.
             guard !page.isNull else { throw APIError.rejected("These steps are no longer in the chat's history.") }
             return addEarlier(page, to: messageId, before: cut)
@@ -1487,6 +1484,12 @@ final class ChatStore: ChatReplay {
     }
 
     // MARK: - Actions
+
+    /// A call about this workspace: `fields` with its id.
+    @discardableResult
+    private func ask(_ procedure: String, _ fields: [String: JSONValue] = [:]) async throws -> JSONValue {
+        try await call(procedure, .object(fields.merging(["workspaceId": .string(workspaceId)]) { $1 }))
+    }
 
     /// The draft takes the typed text, but sends the skill expansion or one-shot if present.
     /// `taken` releases the composer. `settled` checks off the reviews only if the backend
@@ -1646,7 +1649,7 @@ final class ChatStore: ChatReplay {
 
     private func sendPartBatch(_ messageId: String) async -> [JSONValue]? {
         guard let parts = partBatches.removeValue(forKey: messageId)?.parts else { return nil }
-        return try? await call("workspace/history/getParts", ["workspaceId": .string(workspaceId), "messageId": .string(messageId), "parts": .array(parts)]).array
+        return try? await ask("workspace/history/getParts", ["messageId": .string(messageId), "parts": .array(parts)]).array
     }
 
     /// Fetches a call's payloads; false when they could not be read.
@@ -1763,7 +1766,7 @@ final class ChatStore: ChatReplay {
 
     /// The server's fence, if it covers exactly the rows held here.
     private func fetchFence(_ messageId: String) async -> JSONValue? {
-        let reply = try? await call("workspace/history/editFence", ["workspaceId": .string(workspaceId), "editMessageId": .string(messageId)])
+        let reply = try? await ask("workspace/history/editFence", ["editMessageId": .string(messageId)])
         guard let fence = reply?["data"], let held = evidence.precondition(editing: messageId, streamingId: streamingMessageId),
               ["rangeStartMessageId", "newestMessageId", "rangeRowCount"].allSatisfy({ fence[$0] == held[$0] }) else { return nil }
         return fence
@@ -1832,7 +1835,7 @@ final class ChatStore: ChatReplay {
         beginStartingTurn(sendId: sendId)
         var refusal: String?
         do {
-            _ = try await call("workspace/sendMessage", ["workspaceId": .string(workspaceId), "message": .string(message), "options": .object(options)])
+            try await ask("workspace/sendMessage", ["message": .string(message), "options": .object(options)])
         } catch APIError.rejected(let reason) {
             // Other refusals can come after the server already replaced the history (a later
             // step failed): the send's status decides, as for a lost reply.
@@ -1861,8 +1864,13 @@ final class ChatStore: ChatReplay {
     }
 
     private func sendAccepted(_ sendId: String) async -> Bool {
-        guard let v = try? await call("workspace/getSendStatus", ["workspaceId": .string(workspaceId), "sendIds": [.string(sendId)]]) else { return false }
-        return ((v["data"] ?? v)["statuses"]?.array ?? []).contains { $0["status"]?.string == "accepted" }
+        await sendStatuses([sendId]).contains("accepted")
+    }
+
+    /// The server's answers for these sends; none when it could not be asked.
+    private func sendStatuses(_ sendIds: [String]) async -> [String] {
+        guard let v = try? await ask("workspace/getSendStatus", ["sendIds": .array(sendIds.map { .string($0) })]) else { return [] }
+        return ((v["data"] ?? v)["statuses"]?.array ?? []).compactMap { $0["status"]?.string }
     }
 
     private func rereadTranscript() {
@@ -1875,18 +1883,17 @@ final class ChatStore: ChatReplay {
     /// against it, or ends if its message is gone (its text stays in the composer).
     private func recaptureEdit() {
         guard caughtUp, let e = editing, e.precondition == nil, !pagingToEdit else { return }
-        if evidence.isTrimmed(from: e.historySequence), evidence.precondition(editing: e.messageId, streamingId: streamingMessageId) != nil {
+        // A compaction or reset that came meanwhile is in the new fence: Send asks again.
+        func refence(_ fence: JSONValue) {
+            editing?.precondition = fence
+            editing?.crossesBoundary = boundary(after: e.historySequence)
+        }
+        if let held = evidence.precondition(editing: e.messageId, streamingId: streamingMessageId) {
+            guard evidence.isTrimmed(from: e.historySequence) else { return refence(held) }
             Task { [weak self] in
                 guard let self, let fence = await fetchFence(e.messageId), editing?.messageId == e.messageId, editing?.precondition == nil else { return }
-                editing?.precondition = fence
-                editing?.crossesBoundary = boundary(after: e.historySequence)
+                refence(fence)
             }
-            return
-        }
-        if let p = evidence.precondition(editing: e.messageId, streamingId: streamingMessageId) {
-            editing?.precondition = p
-            // A compaction or reset that came meanwhile is in the new fence: Send asks again.
-            editing?.crossesBoundary = boundary(after: e.historySequence)
             return
         }
         // The replay holds the latest epoch only: an edit of an older one pages back to it first.
@@ -1979,7 +1986,7 @@ final class ChatStore: ChatReplay {
 
     private func clearQueue() async -> Error? {
         do {
-            _ = try await call("workspace/clearQueue", ["workspaceId": .string(workspaceId)])
+            try await ask("workspace/clearQueue")
             return nil
         } catch {
             return error
@@ -1990,10 +1997,8 @@ final class ChatStore: ChatReplay {
 
     /// Where a queued message's sends are now; nil when that cannot be told.
     private func queuedFate(_ q: QueuedMessage) async -> QueuedFate? {
-        guard !q.sendIds.isEmpty,
-              let v = try? await call("workspace/getSendStatus", ["workspaceId": .string(workspaceId), "sendIds": .array(q.sendIds.map { .string($0) })])
-        else { return nil }
-        let statuses = ((v["data"] ?? v)["statuses"]?.array ?? []).compactMap { $0["status"]?.string }
+        guard !q.sendIds.isEmpty else { return nil }
+        let statuses = await sendStatuses(q.sendIds)
         if statuses.contains("accepted") { return .sent }
         if statuses.contains("pending") { return .held }
         return statuses.contains("not-accepted") ? .gone : nil
@@ -2003,7 +2008,7 @@ final class ChatStore: ChatReplay {
         guard let q = queued else { return }
         queuedActionError = nil
         do {
-            let r = try await call("workspace/setQueuedMessageDispatchMode", ["workspaceId": .string(workspaceId), "queueDispatchMode": .string(mode.rawValue)])
+            let r = try await ask("workspace/setQueuedMessageDispatchMode", ["queueDispatchMode": .string(mode.rawValue)])
             if r["data"]?.bool == false { queuedActionError = (q.id, "The queued message is no longer available.") }
         } catch {
             queuedActionError = (q.id, error.localizedDescription)
@@ -2017,7 +2022,7 @@ final class ChatStore: ChatReplay {
         queuedActionError = nil
         sendingQueuedNowId = q.id
         do {
-            _ = try await call("workspace/interruptStream", ["workspaceId": .string(workspaceId), "options": ["sendQueuedImmediately": true]])
+            try await ask("workspace/interruptStream", ["options": ["sendQueuedImmediately": true]])
         } catch {
             if sendingQueuedNowId == q.id { sendingQueuedNowId = nil }
             queuedActionError = (q.id, error.localizedDescription)
@@ -2031,10 +2036,10 @@ final class ChatStore: ChatReplay {
 
     /// The slash menu's sources, as the web composer loads them for a workspace.
     func loadSlashSources() async {
-        if let r = try? await call("agentSkills/list", ["workspaceId": .string(workspaceId)]) {
+        if let r = try? await ask("agentSkills/list") {
             skills = InvocableSkill.list(r)
         }
-        if let r = try? await call("workspace/plugins/slashCommands/list", ["workspaceId": .string(workspaceId)]) {
+        if let r = try? await ask("workspace/plugins/slashCommands/list") {
             pluginCommands = (r.array ?? []).compactMap(PluginSlashCommand.init(json:))
         }
     }
@@ -2066,11 +2071,11 @@ final class ChatStore: ChatReplay {
         guard caughtUp else { return report(Self.transcriptLoading) }
         await runCommand(typed: typed) {
             if soft {
-                let r = try await call("workspace/resetContext", ["workspaceId": .string(workspaceId)])
+                let r = try await ask("workspace/resetContext")
                 if r["data"]?.string == "reset" { draft.setAttachments([]) }
                 return r["data"]?.string == "noop" ? "No context to reset" : "Context reset; history preserved"
             }
-            _ = try await call("workspace/truncateHistory", ["workspaceId": .string(workspaceId), "percentage": .number(1)])
+            try await ask("workspace/truncateHistory", ["percentage": .number(1)])
             draft.setAttachments([])
             return "Chat history cleared"
         }
@@ -2111,11 +2116,11 @@ final class ChatStore: ChatReplay {
     /// so the set does not drop it.
     func setHeartbeat(minutes: Int?, typed: String) async {
         await runCommand(typed: typed) {
-            let current = try? await call("workspace/heartbeat/get", ["workspaceId": .string(workspaceId)])
-            var body: [String: JSONValue] = ["workspaceId": .string(workspaceId), "enabled": .bool(minutes != nil)]
+            let current = try? await ask("workspace/heartbeat/get")
+            var body: [String: JSONValue] = ["enabled": .bool(minutes != nil)]
             if let minutes { body["intervalMs"] = .number(Double(minutes * 60_000)) }
             if let message = current?["message"], !message.isNull { body["message"] = message }
-            _ = try await call("workspace/heartbeat/set", .object(body))
+            try await ask("workspace/heartbeat/set", body)
             return minutes.map { "Heartbeat set to every \($0) minutes" } ?? "Heartbeat disabled"
         }
     }
@@ -2124,8 +2129,8 @@ final class ChatStore: ChatReplay {
     /// continues the agent with `options` when the run ends.
     func startWorkflow(scriptPath: String, args: JSONValue, options: [String: JSONValue], typed: String) async {
         await runCommand(typed: typed) {
-            _ = try await call("workflows/start", [
-                "workspaceId": .string(workspaceId), "scriptPath": .string(scriptPath), "runInBackground": true, "args": args,
+            try await ask("workflows/start", [
+                "scriptPath": .string(scriptPath), "runInBackground": true, "args": args,
                 "continuationOptions": .object(options), "rawCommand": .string(typed.trimmed),
             ])
             return "Workflow \(scriptPath) started"
@@ -2136,7 +2141,7 @@ final class ChatStore: ChatReplay {
     func dream() async {
         draft.setText("")
         do {
-            let r = try await call("memory/consolidate", ["workspaceId": .string(workspaceId)])
+            let r = try await ask("memory/consolidate")
             let applied = (r["data"]?["ops"]?.array ?? []).filter { $0["applied"]?.bool == true }.count
             notice(applied == 0 ? "Memory consolidation: no changes needed" : "Memory consolidated: \(applied) change(s)")
         } catch {
@@ -2169,12 +2174,11 @@ final class ChatStore: ChatReplay {
 
     /// /goal (handleGoalCommand). A refusal or a failed route puts the typed text back.
     func goal(_ command: SlashCommands.Goal, typed: String) async {
-        let ws: [String: JSONValue] = ["workspaceId": .string(workspaceId)]
-        func current() async throws -> GoalSnapshot? { GoalSnapshot(json: try await call("workspace/getGoal", .object(ws))["goal"]) }
+        func current() async throws -> GoalSnapshot? { GoalSnapshot(json: try await ask("workspace/getGoal")["goal"]) }
         // setGoalForIntendedGoal: the edit targets the goal the server has now.
         func set(_ fields: [String: JSONValue]) async throws {
             let expected = try await current()?.goalId
-            _ = try await call("workspace/setGoal", .object(ws.merging(fields) { $1 }.merging(["expectedGoalId": expected.map(JSONValue.string) ?? .null]) { $1 }))
+            try await ask("workspace/setGoal", fields.merging(["expectedGoalId": expected.map(JSONValue.string) ?? .null]) { $1 })
         }
         draft.setText("")
         do {
@@ -2197,7 +2201,7 @@ final class ChatStore: ChatReplay {
                 openGoalTab()
                 notice("Goal marked complete")
             case .clear:
-                let r = try await call("workspace/clearGoal", .object(ws))
+                let r = try await ask("workspace/clearGoal")
                 notice(r["cleared"]?.bool == true ? "Goal cleared" : "No goal was set")
             case .budget(let cents):
                 try await set(["budgetCents": .number(Double(cents))])
@@ -2252,7 +2256,7 @@ final class ChatStore: ChatReplay {
     func showLastLlmRequest() async {
         draft.setText("")
         do {
-            let r = try await call("workspace/getLastLlmRequest", ["workspaceId": .string(workspaceId)])
+            let r = try await ask("workspace/getLastLlmRequest")
             let snapshot = r["data"].flatMap { $0.isNull ? nil : $0 }
             commandSheet = .llmRequest(snapshot)
         } catch {
@@ -2476,7 +2480,7 @@ final class ChatStore: ChatReplay {
     /// Sends a held input as it was queued (the web HeldInput banner's Send).
     func sendHeld(_ id: String) async {
         do {
-            try await call("workspace/sendHeldInput", ["workspaceId": .string(workspaceId), "heldInputId": .string(id)])
+            try await ask("workspace/sendHeldInput", ["heldInputId": .string(id)])
         } catch {
             lastError = "Could not send a returned message: \(error.localizedDescription)"
         }
@@ -2490,7 +2494,7 @@ final class ChatStore: ChatReplay {
 
     private func discardHeldInput(_ id: String) async {
         do {
-            try await call("workspace/discardHeldInput", ["workspaceId": .string(workspaceId), "heldInputId": .string(id)])
+            try await ask("workspace/discardHeldInput", ["heldInputId": .string(id)])
             heldInputs.removeAll { $0.id == id }
         } catch {
             lastError = "Could not clear a returned message: \(error.localizedDescription)"
@@ -2504,9 +2508,7 @@ final class ChatStore: ChatReplay {
         answersInFlight.insert(id)
         defer { answersInFlight.remove(id) }
         do {
-            _ = try await call("workspace/answerSandboxApproval", [
-                "workspaceId": .string(workspaceId), "toolCallId": .string(approval.toolCallId), "approved": .bool(approved),
-            ])
+            try await ask("workspace/answerSandboxApproval", ["toolCallId": .string(id), "approved": .bool(approved)])
             answeredApprovals.insert(id)
             sandboxApprovals.removeAll { $0.toolCallId == id }
         } catch {
@@ -2520,16 +2522,11 @@ final class ChatStore: ChatReplay {
         await draft.abortRetries()
         // A new chat's first message still on its way (no draft entry) is fenced the same way:
         // looked up first, so one that has not arrived is refused instead of starting after Stop.
-        if !firstSendIds.isEmpty {
-            _ = try? await call("workspace/getSendStatus", ["workspaceId": .string(workspaceId), "sendIds": .array(firstSendIds.map { .string($0) })])
-        }
+        if !firstSendIds.isEmpty { _ = await sendStatuses(Array(firstSendIds)) }
         if isStreaming { interrupting = true }
         do {
-            _ = try await call("workspace/interruptStream", [
-                "workspaceId": .string(workspaceId),
-                // A user Stop dismisses owed bash-monitor output instead of waking the agent on it.
-                "options": ["retireBashMonitorAttention": true],
-            ])
+            // A user Stop dismisses owed bash-monitor output instead of waking the agent on it.
+            try await ask("workspace/interruptStream", ["options": ["retireBashMonitorAttention": true]])
         } catch {
             interrupting = false
             lastError = "Could not stop: \(error.localizedDescription)"
@@ -2548,10 +2545,7 @@ final class ChatStore: ChatReplay {
         retryError = nil
         await draft.abortRetries()
         do {
-            _ = try await call("workspace/interruptStream", [
-                "workspaceId": .string(workspaceId),
-                "options": ["disableAutoRetry": true, "retireBashMonitorAttention": true],
-            ])
+            try await ask("workspace/interruptStream", ["options": ["disableAutoRetry": true, "retireBashMonitorAttention": true]])
         } catch {
             lastError = error.localizedDescription
         }
@@ -2579,27 +2573,27 @@ final class ChatStore: ChatReplay {
             }
         }
         do {
-            guard try await enableAutoRetryForOneAttempt() else { return }
-            let resumed = try await call("workspace/resumeStream", ["workspaceId": .string(workspaceId), "options": .object(options)])
-            if resumed["data"]?["started"]?.bool == false { await rollbackAutoRetry() } else { started = true }
+            started = try await resumeWithAutoRetry(options)
         } catch {
             retryError = error.localizedDescription
             await rollbackAutoRetry()
         }
     }
 
-    /// `setAutoRetryEnabled(true)` for one attempt, after any rollback of the attempt before
-    /// (which would otherwise land after this enable). False when the store closed meanwhile:
-    /// nothing would see the attempt end, so the enable is rolled back at once.
-    private func enableAutoRetryForOneAttempt() async throws -> Bool {
+    /// `resumeStream` with auto-retry on for that one attempt, enabled after any rollback of the
+    /// attempt before (which would otherwise land after this enable). False when nothing started,
+    /// or the store closed meanwhile: nothing would see the attempt end, so the enable is rolled
+    /// back at once.
+    private func resumeWithAutoRetry(_ options: [String: JSONValue]) async throws -> Bool {
         await rollbackTask?.value
-        let enabled = try await call("workspace/setAutoRetryEnabled", ["workspaceId": .string(workspaceId), "enabled": true, "persist": false])
+        let enabled = try await ask("workspace/setAutoRetryEnabled", ["enabled": true, "persist": false])
         if enabled["data"]?["previousEnabled"]?.bool == false { autoRetryRollbackPending = true }
-        if closed {
-            await rollbackAutoRetry()
-            return false
+        if !closed {
+            let resumed = try await ask("workspace/resumeStream", ["options": .object(options)])
+            if resumed["data"]?["started"]?.bool != false { return true }
         }
-        return true
+        await rollbackAutoRetry()
+        return false
     }
 
     /// The Interrupted line's Continue (useResumeStream): a plain `resumeStream`. A user asked
@@ -2610,7 +2604,7 @@ final class ChatStore: ChatReplay {
         retryError = nil
         defer { retrying = false }
         do {
-            _ = try await call("workspace/resumeStream", ["workspaceId": .string(workspaceId), "options": .object(options)])
+            try await ask("workspace/resumeStream", ["options": .object(options)])
         } catch {
             retryError = error.localizedDescription
         }
@@ -2621,17 +2615,22 @@ final class ChatStore: ChatReplay {
     func startHere(from m: ChatMessage) async throws {
         guard caughtUp else { throw APIError.rejected(Self.transcriptLoading) }
         guard let m = await whole(m) else { throw APIError.rejected("The message's earlier steps could not be loaded. Try again.") }
-        let id = "start-here-\(Int(Date().timeIntervalSince1970 * 1000))-\(UUID().uuidString.prefix(9).lowercased())"
-        var meta: [String: JSONValue] = ["timestamp": .number(Date().timeIntervalSince1970 * 1000), "compacted": "user"]
-        if let a = m.agentId { meta["agentId"] = .string(a) }
-        let summary: JSONValue = [
-            "id": .string(id), "role": "assistant",
-            "parts": m.text.isEmpty ? [] : [["type": "text", "text": .string(m.text), "state": "done"]],
+        try await appendStartHere(Self.startHereRow(m.text, agentId: m.agentId))
+    }
+
+    private func appendStartHere(_ summary: JSONValue, _ options: [String: JSONValue] = [:]) async throws {
+        try await ask("workspace/replaceChatHistory", options.merging(["summaryMessage": summary, "mode": "append-compaction-boundary"]) { $1 })
+    }
+
+    private static func startHereRow(_ text: String, agentId: String?) -> JSONValue {
+        let now = Date().timeIntervalSince1970 * 1000
+        var meta: [String: JSONValue] = ["timestamp": .number(now), "compacted": "user"]
+        meta["agentId"] = agentId.map(JSONValue.string)
+        return [
+            "id": .string("start-here-\(Int(now))-\(UUID().uuidString.prefix(9).lowercased())"), "role": "assistant",
+            "parts": text.isEmpty ? [] : [["type": "text", "text": .string(text), "state": "done"]],
             "metadata": .object(meta),
         ]
-        _ = try await call("workspace/replaceChatHistory", [
-            "workspaceId": .string(workspaceId), "summaryMessage": summary, "mode": "append-compaction-boundary",
-        ])
     }
 
     // MARK: - Agents
@@ -2640,9 +2639,9 @@ final class ChatStore: ChatReplay {
     private(set) var agents: [AgentDescriptor]?
 
     func loadAgents(projectPath: String?) async {
-        var body: [String: JSONValue] = ["workspaceId": .string(workspaceId)]
+        var body: [String: JSONValue] = [:]
         if let projectPath, !projectPath.isEmpty { body["projectPath"] = .string(projectPath) }
-        guard let r = try? await call("agents/list", .object(body)) else { return }
+        guard let r = try? await ask("agents/list", body) else { return }
         agents = (r.array ?? []).compactMap(AgentDescriptor.init(json:))
     }
 
@@ -2668,9 +2667,7 @@ final class ChatStore: ChatReplay {
         opts["sendId"] = .string(sendId)
         opts["muxMetadata"] = ["type": "normal", "askUserQuestionAnswer": ["toolCallId": .string(q.toolCallId), "answers": .object(answers.answers.mapValues { .string($0) })]]
         do {
-            _ = try await call("workspace/sendMessage", [
-                "workspaceId": .string(workspaceId), "message": .string(message), "options": .object(opts),
-            ])
+            try await ask("workspace/sendMessage", ["message": .string(message), "options": .object(opts)])
             if pendingAnswer?.sendId == sendId { pendingAnswer = nil }
         } catch {
             answeredQuestionIds.remove(q.toolCallId)
@@ -2691,10 +2688,7 @@ final class ChatStore: ChatReplay {
         guard !answersInFlight.contains(toolCallId) else { return }
         answersInFlight.insert(toolCallId)
         do {
-            _ = try await call("workspace/answerAskUserQuestion", [
-                "workspaceId": .string(workspaceId), "toolCallId": .string(toolCallId),
-                "answers": .object(answers.mapValues { .string($0) }),
-            ])
+            try await ask("workspace/answerAskUserQuestion", ["toolCallId": .string(toolCallId), "answers": .object(answers.mapValues { .string($0) })])
         } catch {
             answersInFlight.remove(toolCallId)
             lastError = "Answer not sent: \(error.localizedDescription)"
@@ -2705,9 +2699,7 @@ final class ChatStore: ChatReplay {
         answeredQuestionIds.insert(toolCallId)
         sentAnswers.insert(toolCallId)
         do {
-            guard try await enableAutoRetryForOneAttempt() else { return }
-            let resumed = try await call("workspace/resumeStream", ["workspaceId": .string(workspaceId), "options": .object(options)])
-            if resumed["data"]?["started"]?.bool == false { await rollbackAutoRetry() }
+            _ = try await resumeWithAutoRetry(options)
         } catch {
             lastError = "Answer sent, but the agent did not continue: \(error.localizedDescription)"
             await rollbackAutoRetry()
@@ -2725,7 +2717,7 @@ final class ChatStore: ChatReplay {
     private func rollbackAutoRetry() async {
         guard autoRetryRollbackPending else { return }
         autoRetryRollbackPending = false
-        _ = try? await call("workspace/setAutoRetryEnabled", ["workspaceId": .string(workspaceId), "enabled": false, "persist": false])
+        _ = try? await ask("workspace/setAutoRetryEnabled", ["enabled": false, "persist": false])
     }
 
     /// propose_plan Implement, as the web card runs it: with the server's
@@ -2739,11 +2731,7 @@ final class ChatStore: ChatReplay {
         implementingPlanIds.insert(plan.id)
         let config = try? await call("config/getConfig", nil)
         if config?["taskSettings"]?["proposePlanImplementReplacesChatHistory"]?.bool == true {
-            let summary = Self.startHereMessage(plan: plan, planFile: planFile)
-            _ = try? await call("workspace/replaceChatHistory", [
-                "workspaceId": .string(workspaceId), "summaryMessage": summary,
-                "mode": "append-compaction-boundary", "deletePlanFile": false,
-            ])
+            try? await appendStartHere(Self.startHereMessage(plan: plan, planFile: planFile), ["deletePlanFile": false])
         }
         var opts = options
         opts["agentId"] = "exec"
@@ -2751,7 +2739,7 @@ final class ChatStore: ChatReplay {
         opts["autoThinkingLevel"] = false
         opts["savedAutoRouting"] = ["model": false, "thinkingLevel": false]
         do {
-            _ = try await call("workspace/sendMessage", ["workspaceId": .string(workspaceId), "message": .string(Self.implementMessage), "options": .object(opts)])
+            try await ask("workspace/sendMessage", ["message": .string(Self.implementMessage), "options": .object(opts)])
         } catch {
             let reason = "Could not start the plan: \(error.localizedDescription)"
             settleUnconfirmed(taken: { s in s.latestPlanToolId != plan.id || s.queued?.text.contains(Self.implementMessage) == true },
@@ -2786,11 +2774,7 @@ final class ChatStore: ChatReplay {
     /// summary and the plan file kept (`deletePlanFile` left out, as ProposePlanToolCall does).
     func startHere(plan: ToolCall, planFile: String?) async throws {
         guard caughtUp else { throw APIError.rejected(Self.transcriptLoading) }
-        let r = try await call("workspace/replaceChatHistory", [
-            "workspaceId": .string(workspaceId), "summaryMessage": Self.startHereMessage(plan: plan, planFile: planFile),
-            "mode": "append-compaction-boundary",
-        ])
-        if r["success"]?.bool == false { throw APIError.rejected(r["error"]?.string ?? "Start Here failed") }
+        try await appendStartHere(Self.startHereMessage(plan: plan, planFile: planFile))
     }
 
     /// The web's Start Here summary (ProposePlanToolCall startHereContent) as an assistant row,
@@ -2810,11 +2794,6 @@ final class ChatStore: ChatReplay {
                 ? "\n\nNote: This chat only includes a placeholder. Read the plan file below for the full plan."
                 : ""
         let pathNote = path.map { "\n\n---\n\n*Plan file preserved at:* `\($0)`" } ?? ""
-        let id = "start-here-\(Int(Date().timeIntervalSince1970 * 1000))-\(UUID().uuidString.prefix(9).lowercased())"
-        return [
-            "id": .string(id), "role": "assistant",
-            "parts": [["type": "text", "state": "done", "text": .string("# \(title)\n\n\(content)\(note)\(pathNote)")]],
-            "metadata": ["timestamp": .number(Date().timeIntervalSince1970 * 1000), "compacted": "user", "agentId": "plan"],
-        ]
+        return startHereRow("# \(title)\n\n\(content)\(note)\(pathNote)", agentId: "plan")
     }
 }
