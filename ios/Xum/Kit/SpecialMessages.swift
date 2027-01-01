@@ -135,7 +135,7 @@ extension SpecialMessage {
         if synthetic, let summary = backgroundWakeSummary(text) {
             return .machine(MachineRow(kind: .backgroundWake, summary: summary, content: text))
         }
-        if let output = localCommandOutput(text) { return .localCommand(output) }
+        if let output = text.framed(by: "<local-command-stdout>", "</local-command-stdout>")?.trimmed { return .localCommand(output) }
         switch meta?["kind"]?.string {
         case "goal_continuation": return .goal(GoalCard(text: text, isBudgetLimit: false))
         case "goal_budget_limit": return .goal(GoalCard(text: text, isBudgetLimit: true))
@@ -210,12 +210,6 @@ extension SpecialMessage {
         return nil
     }
 
-    private static func localCommandOutput(_ text: String) -> String? {
-        let open = "<local-command-stdout>", close = "</local-command-stdout>"
-        guard text.hasPrefix(open), text.hasSuffix(close), text.count >= open.count + close.count else { return nil }
-        return String(text.dropFirst(open.count).dropLast(close.count)).trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
     /// The "from artifact" label needs the full backend-written record (toArtifactInteractionDisplay).
     private static func artifactInteractionTitle(_ mux: JSONValue?) -> String? {
         guard let a = mux?["artifactInteraction"], a["id"]?.string != nil, a["artifactPath"]?.string != nil,
@@ -259,15 +253,20 @@ extension SpecialMessage {
 
 // MARK: - Envelopes
 
-extension SubagentReport {
-    private static let thinkingLevels: Set<String> = ["off", "low", "medium", "high", "xhigh", "max"]
+private extension String {
+    /// What stands between `open` and `close` when they frame the whole text.
+    func framed(by open: String, _ close: String) -> String? {
+        guard hasPrefix(open), hasSuffix(close), count >= open.count + close.count else { return nil }
+        return String(dropFirst(open.count).dropLast(close.count))
+    }
+}
 
+extension SubagentReport {
     /// parseSubagentReportEnvelope: JSON framing, else the legacy tag framing.
     init?(envelope content: String) {
-        let open = "<mux_subagent_report>\n", close = "\n</mux_subagent_report>"
-        guard content.hasPrefix(open), content.hasSuffix(close), content.count >= open.count + close.count else { return nil }
-        let inner = String(content.dropFirst(open.count).dropLast(close.count))
-        if let r = Self(json: inner) ?? Self(legacy: inner) { self = r } else { return nil }
+        guard let inner = content.framed(by: "<mux_subagent_report>\n", "\n</mux_subagent_report>"),
+              let report = Self(json: inner) ?? Self(legacy: inner) else { return nil }
+        self = report
     }
 
     private init?(json inner: String) {
@@ -278,10 +277,10 @@ extension SubagentReport {
               let title = v["title"]?.string, !title.isEmpty,
               let report = v["reportMarkdown"]?.string, !report.isEmpty
         else { return nil }
-        func optional(_ key: String) -> String? { v[key]?.string.flatMap { $0.isEmpty ? nil : $0 } }
+        func optional(_ key: String) -> String? { v[key]?.string?.nilIfEmpty }
         self.init(taskId: taskId, agentType: agentType, status: status, title: title, reportMarkdown: report,
                   lateAfter: optional("lateAfter"), model: optional("model"),
-                  thinkingLevel: v["thinkingLevel"]?.string.flatMap { Self.thinkingLevels.contains($0) ? $0 : nil },
+                  thinkingLevel: v["thinkingLevel"]?.string.flatMap(ThinkingLevel.init)?.rawValue,
                   structuredOutput: v["structuredOutput"].map { $0.string ?? $0.prettyString })
     }
 
@@ -355,10 +354,8 @@ extension PeerMessage {
 
     /// parseAgentMessageEnvelope.
     static func parse(_ content: String) -> Envelope? {
-        let open = "<\(envelopeTag)>\n", close = "\n</\(envelopeTag)>"
-        guard content.hasPrefix(open), content.hasSuffix(close), content.count >= open.count + close.count else { return nil }
-        let inner = String(content.dropFirst(open.count).dropLast(close.count))
-        guard let v = JSONValue.parse(Data(inner.utf8)), v.object != nil,
+        guard let inner = content.framed(by: "<\(envelopeTag)>\n", "\n</\(envelopeTag)>"),
+              let v = JSONValue.parse(Data(inner.utf8)), v.object != nil,
               let from = v["from"]?.string, !from.isEmpty,
               let rel = v["relationship"]?.string, SpecialMessage.peerRelationships.contains(rel),
               let message = v["message"]?.string, !message.isEmpty
@@ -461,35 +458,30 @@ struct BashMonitorRecord: Hashable, Sendable {
 
     /// BashMonitorWakeMessage's summarizeRecords.
     static func summary(_ records: [BashMonitorRecord]) -> String {
-        if records.count == 1, let r = records.first {
-            if r.kind == .monitorLost {
-                return r.lostReason == "runtime-failure" ? "\(r.displayName) monitor failed" : "\(r.displayName) monitor stopped after restart"
-            }
-            return r.terminalSummary
-        }
+        if records.count == 1 { return records[0].summary }
         let n = records.count
-        let matches = records.filter { $0.kind == .match }
-        let runtime = records.filter { $0.kind == .monitorLost && $0.lostReason == "runtime-failure" }
-        let restart = records.filter { $0.kind == .monitorLost && $0.lostReason != "runtime-failure" }
-        if matches.count == n {
-            if matches.allSatisfy({ $0.settlement != nil }) { return "\(n) background processes finished" }
-            if matches.contains(where: { $0.settlement != nil }) { return "\(n) background monitor updates" }
+        if records.allSatisfy({ $0.kind == .match }) {
+            if records.allSatisfy({ $0.settlement != nil }) { return "\(n) background processes finished" }
+            if records.contains(where: { $0.settlement != nil }) { return "\(n) background monitor updates" }
             return "\(n) background monitors matched"
         }
-        if runtime.count == n { return "\(n) background monitors failed" }
-        if restart.count == n { return "\(n) background monitors stopped after restart" }
+        if records.allSatisfy({ $0.outcome == .monitorFailed }) { return "\(n) background monitors failed" }
+        if records.allSatisfy({ $0.outcome == .monitorStopped }) { return "\(n) background monitors stopped after restart" }
         return "\(n) background monitor updates"
     }
 
-    private var terminalSummary: String {
-        guard let s = settlement else { return "\(displayName) monitor matched" }
+    private var summary: String {
         // A stale settlement belongs to the earlier run of a re-armed process ID.
         let suffix = terminal == nil ? " — earlier run, ID re-armed" : ""
-        switch s.status {
-        case "exited": return s.exitCode.map { "\(displayName) exited (code \($0))\(suffix)" } ?? "\(displayName) exited\(suffix)"
-        case "killed": return "\(displayName) killed\(suffix)"
-        case "failed": return "\(displayName) failed\(suffix)"
-        default: return "\(displayName) settled\(suffix)"
+        return switch outcome {
+        case .monitorFailed: "\(displayName) monitor failed"
+        case .monitorStopped: "\(displayName) monitor stopped after restart"
+        case .matched: "\(displayName) monitor matched"
+        case .exited(let code?): "\(displayName) exited (code \(code))\(suffix)"
+        case .exited(nil): "\(displayName) exited\(suffix)"
+        case .killed: "\(displayName) killed\(suffix)"
+        case .failed: "\(displayName) failed\(suffix)"
+        case .settledUnknown: "\(displayName) settled\(suffix)"
         }
     }
 }

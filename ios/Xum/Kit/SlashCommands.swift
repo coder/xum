@@ -277,9 +277,7 @@ nonisolated enum SlashCommands {
         /// thinking.ts parseThinkingInput (DISPLAY_LABEL_TO_LEVEL, then 0...MAX_THINKING_INDEX).
         static func parse(_ value: String) -> ThinkingInput? {
             let v = value.trimmingCharacters(in: .whitespaces).lowercased()
-            let named: [String: ThinkingLevel] = ["off": .off, "low": .low, "med": .medium, "medium": .medium,
-                                                  "high": .high, "xhigh": .xhigh, "max": .max]
-            if let level = named[v] { return .level(level) }
+            if let level = v == "med" ? .medium : ThinkingLevel(rawValue: v) { return .level(level) }
             if let n = Int(v), String(n) == v, (0...9).contains(n) { return .index(n) }
             return nil
         }
@@ -314,7 +312,7 @@ nonisolated enum SlashCommands {
         case "clear":
             if args.isEmpty { return .clear(soft: false) }
             if args == ["--soft"] { return .clear(soft: true) }
-            return .invalid("Unknown command: /clear \(args[0])")
+            return unknown("clear", args[0])
         case "compact":
             return parseCompact(raw)
         case "dream":
@@ -386,7 +384,7 @@ nonisolated enum SlashCommands {
             return .skill(skill, text: message.isEmpty ? "Use skill \(skill.name)" : "Using skill \(skill.name): \(message)",
                           arguments: after.trimmingCharacters(in: .whitespacesAndNewlines))
         }
-        return .invalid("Unknown command: /\(key)\(args.first.map { " \($0)" } ?? "")")
+        return unknown(key, args.first)
     }
 
     /// The registry's /compact handler: `-t`, `-m` and `-c` flags on the first line, the
