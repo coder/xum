@@ -2,16 +2,15 @@ import SwiftUI
 
 struct IconTile: View {
     let systemImage: String
-    var size: CGFloat = XumMetrics.tileSize
-    var color: Color = XumColor.contentPrimary
+    let size: CGFloat
 
     var body: some View {
         Image(systemName: systemImage)
             .font(.system(size: size * 0.44, weight: .medium))
-            .foregroundStyle(color)
+            .foregroundStyle(XumColor.contentPrimary)
             .frame(width: size, height: size)
             .background(
-                RoundedRectangle(cornerRadius: size >= 30 ? XumMetrics.tileRadius : XumMetrics.tileSmallRadius, style: .continuous)
+                RoundedRectangle(cornerRadius: XumMetrics.tileRadius, style: .continuous)
                     .fill(XumColor.surfaceTertiary)
             )
             .accessibilityHidden(true)

@@ -114,7 +114,6 @@ struct AddressField: View {
 /// The line under the field: the inference hint, Checking…, or what went wrong.
 struct AddressHelp: View {
     let checker: AddressChecker
-    var idleText = "Without https:// in front, the app tries HTTPS first, then HTTP."
 
     var body: some View {
         switch checker.check {
@@ -126,7 +125,7 @@ struct AddressHelp: View {
         case .notAnAddress, .noAnswer, .notXum:
             Text(checker.check.message ?? "").foregroundStyle(XumColor.destructive)
         case .idle, .found:
-            Text(idleText)
+            Text("Without https:// in front, the app tries HTTPS first, then HTTP.")
         }
     }
 }

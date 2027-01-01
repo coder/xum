@@ -11,12 +11,11 @@ struct ProjectsView: View {
     @State private var typed = ""
     @State private var error: String?
 
-    struct Confirm: Identifiable {
+    struct Confirm {
         var project: Project
         var blockers: ProjectManagement.Blockers
         /// The server the blockers came from: a forced removal must not reach another server.
         var list: WorkspaceListStore
-        var id: String { project.path }
     }
 
     var body: some View {

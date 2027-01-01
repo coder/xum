@@ -95,14 +95,10 @@ struct OutlineActionButtonStyle: ButtonStyle {
 struct ActionLabel: View {
     let title: String
     var systemImage: String?
-    var isLoading = false
-    var spinnerTint: Color = XumColor.contentInvert
 
     var body: some View {
         HStack(spacing: XumMetrics.space8) {
-            if isLoading {
-                ProgressView().controlSize(.small).tint(spinnerTint)
-            } else if let systemImage {
+            if let systemImage {
                 Image(systemName: systemImage)
             }
             Text(title)

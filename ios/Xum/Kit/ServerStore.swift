@@ -233,8 +233,8 @@ final class ServerStore {
 
     /// Whether a workspace app or port answers `/version` as a Xum server, for the Connect
     /// with Coder picker. Only orders the list, so it gives up quickly.
-    func answersAsXum(_ link: CoderLink, timeout: TimeInterval = 3) async -> Bool {
-        if case .xum = await ServerProbe.version(at: link.appURL, timeout: timeout, transport: coderGate(for: link).wrap(noRedirectTransport)) {
+    func answersAsXum(_ link: CoderLink) async -> Bool {
+        if case .xum = await ServerProbe.version(at: link.appURL, timeout: 3, transport: coderGate(for: link).wrap(noRedirectTransport)) {
             return true
         }
         return false

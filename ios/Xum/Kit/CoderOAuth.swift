@@ -63,9 +63,9 @@ nonisolated enum CoderOAuth {
         static func generate() -> PKCE { PKCE(verifier: randomToken()) }
     }
 
-    static func randomToken(bytes: Int = 32) -> String {
+    static func randomToken() -> String {
         var g = SystemRandomNumberGenerator()
-        return base64URL(Data((0..<bytes).map { _ in UInt8.random(in: .min ... .max, using: &g) }))
+        return base64URL(Data((0..<32).map { _ in UInt8.random(in: .min ... .max, using: &g) }))
     }
 
     static func base64URL(_ data: Data) -> String {
