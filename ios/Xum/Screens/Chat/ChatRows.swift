@@ -37,7 +37,7 @@ struct InterruptedMarker: View {
 /// H9: a stream error as a card: title by type, the server's message, then what can be done.
 /// Only the newest one, once the turn is over, carries actions.
 struct StreamErrorCard: View {
-    let failure: StreamFailure?
+    let failure: StreamFailure
     var retry: AutoRetryStatus?
     var actionable: Bool
     var busy = false
@@ -47,12 +47,11 @@ struct StreamErrorCard: View {
     var onCompact: () -> Void = {}
 
     var body: some View {
-        ErrorAlertBox(message: failure?.title ?? "Something went wrong") {
-            if let body = bodyText {
-                TimelineView(.periodic(from: .now, by: 1)) { ctx in
-                    Text(body(ctx.date)).textStyle(.callout).foregroundStyle(XumColor.contentSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+        ErrorAlertBox(message: failure.title) {
+            TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                Text([failure.message, retry?.line(now: ctx.date)].compactMap { $0 }.joined(separator: " "))
+                    .textStyle(.callout).foregroundStyle(XumColor.contentSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if let retryError, actionable {
                 Text("Retry failed: \(retryError)").textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
@@ -64,16 +63,8 @@ struct StreamErrorCard: View {
         }
     }
 
-    private var bodyText: ((Date) -> String)? {
-        let message = failure?.message
-        guard message != nil || retry != nil else { return nil }
-        return { now in
-            [message, retry.map { $0.line(now: now) }].compactMap { $0 }.joined(separator: " ")
-        }
-    }
-
     @ViewBuilder private var actions: some View {
-        if failure?.isContextFull == true {
+        if failure.isContextFull {
             DockButton(title: "Compact & retry", primary: true, action: onCompact)
         } else if retry?.isActive == true {
             // RetryBarrier offers no manual Retry while an automatic one is armed: it would race it.
