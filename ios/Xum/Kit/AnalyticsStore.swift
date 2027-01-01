@@ -5,19 +5,19 @@ enum AnalyticsTimingMetric: String, Sendable {
     case ttft, duration, tps
 }
 
-/// Per-route fetch state; a failed refresh of the same filters keeps the shown data
-/// (the web's stale-while-revalidate, useAnalytics.ts AsyncState).
-/// One route's outcome: the decoded-ready raw answer, or the error the client threw.
-private struct Answer {
-    var raw: JSONValue?
-    var error: APIError?
-
-    init(raw: JSONValue? = nil, error: APIError? = nil) {
-        self.raw = raw
-        self.error = error
+extension APIClient {
+    /// One route's outcome: the raw answer, or the error the client threw.
+    func answer(_ procedure: String, _ body: JSONValue? = nil) async -> Result<JSONValue, APIError> {
+        do {
+            return .success(try await call(procedure, body))
+        } catch {
+            return .failure(error as? APIError ?? .transport(error.localizedDescription))
+        }
     }
 }
 
+/// Per-route fetch state; a failed refresh of the same filters keeps the shown data
+/// (the web's stale-while-revalidate, useAnalytics.ts AsyncState).
 enum Load<T: Equatable>: Equatable {
     case loading
     case loaded(T)
@@ -36,6 +36,23 @@ enum Load<T: Equatable>: Equatable {
     var isLoading: Bool {
         if case .loading = self { return true }
         return false
+    }
+
+    /// What replaces `shown` once `answer` is in. Success replaces it. A failure shows the error in
+    /// place of the data (the web renders `error` instead of the chart, SummaryCards.tsx), except a
+    /// lost connection, where this is nil and what is on screen stays until a later refresh:
+    /// APIClient wraps every URLSession failure as `.transport` and fires `onTransportFailure` (the
+    /// app's offline state), the iOS stand-in for the web's connection-link loss (useAnalytics
+    /// isConnectionLostError). With nothing shown yet that failure shows too, so it is not stuck
+    /// loading.
+    init?(_ answer: Result<JSONValue, APIError>, over shown: Load?, _ decode: (JSONValue?) -> T?, _ prefix: String) {
+        switch answer {
+        case .success(let raw):
+            self = decode(raw).map(Load.loaded) ?? .failed("\(prefix) the server sent an unexpected payload.")
+        case .failure(let error):
+            if case .transport = error, shown?.value != nil { return nil }
+            self = .failed("\(prefix) \(error.localizedDescription)")
+        }
     }
 }
 
@@ -113,7 +130,6 @@ final class AnalyticsStore {
         let timing = timingKey
         let filterChanged = filters != lastFilterKey
         let metricChanged = !filterChanged && timing != lastTimingKey
-        let refresh = !filterChanged && !metricChanged
         lastFilterKey = filters
         lastTimingKey = timing
         if filterChanged {
@@ -138,40 +154,43 @@ final class AnalyticsStore {
         let to = Self.wire(utcRange.to)
         let project = projectPath.map(JSONValue.string) ?? .null
 
+        let range: [String: JSONValue] = ["from": from, "to": to]
+        let scoped = JSONValue.object(range.merging(["projectPath": project]) { $1 })
+
         // A metric toggle restarts only the timing section; the shared sections keep their
         // in-flight requests (their filters did not change, useAnalytics.ts). A filter change
         // or a same-filter refresh restarts everything.
-        let sharedRestart = filterChanged || refresh
-        run("summary", key: filters, restart: sharedRestart) {
-            await self.loadSummary(project, from, to, captured: filters)
-        }
-        run("spend", key: filters, restart: sharedRestart) {
-            await self.loadSpendOverTime(project, spendRange: spendRange, zone: zone, captured: filters)
-        }
-        run("spendByProject", key: filters, restart: sharedRestart) {
-            await self.loadSpendByProject(from, to, captured: filters)
-        }
-        run("spendByModel", key: filters, restart: sharedRestart) {
-            await self.loadSpendByModel(project, from, to, captured: filters)
-        }
-        run("tokensByModel", key: filters, restart: sharedRestart) {
-            await self.loadTokensByModel(project, from, to, captured: filters)
-        }
-        run("timing", key: timing, restart: true) {
-            await self.loadTimingSection(project, from, to, captured: timing)
-        }
-        run("agentCost", key: filters, restart: sharedRestart) {
-            await self.loadAgentCost(project, from, to, captured: filters)
-        }
-        run("cacheHits", key: filters, restart: sharedRestart) {
-            await self.loadCacheHits(project, from, to, captured: filters)
-        }
-        run("delegation", key: filters, restart: sharedRestart) {
-            await self.loadDelegation(project, from, to, captured: filters)
-        }
-        run("projects", key: filters, restart: sharedRestart) {
-            await self.loadProjects()
-        }
+        let restart = !metricChanged
+        load(\.summary, "analytics/getSummary", scoped, restart: restart,
+             AnalyticsSummary.decode, "Failed to load analytics summary:")
+        load(\.spend, "analytics/getSpendOverTime", [
+            "projectPath": project,
+            "granularity": .string(spendRange.granularity.rawValue),
+            "from": Self.wire(spendRange.from),
+            "to": Self.wire(spendRange.to),
+            "timeZone": .string(zone),
+            "filterTimeZone": .string(spendRange.filterTimeZone),
+        ], restart: restart, SpendOverTimeRow.decodeList, "Failed to load chart data:")
+        // The project spend route never filters by project (useAnalyticsSpendByProject).
+        load(\.spendByProject, "analytics/getSpendByProject", .object(range), restart: restart,
+             SpendByProjectRow.decodeList, "Failed to load project spend:")
+        load(\.spendByModel, "analytics/getSpendByModel", scoped, restart: restart,
+             SpendByModelRow.decodeList, "Failed to load model spend:")
+        load(\.tokensByModel, "analytics/getTokensByModel", scoped, restart: restart,
+             TokensByModelRow.decodeList, "Failed to load token breakdown:")
+        load(\.timing, "analytics/getTimingDistribution", [
+            "metric": .string(timingMetric.rawValue),
+            "projectPath": project,
+            "from": from,
+            "to": to,
+        ], key: \.timingKey, restart: true, TimingDistribution.decode, "Failed to load timing distribution:")
+        load(\.agentCost, "analytics/getAgentCostBreakdown", scoped, restart: restart,
+             AgentCostRow.decodeList, "Failed to load agent breakdown:")
+        load(\.cacheHits, "analytics/getCacheHitRatioByProvider", scoped, restart: restart,
+             ProviderCacheHitRow.decodeList, "Failed to load provider cache hit ratios:")
+        load(\.delegation, "analytics/getDelegationSummary", scoped, restart: restart,
+             DelegationSummary.decode, "Failed to load delegation data:")
+        run("projects/list", key: filters, restart: restart) { await self.loadProjects() }
 
         // The refreshable pull and the .task(id:) rebuild both wait for the current requests;
         // cancelling this await never cancels the requests themselves.
@@ -188,92 +207,26 @@ final class AnalyticsStore {
         runs[route] = SectionRun(key: key, task: Task { await work() })
     }
 
-    // One loader per route: the child tasks below call these, so each answer applies as soon as
-    // it lands and one slow route cannot hold back the others (the web's independent useAnalytics
-    // fetch handlers). Each answer is dropped only when its own key changed while the request
-    // ran, so a metric toggle never strands a sibling's pending answer.
-    private func loadSummary(_ project: JSONValue, _ from: JSONValue, _ to: JSONValue, captured: String) async {
-        let answer = await fetch("analytics/getSummary", ["projectPath": project, "from": from, "to": to])
-        set(\.summary, answer, current: filterKey, captured: captured,
-            AnalyticsSummary.decode, "Failed to load analytics summary:")
-    }
-
-    private func loadSpendOverTime(_ project: JSONValue, spendRange: AnalyticsDateRange, zone: String,
-                                   captured: String) async {
-        let answer = await fetch("analytics/getSpendOverTime", [
-            "projectPath": project,
-            "granularity": .string(spendRange.granularity.rawValue),
-            "from": Self.wire(spendRange.from),
-            "to": Self.wire(spendRange.to),
-            "timeZone": .string(zone),
-            "filterTimeZone": .string(spendRange.filterTimeZone),
-        ])
-        set(\.spend, answer, current: filterKey, captured: captured,
-            SpendOverTimeRow.decodeList, "Failed to load chart data:")
-    }
-
-    /// The project spend route never filters by project (useAnalyticsSpendByProject).
-    private func loadSpendByProject(_ from: JSONValue, _ to: JSONValue, captured: String) async {
-        let answer = await fetch("analytics/getSpendByProject", ["from": from, "to": to])
-        set(\.spendByProject, answer, current: filterKey, captured: captured,
-            SpendByProjectRow.decodeList, "Failed to load project spend:")
-    }
-
-    private func loadSpendByModel(_ project: JSONValue, _ from: JSONValue, _ to: JSONValue, captured: String) async {
-        let answer = await fetch("analytics/getSpendByModel", ["projectPath": project, "from": from, "to": to])
-        set(\.spendByModel, answer, current: filterKey, captured: captured,
-            SpendByModelRow.decodeList, "Failed to load model spend:")
-    }
-
-    private func loadTokensByModel(_ project: JSONValue, _ from: JSONValue, _ to: JSONValue, captured: String) async {
-        let answer = await fetch("analytics/getTokensByModel", ["projectPath": project, "from": from, "to": to])
-        set(\.tokensByModel, answer, current: filterKey, captured: captured,
-            TokensByModelRow.decodeList, "Failed to load token breakdown:")
-    }
-
-    private func loadTimingSection(_ project: JSONValue, _ from: JSONValue, _ to: JSONValue,
-                                   captured: String) async {
-        let answer = await fetch("analytics/getTimingDistribution", [
-            "metric": .string(timingMetric.rawValue),
-            "projectPath": project,
-            "from": from,
-            "to": to,
-        ])
-        set(\.timing, answer, current: timingKey, captured: captured,
-            TimingDistribution.decode, "Failed to load timing distribution:")
-    }
-
-    private func loadAgentCost(_ project: JSONValue, _ from: JSONValue, _ to: JSONValue, captured: String) async {
-        let answer = await fetch("analytics/getAgentCostBreakdown", ["projectPath": project, "from": from, "to": to])
-        set(\.agentCost, answer, current: filterKey, captured: captured,
-            AgentCostRow.decodeList, "Failed to load agent breakdown:")
-    }
-
-    private func loadCacheHits(_ project: JSONValue, _ from: JSONValue, _ to: JSONValue, captured: String) async {
-        let answer = await fetch("analytics/getCacheHitRatioByProvider", ["projectPath": project, "from": from, "to": to])
-        set(\.cacheHits, answer, current: filterKey, captured: captured,
-            ProviderCacheHitRow.decodeList, "Failed to load provider cache hit ratios:")
-    }
-
-    private func loadDelegation(_ project: JSONValue, _ from: JSONValue, _ to: JSONValue, captured: String) async {
-        let answer = await fetch("analytics/getDelegationSummary", ["projectPath": project, "from": from, "to": to])
-        set(\.delegation, answer, current: filterKey, captured: captured,
-            DelegationSummary.decode, "Failed to load delegation data:")
+    /// Loads one section in a request of its own, so its answer applies as soon as it lands and one
+    /// slow route cannot hold back the others (the web's independent useAnalytics fetch handlers).
+    /// The answer is dropped only when the section's own key changed while the request ran (a metric
+    /// toggle never strands a sibling's pending answer) or the request was cancelled.
+    private func load<T: Equatable>(_ section: ReferenceWritableKeyPath<AnalyticsStore, Load<T>>, _ procedure: String,
+                                    _ body: JSONValue, key: KeyPath<AnalyticsStore, String> = \.filterKey, restart: Bool,
+                                    _ decode: @escaping (JSONValue?) -> T?, _ prefix: String) {
+        let captured = self[keyPath: key]
+        run(procedure, key: captured, restart: restart) {
+            let answer = await self.client.answer(procedure, body)
+            guard self[keyPath: key] == captured, !Task.isCancelled,
+                  let next = Load(answer, over: self[keyPath: section], decode, prefix) else { return }
+            self[keyPath: section] = next
+        }
     }
 
     /// The picker's route carries no filter inputs, so the latest answer wins.
     private func loadProjects() async {
-        let answer = await fetch("projects/list", nil)
-        guard !Task.isCancelled, let listed = answer.raw else { return }
+        guard let listed = try? await client.call("projects/list"), !Task.isCancelled else { return }
         projects = Self.projects(from: listed)
-    }
-
-    private func fetch(_ procedure: String, _ body: JSONValue?) async -> Answer {
-        do {
-            return Answer(raw: try await client.call(procedure, body))
-        } catch {
-            return Answer(error: error as? APIError ?? .transport(error.localizedDescription))
-        }
     }
 
     /// User projects for the picker: system projects drop out, labels are the last path segment,
@@ -289,41 +242,5 @@ final class AnalyticsStore {
     /// ISO wire format for date bounds (z.coerce.date inputs).
     private static func wire(_ date: Date?) -> JSONValue {
         date.map { .string($0.ISO8601Format()) } ?? .null
-    }
-
-    /// Success replaces the section. A failure shows the error in place of the data (the web renders
-    /// `error` instead of the chart, SummaryCards.tsx), except a lost connection: APIClient wraps
-    /// every URLSession failure as `.transport` and fires `onTransportFailure` (the app's offline
-    /// state), the iOS stand-in for the web's connection-link loss (useAnalytics
-    /// isConnectionLostError). What is on screen then stays until a later refresh; a section with
-    /// nothing shown yet takes the failure copy so it is not stuck loading. A stale run or a
-    /// cancelled reload never writes.
-    /// Success replaces the section. A failure shows the error in place of the data (the web renders
-    /// `error` instead of the chart, SummaryCards.tsx), except a lost connection: APIClient wraps
-    /// every URLSession failure as `.transport` and fires `onTransportFailure` (the app's offline
-    /// state), the iOS stand-in for the web's connection-link loss (useAnalytics
-    /// isConnectionLostError). What is on screen then stays until a later refresh; a section with
-    /// nothing shown yet takes the failure copy so it is not stuck loading. An answer whose
-    /// section's key changed while the request ran, or a cancelled reload, never writes.
-    private func set<T: Equatable>(_ keyPath: ReferenceWritableKeyPath<AnalyticsStore, Load<T>>,
-                                   _ answer: Answer, current: String, captured: String,
-                                   _ decode: (JSONValue?) -> T?, _ prefix: String) {
-        guard current == captured, !Task.isCancelled else { return }
-        if let raw = answer.raw, let value = decode(raw) {
-            self[keyPath: keyPath] = .loaded(value)
-            return
-        }
-        if let error = answer.error {
-            if case .transport = error, self[keyPath: keyPath].value != nil { return }
-            let reason = Self.message(error)
-            self[keyPath: keyPath] = .failed("\(prefix) \(reason)")
-            return
-        }
-        self[keyPath: keyPath] = .failed("\(prefix) the server sent an unexpected payload.")
-    }
-    /// The server's or the transport's own words where there are any (APIError.errorDescription:
-    /// a 4xx/5xx body's `message`, a transport's text), falling back to a stable copy.
-    private static func message(_ error: APIError) -> String {
-        error.errorDescription ?? "the request failed."
     }
 }
