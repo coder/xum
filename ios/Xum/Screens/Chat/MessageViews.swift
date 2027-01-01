@@ -146,27 +146,25 @@ struct ThinkingBlock: View {
         VStack(alignment: .leading, spacing: 6) {
             header
             if expanded {
-                if isStreaming {
-                    // Live reasoning shows only its newest lines in a fixed-height window, so the
-                    // block does not grow past the screen while it is still being written.
-                    StreamingText(text: text, liveReplayVersion: replayVersion) { Text($0) }
-                        .textStyle(.callout)
-                        .foregroundStyle(XumColor.contentSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .frame(maxHeight: Self.liveHeight, alignment: .bottom)
-                        .clipped()
-                        .padding(.leading, 12)
-                        .overlay(alignment: .leading) { Rectangle().fill(XumColor.border).frame(width: 2) }
-                } else {
-                    Text(text)
-                        .textStyle(.callout)
-                        .foregroundStyle(XumColor.contentSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled)
-                        .padding(.leading, 12)
-                        .overlay(alignment: .leading) { Rectangle().fill(XumColor.border).frame(width: 2) }
+                Group {
+                    if isStreaming {
+                        // Live reasoning shows only its newest lines in a fixed-height window, so the
+                        // block does not grow past the screen while it is still being written.
+                        StreamingText(text: text, liveReplayVersion: replayVersion) { Text($0) }
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .frame(maxHeight: Self.liveHeight, alignment: .bottom)
+                            .clipped()
+                    } else {
+                        Text(text)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    }
                 }
+                .textStyle(.callout)
+                .foregroundStyle(XumColor.contentSecondary)
+                .padding(.leading, 12)
+                .overlay(alignment: .leading) { Rectangle().fill(XumColor.border).frame(width: 2) }
             }
         }
     }
