@@ -780,12 +780,11 @@ final class AppModel {
         return nil
     }
 
-    /// Returns false when the GitHub session could not be revoked on the server.
-    @discardableResult
-    func signOut(_ id: String) async -> Bool {
-        let revoked = await servers.signOut(id)
-        if id == servers.currentID { connectCurrent() }
-        return revoked
+    /// Returns what to tell the user when the GitHub session could not be revoked on the server.
+    func signOut(_ server: ServerRecord) async -> String? {
+        let revoked = await servers.signOut(server.id)
+        if server.id == servers.currentID { connectCurrent() }
+        return revoked ? nil : "Signed out on this \(DeviceNoun.current). The session on \(server.name) may still be listed until it expires."
     }
 
     /// The address list changed (added, removed, reordered): reconnect when the current server's

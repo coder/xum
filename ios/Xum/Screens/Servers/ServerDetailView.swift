@@ -78,12 +78,7 @@ struct ServerDetailView: View {
         }
         .modifier(ServerActions(renaming: $renaming, forgetting: $forgetting))
         .confirmationDialog("Sign out of \(server.name)?", isPresented: $confirmSignOut, titleVisibility: .visible) {
-            Button("Sign Out", role: .destructive) {
-                Task {
-                    let revoked = await model.signOut(serverID)
-                    signOutNote = revoked ? nil : "Signed out on this \(DeviceNoun.current). The session on \(server.name) may still be listed until it expires."
-                }
-            }
+            Button("Sign Out", role: .destructive) { Task { signOutNote = await model.signOut(server) } }
         } message: {
             Text("The GitHub session ends on the server and is removed from this \(DeviceNoun.current).")
         }
@@ -315,34 +310,24 @@ struct UpdatesSection: View {
     private func actionRow(_ store: ServerUpdatesStore, _ offers: ServerUpdatesStore.Offers, _ busy: Bool) -> some View {
         HStack(spacing: 12) {
             if offers.checks {
-                Button("Check for Updates") {
-                    Task { await store.checkForUpdates() }
-                }
-                .buttonStyle(.bordered)
-                .disabled(busy || store.status == .checking || store.isRestarting)
+                actionButton("Check for Updates", disabled: busy || store.status == .checking || store.isRestarting) { await store.checkForUpdates() }
             }
             if offers.checksAgain {
-                Button(store.isCheckError ? "Try again" : "Check again") {
-                    Task { await store.checkForUpdates() }
-                }
-                .buttonStyle(.bordered)
-                .disabled(busy)
+                actionButton(store.isCheckError ? "Try again" : "Check again", disabled: busy) { await store.checkForUpdates() }
             }
             if offers.downloads || offers.retriesDownload {
-                Button(offers.retriesDownload ? "Retry download" : "Download") {
-                    Task { await store.download() }
-                }
-                .buttonStyle(.bordered)
-                .disabled(busy)
+                actionButton(offers.retriesDownload ? "Retry download" : "Download", disabled: busy) { await store.download() }
             }
             if offers.installs {
-                Button(store.pendingAction == .install ? "Installing…" : "Install & restart") {
-                    Task { await store.install() }
-                }
-                .buttonStyle(.bordered)
-                .disabled(busy)
+                actionButton(store.pendingAction == .install ? "Installing…" : "Install & restart", disabled: busy) { await store.install() }
             }
         }
+    }
+
+    private func actionButton(_ title: String, disabled: Bool, action: @escaping () async -> Void) -> some View {
+        Button(title) { Task { await action() } }
+            .buttonStyle(.bordered)
+            .disabled(disabled)
     }
 
     private func statusRow(_ store: ServerUpdatesStore, _ offers: ServerUpdatesStore.Offers, _ busy: Bool) -> some View {
@@ -378,11 +363,7 @@ struct UpdatesSection: View {
                 blockerRows(blockers, store)
             }
             if offers.retriesInstall {
-                Button("Try install again") {
-                    Task { await store.install() }
-                }
-                .buttonStyle(.bordered)
-                .disabled(busy)
+                actionButton("Try install again", disabled: busy) { await store.install() }
             }
             if case .restarting = store.status {
                 Text("The server is restarting; this screen reconnects when it answers again.")
@@ -398,11 +379,9 @@ struct UpdatesSection: View {
                 Text("\(ServerUpdates.blockerLabel(blocker.kind)): \(blocker.count)\(namesSuffix(blocker.workspaceNames))")
                     .textStyle(.caption).foregroundStyle(XumColor.contentSecondary).monospacedDigit()
             }
-            Button(store.pendingAction == .forceInstall ? "Restarting…" : "Restart anyway") {
-                Task { await store.install(force: true) }
+            actionButton(store.pendingAction == .forceInstall ? "Restarting…" : "Restart anyway", disabled: store.pendingAction != nil) {
+                await store.install(force: true)
             }
-            .buttonStyle(.bordered)
-            .disabled(store.pendingAction != nil)
             Text("Interrupts the work listed above.")
                 .textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
         }

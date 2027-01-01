@@ -67,12 +67,7 @@ struct ServerAccessView: View {
                 Button("Revoke", role: .destructive) { Task { await revokeOthers(server) } }
             }
             .confirmationDialog("Sign out of \(server.name)?", isPresented: $confirmSignOut, titleVisibility: .visible) {
-                Button("Sign Out", role: .destructive) {
-                    Task {
-                        let revoked = await model.signOut(serverID)
-                        actionError = revoked ? nil : "Signed out on this \(DeviceNoun.current). The session on \(server.name) may still be listed until it expires."
-                    }
-                }
+                Button("Sign Out", role: .destructive) { Task { actionError = await model.signOut(server) } }
             }
         }
     }
