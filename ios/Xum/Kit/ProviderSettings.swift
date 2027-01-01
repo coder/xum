@@ -85,7 +85,7 @@ enum ProviderSettings {
         return saved
     }
 
-    /// isFieldSet: secrets report only whether they are set.
+    /// isFieldSet: secrets report only whether they are set. Clear shows for a field that is set.
     static func isSet(_ provider: String, _ field: Field, _ info: JSONValue?) -> Bool {
         guard let info else { return false }
         guard field.secret else { return !(value(provider, field.key, info) ?? "").isEmpty }
@@ -128,11 +128,6 @@ enum ProviderSettings {
             return info?["apiKeySource"]?.string == "keyless" ? "No API key required" : "Not set"
         }
         return displayValue(provider, field.key, info) ?? "Default"
-    }
-
-    /// Clear shows for a saved text value or a set secret.
-    static func canClear(_ provider: String, _ field: Field, _ info: JSONValue?) -> Bool {
-        field.secret ? isSet(provider, field, info) : !(value(provider, field.key, info) ?? "").isEmpty
     }
 
     /// PROVIDER_KEY_URLS.

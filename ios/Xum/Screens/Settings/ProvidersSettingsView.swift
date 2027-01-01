@@ -600,10 +600,9 @@ struct ProviderFieldRow: View {
                     Text(ProviderSettings.displayLine(provider, field, info)).textStyle(.code, size: 13)
                         .foregroundStyle(XumColor.contentSecondary).lineLimit(3)
                     Spacer()
-                    if ProviderSettings.canClear(provider, field, info) {
-                        Button("Clear") { Task { await save("") } }
-                    }
-                    Button(ProviderSettings.isSet(provider, field, info) ? "Edit" : "Set") {
+                    let isSet = ProviderSettings.isSet(provider, field, info)
+                    if isSet { Button("Clear") { Task { await save("") } } }
+                    Button(isSet ? "Edit" : "Set") {
                         draft = field.secret ? "" : ProviderSettings.value(provider, field.key, info) ?? ""
                     }
                 }

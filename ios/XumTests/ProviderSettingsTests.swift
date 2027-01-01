@@ -68,7 +68,7 @@ struct ProviderSettingsTests {
         // Providers with a key link show the note under the link instead of the field.
         #expect(ProviderSettings.sourceNote("anthropic", key, info) == nil)
         #expect(ProviderSettings.sourceNote("ollama", key, info) == "Set by env vars.")
-        #expect(!ProviderSettings.canClear("anthropic", key, info))
+        #expect(!ProviderSettings.isSet("anthropic", key, info))
         #expect(ProviderSettings.keyLinkNote("openai", ["isConfigured": true, "apiKeySet": false, "apiKeySource": "env", "codexOauthSet": true]) == nil)
     }
 

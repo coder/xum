@@ -153,7 +153,7 @@ struct MemorySettingsView: View {
         Section {
             // MemoryDreamCostCeilingSetting.tsx:57
             DreamField(title: "Dream cost ceiling", detail: "Spending limit for a memory consolidation run, in US dollars. Leave empty for no ceiling.",
-                       placeholder: "None", value: mem?["dreamCostCeilingUsd"]?.double.map { TerminalEditorSettingsView.number($0) } ?? "",
+                       placeholder: "None", value: mem?["dreamCostCeilingUsd"]?.double.map(SettingsNumbers.text) ?? "",
                        keyboard: .decimalPad,
                        error: { if case .failure(let e) = MemoryDreamSettings.parseCeiling($0) { e.message } else { nil } }) { d in
                 if let p = MemoryDreamSettings.ceilingPatch(d, saved: mem?["dreamCostCeilingUsd"]?.double) {

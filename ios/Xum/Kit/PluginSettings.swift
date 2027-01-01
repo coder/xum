@@ -767,10 +767,7 @@ enum PluginSettings {
     static func displayRepoUrl(_ url: String) -> String {
         var s = url
         if s.hasPrefix("https://") { s.removeFirst("https://".count) }
-        if let r = s.range(of: "^git@([^:]+):", options: .regularExpression) {
-            let host = s[r].dropFirst("git@".count).dropLast()
-            s.replaceSubrange(r, with: host + "/")
-        }
+        s = s.replacingOccurrences(of: "^git@([^:]+):", with: "$1/", options: .regularExpression)
         if s.hasSuffix(".git") { s.removeLast(4) }
         return s
     }

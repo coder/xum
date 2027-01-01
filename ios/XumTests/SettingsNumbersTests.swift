@@ -27,7 +27,7 @@ struct SettingsNumbersTests {
     }
 
     @Test func hugeSavedNumbersShowWithoutTrapping() {
-        #expect(TerminalEditorSettingsView.number(1e20) == "1e+20")
-        #expect(TerminalEditorSettingsView.number(13) == "13")
+        #expect(SettingsNumbers.text(1e20) == "1e+20")
+        #expect(SettingsNumbers.text(13) == "13")
     }
 }

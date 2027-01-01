@@ -112,7 +112,7 @@ struct TerminalEditorSettingsView: View {
                 .settingsAnchor(.terminalFont)
                 // :130, positive values only.
                 SettingTextField(title: "Terminal Font Size", detail: "Font size for the integrated terminal", placeholder: "13",
-                                 value: font?["fontSize"]?.double.map { Self.number($0) } ?? "13", keyboard: .decimalPad) { v in
+                                 value: font?["fontSize"]?.double.map(SettingsNumbers.text) ?? "13", keyboard: .decimalPad) { v in
                     guard let n = Double(v), n.isFinite, n > 0 else { return }
                     await s.setPreference(["appearance", "terminalFontConfig", "fontSize"], .number(n))
                 }
@@ -138,7 +138,7 @@ struct TerminalEditorSettingsView: View {
                     }
                     .settingsAnchor(.terminalBadge)
                     SettingTextField(title: "Terminal Badge Font Size", detail: "Font size for the badge text",
-                                     value: Self.number(badge.fontSize), keyboard: .decimalPad) { v in
+                                     value: SettingsNumbers.text(badge.fontSize), keyboard: .decimalPad) { v in
                         guard let n = Double(v), n.isFinite, n > 0 else { return }
                         await setBadge(s, badge) { $0.fontSize = n }
                     }
@@ -181,8 +181,6 @@ struct TerminalEditorSettingsView: View {
             } header: { SettingsHeader("Debugging") }
         }
     }
-
-    static func number(_ d: Double) -> String { SettingsNumbers.text(d) }
 
     private func setBadge(_ s: ServerSettingsStore, _ current: TerminalBadge, _ edit: (inout TerminalBadge) -> Void) async {
         var next = current
