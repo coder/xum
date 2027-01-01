@@ -134,42 +134,28 @@ struct TimelineTab: View {
             .frame(maxWidth: .infinity)
             .padding(.vertical, 44)
         } else if store.timelineEvents.isEmpty {
-            if let error = store.timelineError {
-                VStack(spacing: 10) {
-                    Image(systemName: "exclamationmark.triangle")
-                        .font(.system(size: 26))
-                        .foregroundStyle(XumColor.destructive)
-                    Text("Timeline unavailable")
-                        .textStyle(.rowTitle, size: 15)
-                        .foregroundStyle(XumColor.contentPrimary)
-                    Text(error)
-                        .textStyle(.caption)
-                        .foregroundStyle(XumColor.destructive)
-                        .multilineTextAlignment(.center)
+            let error = store.timelineError
+            let tint = error == nil ? XumColor.contentSecondary : XumColor.destructive
+            VStack(spacing: 10) {
+                Image(systemName: error == nil ? "clock.arrow.circlepath" : "exclamationmark.triangle")
+                    .font(.system(size: 26))
+                    .foregroundStyle(tint)
+                Text(error == nil ? "No timeline events yet" : "Timeline unavailable")
+                    .textStyle(.rowTitle, size: 15)
+                    .foregroundStyle(XumColor.contentPrimary)
+                Text(error ?? "Prompts, agent events, goals, heartbeats, sub-agents, and workflows land here.")
+                    .textStyle(error == nil ? .callout : .caption)
+                    .foregroundStyle(tint)
+                    .multilineTextAlignment(.center)
+                if error != nil {
                     Button("Retry") { subscriptionGeneration += 1 }
                         .buttonStyle(CardChipStyle(kind: .secondary))
                         .padding(.top, 4)
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 40)
-                .padding(.horizontal, 20)
-            } else {
-                VStack(spacing: 10) {
-                    Image(systemName: "clock.arrow.circlepath")
-                        .font(.system(size: 26))
-                        .foregroundStyle(XumColor.contentSecondary)
-                    Text("No timeline events yet")
-                        .textStyle(.rowTitle, size: 15)
-                        .foregroundStyle(XumColor.contentPrimary)
-                    Text("Prompts, agent events, goals, heartbeats, sub-agents, and workflows land here.")
-                        .textStyle(.callout)
-                        .foregroundStyle(XumColor.contentSecondary)
-                        .multilineTextAlignment(.center)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 40)
-                .padding(.horizontal, 20)
             }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 40)
+            .padding(.horizontal, 20)
         } else {
             VStack(alignment: .leading, spacing: 0) {
                 if filteredEvents.isEmpty {
@@ -195,21 +181,8 @@ struct TimelineTab: View {
                                         onSelect: { selectEvent($0) }
                                     )
                                 case .event(let event):
-                                    if TimelinePresentation.isRuleKind(TimelinePresentation.effectiveKind(event)) {
-                                        TimelineRuleRow(
-                                            event: event,
-                                            selected: selectedEventId == event.id,
-                                            onSelect: { selectEvent($0) }
-                                        )
+                                    TimelineRow(event: event, selected: selectedEventId == event.id, onSelect: { selectEvent($0) })
                                         .id(event.id)
-                                    } else {
-                                        TimelineEventRow(
-                                            event: event,
-                                            selected: selectedEventId == event.id,
-                                            onSelect: { selectEvent($0) }
-                                        )
-                                        .id(event.id)
-                                    }
                                 }
                             }
                         }
@@ -253,11 +226,7 @@ struct TimelineTab: View {
     }
 
     private func toggleRun(_ key: String) {
-        if expandedRuns.contains(key) {
-            expandedRuns.remove(key)
-        } else {
-            expandedRuns.insert(key)
-        }
+        expandedRuns.formSymmetricDifference([key])
     }
 
     private func selectEvent(_ id: String) {
@@ -266,6 +235,21 @@ struct TimelineTab: View {
 }
 
 // MARK: - Event rows
+
+/// An event as its rule line or its card.
+private struct TimelineRow: View {
+    let event: TimelineEvent
+    let selected: Bool
+    let onSelect: (String) -> Void
+
+    var body: some View {
+        if TimelinePresentation.isRuleKind(TimelinePresentation.effectiveKind(event)) {
+            TimelineRuleRow(event: event, selected: selected, onSelect: onSelect)
+        } else {
+            TimelineEventRow(event: event, selected: selected, onSelect: onSelect)
+        }
+    }
+}
 
 private struct TimelineRuleRow: View {
     let event: TimelineEvent
@@ -522,21 +506,8 @@ private struct TimelineCollapsedRunView: View {
                 .accessibilityValue("Expanded")
 
                 ForEach(run.events) { event in
-                    if TimelinePresentation.isRuleKind(TimelinePresentation.effectiveKind(event)) {
-                        TimelineRuleRow(
-                            event: event,
-                            selected: selectedEventId == event.id,
-                            onSelect: onSelect
-                        )
+                    TimelineRow(event: event, selected: selectedEventId == event.id, onSelect: onSelect)
                         .id(event.id)
-                    } else {
-                        TimelineEventRow(
-                            event: event,
-                            selected: selectedEventId == event.id,
-                            onSelect: onSelect
-                        )
-                        .id(event.id)
-                    }
                 }
             }
         } else {
@@ -702,15 +673,7 @@ private struct TimelinePreviewCard: View {
                 return
             }
             previewState = .loading
-            do {
-                if let preview = try await store.loadTimelinePreview(anchor: anchor) {
-                    previewState = .ready(preview)
-                } else {
-                    previewState = .unavailable
-                }
-            } catch {
-                previewState = .unavailable
-            }
+            previewState = (try? await store.loadTimelinePreview(anchor: anchor)).map(PreviewState.ready) ?? .unavailable
         }
         .onDisappear {
             revealTask?.cancel()
@@ -728,15 +691,11 @@ private struct TimelinePreviewCard: View {
         }
         let outcome = await action(anchor)
         guard !Task.isCancelled else { return }
-        switch outcome {
-        case .revealed, .cancelled:
-            revealNote = nil
-        case .notLoaded:
-            revealNote = "Too far back; showing preview only"
-        case .notFound:
-            revealNote = "Not in the transcript; showing preview only"
-        case .error:
-            revealNote = "Reveal unavailable"
+        revealNote = switch outcome {
+        case .revealed, .cancelled: nil
+        case .notLoaded: "Too far back; showing preview only"
+        case .notFound: "Not in the transcript; showing preview only"
+        case .error: "Reveal unavailable"
         }
     }
 }
