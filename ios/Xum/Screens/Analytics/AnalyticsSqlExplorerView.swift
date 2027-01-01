@@ -205,7 +205,7 @@ struct AnalyticsSqlExplorerView: View {
             ?? AnalyticsChartHeuristics.inferChartType(result.columns, result.rows)
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                chartTypeMenu(effective)
+                AnalyticsChartTypeMenu(active: effective) { chartTypeOverride = $0 }
                 Spacer()
                 Text(AnalyticsRawResultView.rowLine(result))
                     .textStyle(.meta)
@@ -214,21 +214,6 @@ struct AnalyticsSqlExplorerView: View {
             }
             savePanelSection
             AnalyticsRawResultView(result: result, chartType: effective, axes: axes)
-        }
-    }
-
-    /// The web's six chart-type choices; the override applies to the current result only until
-    /// Save-as-Panel persists it with the query.
-    private func chartTypeMenu(_ active: AnalyticsChartType) -> some View {
-        Menu {
-            ForEach(AnalyticsChartType.allCases, id: \.self) { type in
-                Button(active == type ? "✓ \(type.label)" : type.label) {
-                    chartTypeOverride = type
-                }
-            }
-        } label: {
-            Label(active.label, systemImage: "chart.bar.doc.horizontal")
-                .textStyle(.label)
         }
     }
 
@@ -297,6 +282,24 @@ extension AnalyticsChartType {
         case .area: "Area"
         case .pie: "Pie"
         case .stackedBar: "Stacked"
+        }
+    }
+}
+
+/// The web's six chart-type choices (ChartTypePicker.tsx). The explorer's override applies to the
+/// current result only until Save-as-Panel persists it with the query.
+struct AnalyticsChartTypeMenu: View {
+    let active: AnalyticsChartType
+    let pick: (AnalyticsChartType) -> Void
+
+    var body: some View {
+        Menu {
+            ForEach(AnalyticsChartType.allCases, id: \.self) { type in
+                Button(active == type ? "✓ \(type.label)" : type.label) { pick(type) }
+            }
+        } label: {
+            Label(active.label, systemImage: "chart.bar.doc.horizontal")
+                .textStyle(.label)
         }
     }
 }
@@ -370,11 +373,8 @@ struct AnalyticsRawResultView: View {
     private static func cell(_ value: JSONValue?) -> String {
         switch value {
         case .none, .some(.null): "—"
-        case .some(.string(let s)): s
-        case .some(.number(let n)): n.isFinite ? String(n) : "—"
-        case .some(.bool(let b)): String(b)
-        case .some(.array(let a)): Self.jsonText(a)
-        case .some(.object(let o)): Self.jsonText(o)
+        case .some(.number(let n)) where !n.isFinite: "—"
+        default: text(value)
         }
     }
 
@@ -400,7 +400,7 @@ struct AnalyticsRawResultView: View {
                     }
                 }
                 .frame(height: 260)
-                legend(rows.map { Self.text($0[xName]) })
+                AnalyticsView.legend(rows.map { Self.text($0[xName]) })
             case .line:
                 Chart {
                     // One series per y-axis, colored like the web's seriesLines (per axis, not
@@ -417,7 +417,7 @@ struct AnalyticsRawResultView: View {
                     }
                 }
                 .frame(height: 260)
-                legend(yNames)
+                AnalyticsView.legend(yNames)
             case .area:
                 Chart {
                     ForEach(Array(yNames.enumerated()), id: \.offset) { yAxisIndex, yAxis in
@@ -435,7 +435,7 @@ struct AnalyticsRawResultView: View {
                     }
                 }
                 .frame(height: 260)
-                legend(yNames)
+                AnalyticsView.legend(yNames)
             case .bar, .stackedBar:
                 Chart {
                     ForEach(rows.indices, id: \.self) { rowIndex in
@@ -457,25 +457,9 @@ struct AnalyticsRawResultView: View {
                 // foregroundStyle(by:) renders a default legend that would duplicate the custom one.
                 .chartLegend(.hidden)
                 .frame(height: 260)
-                legend(yNames)
+                AnalyticsView.legend(yNames)
             case .table:
                 EmptyView()
-            }
-        }
-    }
-
-    private func legend(_ labels: [String]) -> some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 110), alignment: .leading)], alignment: .leading, spacing: 4) {
-            ForEach(Array(labels.enumerated()), id: \.offset) { index, label in
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(AnalyticsView.palette[index % AnalyticsView.palette.count])
-                        .frame(width: 8, height: 8)
-                    Text(label)
-                        .textStyle(.caption)
-                        .foregroundStyle(XumColor.contentSecondary)
-                        .lineLimit(1)
-                }
             }
         }
     }
