@@ -80,10 +80,9 @@ final class WorkspaceListStore {
     /// Workspaces whose pin, unpin or reorder is in flight: a second tap is ignored.
     private(set) var pinning: Set<String> = []
     /// Workspaces with an archive in flight: a second request is ignored (isArchiving on the web).
-    var archiving: Set<String> = []/// Workspaces whose stop-container is in flight: a second tap is ignored.
+    var archiving: Set<String> = []
+    /// Workspaces whose stop-container is in flight: a second tap is ignored.
     private(set) var stoppingRuntime: Set<String> = []
-
-    /// Live alert decisions; see AlertTracker.
 
     /// Live alert decisions; see AlertTracker.
     private var tracker = AlertTracker()
@@ -145,7 +144,7 @@ final class WorkspaceListStore {
 
     /// The flat list's project avatar for a root row; nil in project sections.
     func badge(_ w: Workspace) -> ProjectBadge? {
-        preferences.flat && w.parentWorkspaceId == nil ? ProjectBadge.of(w, configs: projectConfigs) : nil
+        preferences.flat ? activeBadge(w) : nil
     }
 
     /// The chevron: flips from what the row shows now, which may be its default.
@@ -416,16 +415,23 @@ final class WorkspaceListStore {
         }
     }
 
-    private func followMetadata() async {
+    /// Reads a subscription until this task is cancelled, and opens it again 3 s after it ends.
+    private func follow(_ stream: WatchedStream, open: () -> AsyncThrowingStream<JSONValue, Error>, apply: (JSONValue) async -> Void) async {
         while !Task.isCancelled {
             do {
-                for try await ev in metadataStream.attach(client.subscribe("workspace/onMetadata", [:], progress: metadataStream.progress)) { applyMetadata(ev) }
+                for try await ev in stream.attach(open()) { await apply(ev) }
             } catch {}
             // A stopped loop leaves the stream to the loop of a restart.
             if Task.isCancelled { return }
-            metadataStream.detach()
+            stream.detach()
             await clock.sleep(.seconds(3))
         }
+    }
+
+    private func followMetadata() async {
+        await follow(metadataStream) {
+            client.subscribe("workspace/onMetadata", [:], progress: metadataStream.progress)
+        } apply: { applyMetadata($0) }
     }
 
     /// One `workspace/onMetadata` event.
@@ -475,28 +481,22 @@ final class WorkspaceListStore {
     }
 
     private func followActivity() async {
-        while !Task.isCancelled {
-            // The subscription sends changes only, so a turn that started or ended before it
-            // attached shows up only in a list read after that (WorkspaceStore.runActivitySubscription).
-            // Its events wait until that list is applied. The catch-up runs beside the stream rather
-            // than in `opened`, which holds the reading back: its scans can outlast the watchdog's
-            // timeout while healthy heartbeats wait.
-            let opened: @MainActor @Sendable () async -> Void = { [weak self] in
-                guard let self else { return }
-                catchUp?.cancel()
-                activityRetry?.cancel()
-                catchUp = Task { if !(await self.reconcileActivity()), !Task.isCancelled { self.retryActivityList() } }
-            }
-            do {
-                for try await ev in activityStream.attach(client.subscribe("workspace/activity/subscribe", progress: activityStream.progress, opened: opened)) {
-                    await catchUp?.value
-                    await applyActivity(ev)
-                }
-            } catch {}
-            // A stopped loop leaves the stream to the loop of a restart.
-            if Task.isCancelled { return }
-            activityStream.detach()
-            await clock.sleep(.seconds(3))
+        // The subscription sends changes only, so a turn that started or ended before it
+        // attached shows up only in a list read after that (WorkspaceStore.runActivitySubscription).
+        // Its events wait until that list is applied. The catch-up runs beside the stream rather
+        // than in `opened`, which holds the reading back: its scans can outlast the watchdog's
+        // timeout while healthy heartbeats wait.
+        let opened: @MainActor @Sendable () async -> Void = { [weak self] in
+            guard let self else { return }
+            catchUp?.cancel()
+            activityRetry?.cancel()
+            catchUp = Task { if !(await self.reconcileActivity()), !Task.isCancelled { self.retryActivityList() } }
+        }
+        await follow(activityStream) {
+            client.subscribe("workspace/activity/subscribe", progress: activityStream.progress, opened: opened)
+        } apply: { ev in
+            await catchUp?.value
+            await applyActivity(ev)
         }
     }
 
@@ -792,16 +792,13 @@ final class WorkspaceListStore {
 
     /// The full chat replay scans and watchers read; tests replace it.
     @ObservationIgnored var openChat: ((String) -> AsyncThrowingStream<JSONValue, Error>)?
-    /// `waits` detail: without it every watched turn also streams each word and command output here.
-    private func chatEvents(_ id: String, _ progress: @escaping @Sendable () -> Void) -> AsyncThrowingStream<JSONValue, Error> {
-        openChat?(id) ?? client.subscribe("workspace/onChat", ["workspaceId": .string(id), "mode": ["type": "full"], "detail": "waits"], progress: progress)
-    }
 
     /// The open replays, so `checkStreams` can end one whose connection died without failing.
     @ObservationIgnored private var replays: [ObjectIdentifier: WatchedStream] = [:]
 
     private func openReplay(_ id: String) -> (stream: WatchedStream, events: AsyncThrowingStream<JSONValue, Error>) {
-        openReplay { chatEvents(id, $0) }
+        // `waits` detail: without it every watched turn also streams each word and command output here.
+        openReplay { openChat?(id) ?? client.subscribe("workspace/onChat", ["workspaceId": .string(id), "mode": ["type": "full"], "detail": "waits"], progress: $0) }
     }
 
     private func openReplay(_ open: (@escaping @Sendable () -> Void) -> AsyncThrowingStream<JSONValue, Error>)
@@ -887,13 +884,11 @@ final class WorkspaceListStore {
         let reviewBases = await WorkspaceInfoStore.reviewBases(client)
         let devcontainers = Set(workspaces.filter { !$0.isScratch && $0.runtime == .devcontainer }.map(\.id))
         var statuses: [String: String] = [:]
-        if !devcontainers.isEmpty {
-            // One call for every devcontainer workspace; the backend probes Docker labels only
-            // and never wakes anything. A failed probe answers nothing: every devcontainer
-            // stays gated with its last badge rather than risking a wake.
-            if let map = try? await WorkspaceActions.runtimeStatuses(devcontainers.sorted(), call: client.call) {
-                statuses = map.compactMapValues { $0.string }
-            }
+        // One call for every devcontainer workspace; the backend probes Docker labels only
+        // and never wakes anything. A failed probe answers nothing: every devcontainer
+        // stays gated with its last badge rather than risking a wake.
+        if !devcontainers.isEmpty, let map = try? await WorkspaceActions.runtimeStatuses(devcontainers.sorted(), call: client.call) {
+            statuses = map.compactMapValues { $0.string }
         }
         // A devcontainer that left the list drops out of the map with the next probe; a failed
         // probe keeps the last answers rather than hiding Stop on a network hiccup.
@@ -907,8 +902,7 @@ final class WorkspaceListStore {
                 let script = WorkspaceInfoStore.base(reviewBase: reviewBases[w.projectPath]) + #"; u=$(git ls-files --others --exclude-standard -z | while IFS= read -r -d '' f; do awk 'END {print NR}' "./$f" 2>/dev/null; done | awk '{s+=$1} END {print s+0}'); git diff --numstat "$b" | awk -v u="$u" '{a+=$1;d+=$2} END {print a+u, d+0}'"#
                 g.addTask {
                     let r = try? await self.client.call("workspace/executeBash", ["workspaceId": .string(w.id), "script": .string(script), "options": ["timeout_secs": 10]])
-                    var out = ""
-                    if let o = r?["data"]?["output"]?.string { out = o } else if let o = r?["output"]?.string { out = o }
+                    let out = r?["data"]?["output"]?.string ?? r?["output"]?.string ?? ""
                     let n = out.split(whereSeparator: \.isWhitespace).compactMap { Int($0) }
                     return (w.id, n.count == 2 ? (n[0], n[1]) : nil)
                 }
@@ -928,23 +922,17 @@ final class WorkspaceListStore {
     /// WorkspaceMenuBar.handleStopRuntime's workspaceService.stopRuntime, nil while a stop of the
     /// workspace is in flight (a second tap sends nothing). On success the cached "running" is
     /// dropped at once, before the re-probe: the web invalidates the runtime status as soon as
-    /// the stop answers (workspaceActionHandlers.ts), and a failed probe must not keep offering
+    /// the stop answers (workspaceActionHandlers.ts, runtimeStatusStore.invalidateWorkspace), and a failed probe must not keep offering
     /// Stop off a stale "running".
     func stopRuntime(_ id: String) async throws -> WorkspaceActions.StopResult? {
         guard stoppingRuntime.insert(id).inserted else { return nil }
         defer { stoppingRuntime.remove(id) }
         let result = try await actions.stopRuntime(id)
         if result.success {
-            forgetRuntimeStatus(id)
+            runtimeStatuses[id] = nil
             await refreshRuntimeStatus(id)
         }
         return result
-    }
-
-    /// The web clears the cached running status the moment a stop succeeds
-    /// (runtimeStatusStore.invalidateWorkspace), before its next probe.
-    func forgetRuntimeStatus(_ id: String) {
-        runtimeStatuses[id] = nil
     }
 
     /// Opening a workspace shows its failure, so that goes; a question or plan stays until the
@@ -1067,8 +1055,7 @@ final class WorkspaceListStore {
     }
 
     func regenerateTitle(_ id: String) async throws {
-        guard !generatingTitle.contains(id) else { return }
-        generatingTitle.insert(id)
+        guard generatingTitle.insert(id).inserted else { return }
         defer { generatingTitle.remove(id) }
         try await actions.regenerateTitle(id)
     }
@@ -1127,7 +1114,7 @@ final class WorkspaceListStore {
 
     /// Adds a workspace the server just made (a fork) before its metadata event arrives.
     func upsert(_ w: Workspace) {
-        if let i = workspaces.firstIndex(where: { $0.id == w.id }) { workspaces[i] = w } else { workspaces.append(w) }
+        Self.apply(w.id, w, to: &workspaces)
         addProject(of: w)
         taskStatuses[w.id] = w.raw["taskStatus"]?.string
     }
