@@ -201,22 +201,6 @@ enum RuntimeSettings {
         var templateOrg: String?
         var preset: String?
 
-        init(existingWorkspace: Bool = false, workspaceName: String? = nil, template: String? = nil, templateOrg: String? = nil, preset: String? = nil) {
-            self.existingWorkspace = existingWorkspace
-            self.workspaceName = workspaceName
-            self.template = template
-            self.templateOrg = templateOrg
-            self.preset = preset
-        }
-
-        init(_ v: JSONValue?) {
-            existingWorkspace = v?["existingWorkspace"]?.bool == true
-            workspaceName = v?["workspaceName"]?.string
-            template = v?["template"]?.string
-            templateOrg = v?["templateOrg"]?.string
-            preset = v?["preset"]?.string
-        }
-
         var json: [String: JSONValue] {
             var o: [String: JSONValue] = ["existingWorkspace": .bool(existingWorkspace)]
             if let workspaceName { o["workspaceName"] = .string(workspaceName) }
@@ -262,6 +246,13 @@ enum RuntimeSettings {
                                       SettingOption(value: "delete", label: "Delete workspace")]
     static let worktreeArchiveOptions = [SettingOption(value: "keep", label: "Keep checkout"), SettingOption(value: "delete", label: "Delete checkout"),
                                          SettingOption(value: "snapshot", label: "Snapshot and delete")]
+}
+
+extension RuntimeSettings.CoderConfig {
+    init(_ v: JSONValue?) {
+        self.init(existingWorkspace: v?["existingWorkspace"]?.bool == true, workspaceName: v?["workspaceName"]?.string,
+                  template: v?["template"]?.string, templateOrg: v?["templateOrg"]?.string, preset: v?["preset"]?.string)
+    }
 }
 
 enum RuntimeCalls {

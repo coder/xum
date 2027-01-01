@@ -473,6 +473,16 @@ struct AddModelView: View {
     }
 }
 
+private extension Array {
+    /// The elements at `i` and `j` exchanged; the same array when either is out of range.
+    func swapped(_ i: Int, _ j: Int) -> Self {
+        guard indices.contains(i), indices.contains(j) else { return self }
+        var next = self
+        next.swapAt(i, j)
+        return next
+    }
+}
+
 /// Model Fallbacks (ModelFallbacksEditor.tsx).
 struct ModelFallbacksView: View {
     @Environment(AppModel.self) private var model
@@ -515,8 +525,8 @@ struct ModelFallbacksView: View {
                     Text("\(i + 1). \(m)").textStyle(.code, size: 14).lineLimit(1)
                     Spacer()
                     Menu {
-                        Button("Move earlier") { set(source, Self.swapped(chain, i, i - 1)) }.disabled(i == 0)
-                        Button("Move later") { set(source, Self.swapped(chain, i, i + 1)) }.disabled(i == chain.count - 1)
+                        Button("Move earlier") { set(source, chain.swapped(i, i - 1)) }.disabled(i == 0)
+                        Button("Move later") { set(source, chain.swapped(i, i + 1)) }.disabled(i == chain.count - 1)
                         Button("Remove", role: .destructive) { set(source, chain.enumerated().filter { $0.offset != i }.map(\.element)) }
                     } label: { Image(systemName: "ellipsis.circle").accessibilityLabel("Actions for \(m)") }
                 }
@@ -541,13 +551,6 @@ struct ModelFallbacksView: View {
         } header: {
             Text("If \(Text(source).font(.system(.caption, design: .monospaced))) refuses, try in order:").textCase(nil)
         }
-    }
-
-    static func swapped(_ chain: [String], _ i: Int, _ j: Int) -> [String] {
-        guard chain.indices.contains(i), chain.indices.contains(j) else { return chain }
-        var c = chain
-        c.swapAt(i, j)
-        return c
     }
 
     private func set(_ source: String, _ models: [String]) {
@@ -639,8 +642,8 @@ struct AutoRoutingView: View {
                 update(tier.id) { $0.thinkingLevel = ThinkingLevel(rawValue: v)?.rawValue }
             }
             HStack {
-                Button("Move up") { move(index, -1, tiers) }.disabled(index == 0)
-                Button("Move down") { move(index, 1, tiers) }.disabled(index == tiers.count - 1)
+                Button("Move up") { replace(tiers.swapped(index, index - 1)) }.disabled(index == 0)
+                Button("Move down") { replace(tiers.swapped(index, index + 1)) }.disabled(index == tiers.count - 1)
                 Spacer()
                 Button("Remove", role: .destructive) { replace(tiers.filter { $0.id != tier.id }) }
                     .disabled(tiers.count <= AutoRouting.minTiers)
@@ -700,14 +703,6 @@ struct AutoRoutingView: View {
             if t.id == id { edit(&t) }
             return t
         })
-    }
-
-    private func move(_ index: Int, _ delta: Int, _ tiers: [AutoRouting.Tier]) {
-        let target = index + delta
-        guard tiers.indices.contains(target) else { return }
-        var next = tiers
-        next.swapAt(index, target)
-        replace(next)
     }
 
     private func replace(_ tiers: [AutoRouting.Tier]) {

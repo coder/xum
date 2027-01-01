@@ -48,27 +48,17 @@ struct PluginGitSource: Equatable {
     let refType: String
     let subpath: String?
 
-    init(type: String, url: String, ref: String, refType: String, subpath: String?) {
-        self.type = type
-        self.url = url
-        self.ref = ref
-        self.refType = refType
-        self.subpath = subpath
-    }
-
-    init?(json: JSONValue?) {
-        guard let url = json?["url"]?.string, let ref = json?["ref"]?.string else { return nil }
-        type = json?["type"]?.string ?? "git"
-        self.url = url
-        self.ref = ref
-        refType = json?["refType"]?.string ?? "branch"
-        subpath = json?["subpath"]?.string
-    }
-
     var json: JSONValue {
         var o: [String: JSONValue] = ["type": .string(type), "url": .string(url), "ref": .string(ref), "refType": .string(refType)]
         if let subpath { o["subpath"] = .string(subpath) }
         return .object(o)
+    }
+}
+
+extension PluginGitSource {
+    init?(json: JSONValue?) {
+        guard let url = json?["url"]?.string, let ref = json?["ref"]?.string else { return nil }
+        self.init(type: json?["type"]?.string ?? "git", url: url, ref: ref, refType: json?["refType"]?.string ?? "branch", subpath: json?["subpath"]?.string)
     }
 }
 
