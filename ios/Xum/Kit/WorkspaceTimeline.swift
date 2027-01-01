@@ -211,16 +211,7 @@ extension TimelinePreview {
 enum TimelineCategory: String, CaseIterable, Hashable, Sendable {
     case prompts, agent, goals, subagents, context, errors
 
-    var label: String {
-        switch self {
-        case .prompts: "Prompts"
-        case .agent: "Agent"
-        case .goals: "Goals"
-        case .subagents: "Subagents"
-        case .context: "Context"
-        case .errors: "Errors"
-        }
-    }
+    var label: String { rawValue.capitalizingFirst }
 }
 
 enum TimelineFilter: Hashable, Sendable, CaseIterable {
@@ -335,10 +326,6 @@ enum TimelinePresentation {
         kind == turnEndKind || boundaryKinds.contains(kind)
     }
 
-    static func isMachineryKind(_ kind: String) -> Bool {
-        machineryKinds.contains(kind)
-    }
-
     static func agentCategoryIcon(_ category: String?) -> String? {
         switch category {
         case "milestone": "flag"
@@ -361,19 +348,12 @@ enum TimelinePresentation {
 
     private static let workflowResultOpening = "The workflow below has finished."
 
-    private static let backgroundWakeOpenings: [String] = [
-        "Background sub-agent task(s) have completed.",
-        "Background sub-agent task(s) failed terminally and will not produce reports.",
-        "Background workspace turn(s) have reached a terminal state:",
-        "You have active background ",
-    ]
-
     /// `classifyMachineTurnPromptKind` from `src/common/utils/machineTurnPrompts.ts`.
     static func classifyMachineTurnPromptKind(_ text: String) -> String? {
         let normalized = text.drop(while: \.isWhitespace)
         if monitorWakeHeadings.contains(where: { normalized.hasPrefix($0) }) { return "turn.monitor_wake" }
         if normalized.hasPrefix(workflowResultOpening) { return "workflow.result" }
-        if backgroundWakeOpenings.contains(where: { normalized.hasPrefix($0) }) { return "turn.background_wake" }
+        if MachinePrompts.backgroundWakes.contains(where: { normalized.hasPrefix($0.opening) }) { return "turn.background_wake" }
         return nil
     }
 
@@ -406,22 +386,8 @@ enum TimelinePresentation {
         let modelMode = [data.model, data.mode].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
         if !modelMode.isEmpty { parts.append(modelMode) }
         if let reason = data.reason, !reason.isEmpty { parts.append(reason) }
-        if let durationMs = data.durationMs { parts.append(formatDurationPrecise(durationMs)) }
+        if let durationMs = data.durationMs { parts.append(StatsMath.duration(durationMs)) }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
-    }
-
-    /// Matches `formatDuration(ms, "precise")` in `src/common/utils/formatDuration.ts`.
-    static func formatDurationPrecise(_ ms: Double) -> String {
-        guard ms.isFinite else { return "—" }
-        if ms < 1000 { return "\(Int(ms.rounded(.toNearestOrAwayFromZero)))ms" }
-        if ms < 10_000 {
-            let tenths = (ms / 100).rounded(.toNearestOrAwayFromZero) / 10
-            return String(format: "%.1fs", tenths)
-        }
-        if ms < 60_000 { return "\(Int((ms / 1000).rounded(.toNearestOrAwayFromZero)))s" }
-        let mins = Int(floor(ms / 60_000))
-        let secs = Int((ms.truncatingRemainder(dividingBy: 60_000) / 1000).rounded(.toNearestOrAwayFromZero))
-        return "\(mins)m \(secs)s"
     }
 
     static func categories(for event: TimelineEvent) -> [TimelineCategory] {
@@ -656,7 +622,7 @@ enum TimelineFeed {
         var dominant = TimelinePresentation.effectiveKind(run[0])
         for event in run {
             let kind = TimelinePresentation.effectiveKind(event)
-            guard TimelinePresentation.isMachineryKind(kind) else { continue }
+            guard TimelinePresentation.machineryKinds.contains(kind) else { continue }
             let count = (counts[kind] ?? 0) + 1
             counts[kind] = count
             if count > (counts[dominant] ?? 0) { dominant = kind }
@@ -681,13 +647,13 @@ enum TimelineFeed {
             let event = events[index]
             let kind = TimelinePresentation.effectiveKind(event)
 
-            if TimelinePresentation.isMachineryKind(kind) {
+            if TimelinePresentation.machineryKinds.contains(kind) {
                 var run = [event]
                 var machineryCount = 1
                 var end = index + 1
                 while end < events.count {
                     let nextKind = TimelinePresentation.effectiveKind(events[end])
-                    if TimelinePresentation.isMachineryKind(nextKind) {
+                    if TimelinePresentation.machineryKinds.contains(nextKind) {
                         machineryCount += 1
                     } else if !TimelinePresentation.absorbedRuleKinds.contains(nextKind) {
                         break
