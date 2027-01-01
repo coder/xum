@@ -270,15 +270,8 @@ struct ChatView: View {
             } else if showInfo, let info {
                 infoPanel(info) { withAnimation { showInfo = false } }
             } else if let question = pendingQuestion, let store {
-                QuestionCard(question: question, panel: true, form: formBinding(store, question.toolCallId),
-                             busy: store.answersInFlight.contains(question.toolCallId),
-                             expanded: store.questionExpanded,
-                             onToggle: { store.toggleQuestionCollapse() }) { answers in
-                    guard modelReady(store) else { return }
-                    Task { try? await store.answer(question, answers: answers, options: sendOptions) }
-                }
-                .id(question.toolCallId)
-                .padding(.top, 8)
+                questionCard(question, store, panel: true) { store.toggleQuestionCollapse() }
+                    .padding(.top, 8)
             }
         }
         .frame(width: XumMetrics.sidePanelWidth)
@@ -319,8 +312,17 @@ struct ChatView: View {
         ToolMeta.stepGroup(containing: tool.id, in: store?.structuralMessages ?? [])
     }
 
-    private func formBinding(_ store: ChatStore, _ toolCallId: String) -> Binding<QuestionForm> {
-        Binding(get: { store.questionForms[toolCallId] ?? QuestionForm() }, set: { store.questionForms[toolCallId] = $0 })
+    private func questionCard(_ question: PendingQuestion, _ store: ChatStore, panel: Bool = false, maxHeight: CGFloat? = nil,
+                              onToggle: @escaping () -> Void) -> some View {
+        let id = question.toolCallId
+        return QuestionCard(question: question, panel: panel,
+                            form: Binding(get: { store.questionForms[id] ?? QuestionForm() }, set: { store.questionForms[id] = $0 }),
+                            busy: store.answersInFlight.contains(id), maxHeight: maxHeight, expanded: store.questionExpanded, onToggle: onToggle) { answers in
+            guard modelReady(store) else { return }
+            Task { try? await store.answer(question, answers: answers, options: sendOptions) }
+        }
+        // A new call gets fresh state: the old page index could be out of its range.
+        .id(id)
     }
 
     /// The info panel's Compact runs `/compact` as typed, without touching the draft.
@@ -1262,19 +1264,10 @@ struct ChatView: View {
                 if let question {
                     // The stack's top stays below the bars: with the keyboard up, 55% of the window
                     // put the card's header under them.
-                    QuestionCard(question: question, form: formBinding(store, question.toolCallId),
-                                 busy: store.answersInFlight.contains(question.toolCallId),
-                                 maxHeight: questionCardHeight > 0 ? questionCardHeight + bottomStackTop - 8 : nil,
-                                 expanded: store.questionExpanded,
-                                 onToggle: {
-                                     composerFocused = false
-                                     store.toggleQuestionCollapse()
-                                 }) { answers in
-                        guard modelReady(store) else { return }
-                        Task { try? await store.answer(question, answers: answers, options: sendOptions) }
+                    questionCard(question, store, maxHeight: questionCardHeight > 0 ? questionCardHeight + bottomStackTop - 8 : nil) {
+                        composerFocused = false
+                        store.toggleQuestionCollapse()
                     }
-                    // A new call gets fresh state: the old page index could be out of its range.
-                    .id(question.toolCallId)
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { questionCardHeight = $0 }
                 }
                 let text = store.draft.text
