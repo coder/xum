@@ -172,7 +172,7 @@ struct ToolRow: View {
             // and MCP image tools): the web shows their previews inline, not only in the detail.
             // Cards are computed once when the output arrives (ToolCall.attachmentCards).
             if tool.isTrimmed, !tool.attachmentCards.isEmpty, let trimmedToolStore {
-                TrimmedPartLoader(size: 96) { await trimmedToolStore.loadWhole(tool) }
+                TrimmedPartLoader { await trimmedToolStore.loadWhole(tool) }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.top, 2)
                     .padding(.bottom, 6)

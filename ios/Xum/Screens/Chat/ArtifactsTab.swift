@@ -420,7 +420,7 @@ struct SandboxedWebView: UIViewRepresentable {
     var bridge: ArtifactBridge.Host?
     /// The artifact preview's holder: re-adopts the same WKWebView instead of loading a fresh
     /// page, so the inline preview and the full-screen cover keep one page running.
-    var box: ArtifactWebViewBox?
+    let box: ArtifactWebViewBox
 
     private static let blockNetwork = #"[{"trigger":{"url-filter":"^https?://"},"action":{"type":"block"}},{"trigger":{"url-filter":"^wss?://"},"action":{"type":"block"}}]"#
 
@@ -437,8 +437,7 @@ struct SandboxedWebView: UIViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeUIView(context: Context) -> WKWebView {
-        let view = box?.acquire { Self.load(html, delegate: context.coordinator, bridge: bridge) }
-            ?? Self.load(html, delegate: context.coordinator, bridge: bridge)
+        let view = box.acquire { Self.load(html, delegate: context.coordinator, bridge: bridge) }
         view.navigationDelegate = context.coordinator
         return view
     }

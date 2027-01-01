@@ -208,7 +208,6 @@ extension EnvironmentValues {
 /// Stands where an image goes until its bytes, which the transcript came without, are here. It
 /// loads once it is on screen; a tap tries again after a failure.
 struct TrimmedPartLoader: View {
-    var size: CGFloat
     let load: @MainActor () async -> Bool
 
     @State private var attempt = 0
@@ -220,7 +219,7 @@ struct TrimmedPartLoader: View {
                 XumColor.surfaceTertiary
                 if failed { Image(systemName: "arrow.clockwise").foregroundStyle(XumColor.contentSecondary) } else { ProgressView() }
             }
-            .frame(width: size, height: size)
+            .frame(width: ImageThumbnailRow.size, height: ImageThumbnailRow.size)
             .clipShape(RoundedRectangle(cornerRadius: XumMetrics.tileRadius))
         }
         .buttonStyle(.plain)
@@ -236,8 +235,8 @@ struct TrimmedPartLoader: View {
 
 /// Image file parts in a row; tapping one opens it full screen.
 struct ImageThumbnailRow: View {
+    static let size: CGFloat = 96
     let parts: [FilePart]
-    var size: CGFloat = 96
 
     @State private var viewing: IdentifiedPart?
 
@@ -256,7 +255,7 @@ struct ImageThumbnailRow: View {
     private var thumbnails: some View {
         HStack(spacing: 8) {
             ForEach(Array(parts.enumerated()), id: \.offset) { _, p in
-                Button { viewing = IdentifiedPart(part: p) } label: { ImageThumbnail(part: p, size: size) }
+                Button { viewing = IdentifiedPart(part: p) } label: { ImageThumbnail(part: p, size: Self.size) }
                     .buttonStyle(.plain)
                     .accessibilityHint("Opens the image full screen")
             }
