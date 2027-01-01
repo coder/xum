@@ -71,9 +71,3 @@ protocol SecretStore {
     func save(_ secret: String, for id: String) -> Bool
     func delete(_ id: String)
 }
-
-struct KeychainSecretStore: SecretStore {
-    func secret(for id: String) -> String? { Keychain.token(for: id) }
-    func save(_ secret: String, for id: String) -> Bool { Keychain.save(token: secret, for: id) }
-    func delete(_ id: String) { Keychain.delete(id: id) }
-}
