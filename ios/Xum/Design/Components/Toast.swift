@@ -8,37 +8,21 @@ struct ToastView: View {
 
     let style: Style
     let text: String
-    var description: String?
-    var systemImage: String?
+    let systemImage: String
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Image(systemName: systemImage ?? icon).foregroundStyle(tint).accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(text)
-                    .textStyle(.callout)
-                    .foregroundStyle(XumColor.contentPrimary)
-                    .lineLimit(8)
-                if let description {
-                    Text(description)
-                        .textStyle(.caption)
-                        .foregroundStyle(XumColor.contentSecondary)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            Image(systemName: systemImage).foregroundStyle(tint).accessibilityHidden(true)
+            Text(text)
+                .textStyle(.callout)
+                .foregroundStyle(XumColor.contentPrimary)
+                .lineLimit(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
         .glassEffect(.regular, in: .rect(cornerRadius: 18))
         .accessibilityElement(children: .combine)
-    }
-
-    private var icon: String {
-        switch style {
-        case .info: "info.circle"
-        case .success: "checkmark.circle"
-        case .warning: "exclamationmark.triangle"
-        }
     }
 
     private var tint: Color {

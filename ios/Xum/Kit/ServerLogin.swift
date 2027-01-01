@@ -92,15 +92,6 @@ final class ServerLoginClient: Sendable {
 
     private func url(_ path: String) -> URL { baseURL.appending(path: "auth/server-login/" + path) }
 
-    /// Whether the server offers GitHub login; nil when the options could not be read.
-    func githubEnabled() async -> Bool? {
-        var r = URLRequest(url: url("options"))
-        r.timeoutInterval = 15
-        guard let (data, response) = try? await self.data(r),
-              (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
-        return JSONValue.parse(data)?["githubDeviceFlowEnabled"]?.bool
-    }
-
     func start() async throws(ServerLoginError) -> GitHubDeviceCode {
         var r = URLRequest(url: url("github/start"))
         r.httpMethod = "POST"
@@ -181,12 +172,11 @@ final class GitHubSignIn {
     private(set) var phase: Phase = .idle
     let client: ServerLoginClient
     /// The server this sign-in is for, so a screen rebuilt by a fold picks up the same flow.
-    let serverURL: URL
+    var serverURL: URL { client.baseURL }
     private var task: Task<Void, Never>?
 
     init(client: ServerLoginClient) {
         self.client = client
-        serverURL = client.baseURL
     }
 
     /// `onSession` stores the session; it returns an error when that failed (Keychain).

@@ -156,11 +156,7 @@ enum ProjectManagement {
 
     /// GitInitBanner: `projects.gitInit`, its refusal shown as the server words it.
     static func gitInit(_ client: APIClient, path: String) async throws {
-        do {
-            try await client.call("projects/gitInit", ["projectPath": .string(path)])
-        } catch APIError.rejected(let message) {
-            throw Failure(message: message)
-        }
+        try await client.call("projects/gitInit", ["projectPath": .string(path)])
     }
 
     struct Blockers: Equatable {

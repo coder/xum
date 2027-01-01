@@ -55,7 +55,18 @@ enum ServersRoute: Hashable {
 }
 
 /// The stack a server screen was pushed into.
-enum ServersStack: Hashable { case welcome, servers, signIn, signInSheet }
+enum ServersStack: Hashable, CaseIterable {
+    case welcome, servers, signIn, signInSheet
+
+    var path: ReferenceWritableKeyPath<AppModel, [ServersRoute]> {
+        switch self {
+        case .welcome: \.welcomePath
+        case .servers: \.serversPath
+        case .signIn: \.signInPath
+        case .signInSheet: \.signInSheetPath
+        }
+    }
+}
 
 /// What a sign-in screen signs in to: a saved server, or one being added (no record yet).
 struct SignInTarget: Hashable, Sendable {
@@ -358,16 +369,11 @@ final class AppModel {
         // One GitHub sign-in at a time, as on the web: a code screen left in another stack would
         // take the held flow back from this one (gitHubFlow(for:)) and leave its own spinner.
         if route.isGitHub {
-            for path in [\AppModel.welcomePath, \AppModel.serversPath, \AppModel.signInPath, \AppModel.signInSheetPath] {
+            for path in ServersStack.allCases.map(\.path) {
                 if let i = self[keyPath: path].firstIndex(where: \.isGitHub) { self[keyPath: path].removeSubrange(i...) }
             }
         }
-        switch stack {
-        case .welcome: welcomePath.append(route)
-        case .servers: serversPath.append(route)
-        case .signIn: signInPath.append(route)
-        case .signInSheet: signInSheetPath.append(route)
-        }
+        self[keyPath: stack.path].append(route)
     }
 
     /// Backing out of the GitHub code screen (or closing its sheet) cancels the waiting request,
@@ -472,7 +478,10 @@ final class AppModel {
 
     /// Try Now on the Offline card.
     func probeCurrentNow() {
-        guard let id = servers.currentID else { return }
+        if let id = servers.currentID { probeSoon(id) }
+    }
+
+    private func probeSoon(_ id: String) {
         Task {
             await servers.refresh(id)
             reschedule()
@@ -650,10 +659,7 @@ final class AppModel {
         connectCurrent()
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         UIAccessibility.post(notification: .announcement, argument: "Switched to \(target.name)")
-        Task {
-            await servers.refresh(id)
-            reschedule()
-        }
+        probeSoon(id)
     }
 
     /// The end of the add flow: sign-in succeeded (or none is needed), so the record is created
@@ -667,10 +673,7 @@ final class AppModel {
             connectCurrent()
             closeServerFlows()
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            Task {
-                await servers.refresh(rec.id)
-                reschedule()
-            }
+            probeSoon(rec.id)
             return nil
         } catch {
             return error
@@ -737,10 +740,7 @@ final class AppModel {
         case .servers, .signIn, .scanner: sheet = nil
         default: break
         }
-        serversPath = []
-        welcomePath = []
-        signInPath = []
-        signInSheetPath = []
+        for path in ServersStack.allCases.map(\.path) { self[keyPath: path] = [] }
     }
 
     /// Add Server found a server that is already saved: it gets the address (and a link's accepted
@@ -752,10 +752,7 @@ final class AppModel {
         closeServerFlows()
         if id == servers.currentID {
             connectCurrent()
-            Task {
-                await servers.refresh(id)
-                reschedule()
-            }
+            probeSoon(id)
         } else {
             switchServer(id)
         }
@@ -769,10 +766,7 @@ final class AppModel {
         if case .signIn = sheet { sheet = nil }
         serversPath.removeAll { if case .signIn = $0 { true } else if case .github = $0 { true } else if case .token = $0 { true } else { false } }
         if id == servers.currentID { connectCurrent() }
-        Task {
-            await servers.refresh(id)
-            reschedule()
-        }
+        probeSoon(id)
     }
 
     /// Stores a sign-in for a saved server; nil on success.
@@ -786,12 +780,11 @@ final class AppModel {
         return nil
     }
 
-    /// Returns false when the GitHub session could not be revoked on the server.
-    @discardableResult
-    func signOut(_ id: String) async -> Bool {
-        let revoked = await servers.signOut(id)
-        if id == servers.currentID { connectCurrent() }
-        return revoked
+    /// Returns what to tell the user when the GitHub session could not be revoked on the server.
+    func signOut(_ server: ServerRecord) async -> String? {
+        let revoked = await servers.signOut(server.id)
+        if server.id == servers.currentID { connectCurrent() }
+        return revoked ? nil : "Signed out on this \(DeviceNoun.current). The session on \(server.name) may still be listed until it expires."
     }
 
     /// The address list changed (added, removed, reordered): reconnect when the current server's

@@ -73,7 +73,11 @@ private struct WelcomeContent: View {
                 .textStyle(.label)
                 .foregroundStyle(XumColor.contentSecondary)
                 .padding(.top, 28)
-            WelcomeAddressField(text: $address, onSubmit: { if valid { add(address) } })
+            // Without the live check of Add Server: that runs on the next screen.
+            AddressField(text: $address, clears: false, onSubmit: { if valid { add(address) } })
+                .padding(.horizontal, 14)
+                .frame(minHeight: 50)
+                .card()
                 .padding(.top, 8)
             Group {
                 if !address.isEmpty, !valid {
@@ -152,35 +156,5 @@ private struct WelcomeContent: View {
 
     private func add(_ raw: String) {
         model.push(.add(prefill: raw, bonjourName: nil), in: .welcome)
-    }
-}
-
-/// Welcome's field: the same Paste button as Add Server, without the live check (that runs on
-/// the next screen).
-private struct WelcomeAddressField: View {
-    @Binding var text: String
-    var onSubmit: () -> Void
-
-    var body: some View {
-        HStack(spacing: 8) {
-            TextField("devbox.example.net:3000", text: $text)
-                .font(.geistMono(15))
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .keyboardType(.URL)
-                .textContentType(.URL)
-                .submitLabel(.continue)
-                .onSubmit(onSubmit)
-                .accessibilityLabel("Server address")
-            PasteButton(payloadType: String.self) { strings in
-                if let s = strings.first { text = s.trimmingCharacters(in: .whitespacesAndNewlines) }
-            }
-            .labelStyle(.titleOnly)
-            .buttonBorderShape(.capsule)
-            .controlSize(.small)
-        }
-        .padding(.horizontal, 14)
-        .frame(minHeight: 50)
-        .card()
     }
 }

@@ -25,7 +25,7 @@ final class ConnectScanModel {
         guard scanned == nil, !rejected.contains(raw) else { return }
         let lower = raw.lowercased()
         guard lower.hasPrefix("http://") || lower.hasPrefix("https://"), let input = ServerAddressInput.parse(raw) else {
-            reject(raw, "Not a Xum code")
+            reject(raw)
             return
         }
         scanned = Scanned(raw: raw, input: input)
@@ -38,7 +38,7 @@ final class ConnectScanModel {
             case .found: scanned?.check = check
             default:
                 scanned = nil
-                reject(raw, "Not a Xum code")
+                reject(raw)
             }
         }
     }
@@ -52,9 +52,9 @@ final class ConnectScanModel {
         }
     }
 
-    private func reject(_ raw: String, _ text: String) {
+    private func reject(_ raw: String) {
         rejected.insert(raw)
-        showToast(text)
+        showToast("Not a Xum code")
     }
 
     func scanAgain() {
@@ -195,11 +195,10 @@ struct CameraPreviewView: UIViewRepresentable {
 
 /// Four L-shaped corner strokes around the scan target.
 private struct ScanBrackets: View {
-    var size: CGFloat = 240
     var body: some View {
         ScanBracketShape()
             .stroke(Color.white, style: StrokeStyle(lineWidth: 5, lineCap: .round))
-            .frame(width: size, height: size)
+            .frame(width: 240, height: 240)
     }
 }
 

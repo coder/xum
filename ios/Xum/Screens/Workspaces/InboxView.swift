@@ -117,22 +117,20 @@ struct InboxView: View {
             detail = ""
             mark = .listMark(streaming: false, attention: attention, done: false, scratch: w.isScratch)
         }
-        return row(w, list: list, mark: mark, title: title, detail: detail, detailColor: XumColor.contentSecondary)
+        return row(w, list: list, mark: mark, title: title, detail: detail)
     }
 
     private func stoppedRow(_ w: Workspace, list: WorkspaceListStore) -> some View {
         var error = ""
         if case .error(let m)? = list.attention[w.id] { error = Self.shorten(m) }
         return row(w, list: list, mark: .listMark(streaming: false, attention: list.attention[w.id], done: false, scratch: w.isScratch),
-                   title: w.displayName, detail: [error, projectName(w)].filter { !$0.isEmpty }.joined(separator: " · "),
-                   detailColor: XumColor.contentSecondary)
+                   title: w.displayName, detail: [error, projectName(w)].filter { !$0.isEmpty }.joined(separator: " · "))
     }
 
     private func finishedRow(_ w: Workspace, list: WorkspaceListStore) -> some View {
         let message = list.activity[w.id]?.statusLine?.message ?? ""
         return row(w, list: list, mark: nil, title: w.displayName,
-                   detail: [message, projectName(w)].filter { !$0.isEmpty }.joined(separator: " · "),
-                   detailColor: XumColor.contentSecondary)
+                   detail: [message, projectName(w)].filter { !$0.isEmpty }.joined(separator: " · "))
     }
 
     private func projectName(_ w: Workspace) -> String { w.isScratch ? "Chats" : w.projectName }
@@ -144,7 +142,7 @@ struct InboxView: View {
     }
 
     /// `mark` nil draws the unread dot (Finished rows).
-    private func row(_ w: Workspace, list: WorkspaceListStore, mark: StatusAppearance?, title: String, detail: String, detailColor: Color) -> some View {
+    private func row(_ w: Workspace, list: WorkspaceListStore, mark: StatusAppearance?, title: String, detail: String) -> some View {
         let time = RelativeTime.short(list.activity[w.id]?.recency ?? w.createdAt)
         return Button {
             model.open(w.id)
@@ -162,7 +160,7 @@ struct InboxView: View {
                         .foregroundStyle(XumColor.contentPrimary)
                         .lineLimit(1)
                     if !detail.isEmpty {
-                        Text(detail).textStyle(.caption).foregroundStyle(detailColor).lineLimit(1)
+                        Text(detail).textStyle(.caption).foregroundStyle(XumColor.contentSecondary).lineLimit(1)
                     }
                 }
                 Spacer(minLength: 8)

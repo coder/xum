@@ -4,7 +4,6 @@ import SwiftUI
 /// points. UITextView keeps a long definition cheap to lay out and lets the user read all of it.
 struct ReviewTextBox: UIViewRepresentable {
     let text: String
-    var maxHeight: CGFloat = 280
 
     func makeUIView(context: Context) -> UITextView {
         let view = UITextView()
@@ -30,6 +29,6 @@ struct ReviewTextBox: UIViewRepresentable {
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
         let width = proposal.width ?? 320
         let fit = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
-        return CGSize(width: width, height: min(fit.height, maxHeight))
+        return CGSize(width: width, height: min(fit.height, 280))
     }
 }

@@ -84,11 +84,7 @@ struct ConnectCoderView: View {
         .safeAreaInset(edge: .bottom) {
             if flow.step == .deployment || { if case .confirm = flow.step { true } else { false } }() {
                 Button { Task { if await flow.continueWithDeployment() { await signedIn(flow) } } } label: {
-                    HStack {
-                        if flow.busy { ProgressView() }
-                        Text("Continue")
-                    }
-                    .frame(maxWidth: .infinity)
+                    busyLabel("Continue", busy: flow.busy).frame(maxWidth: .infinity)
                 }
                 .primaryActionStyle(controlSize: .large)
                 .keyboardShortcut(.defaultAction)
@@ -109,11 +105,7 @@ struct ConnectCoderView: View {
                 Button {
                     Task { if await flow.signInWithBrowser(metadata) { await signedIn(flow) } }
                 } label: {
-                    HStack {
-                        if flow.busy { ProgressView() }
-                        Text("Sign In with Coder")
-                    }
-                    .frame(maxWidth: .infinity)
+                    busyLabel("Sign In with Coder", busy: flow.busy).frame(maxWidth: .infinity)
                 }
                 .primaryActionStyle(controlSize: .large)
                 .keyboardShortcut(.defaultAction)
@@ -137,10 +129,7 @@ struct ConnectCoderView: View {
                 Button {
                     Task { if await flow.signInWithToken() { await signedIn(flow) } }
                 } label: {
-                    HStack {
-                        if flow.busy { ProgressView() }
-                        Text("Sign In")
-                    }
+                    busyLabel("Sign In", busy: flow.busy)
                 }
                 .keyboardShortcut(.defaultAction)
                 .disabled(flow.pastedToken.trimmingCharacters(in: .whitespaces).isEmpty || flow.busy)
@@ -183,16 +172,20 @@ struct ConnectCoderView: View {
             Button {
                 Task { await paste(flow) }
             } label: {
-                HStack {
-                    if flow.busy, flow.pasted != nil { ProgressView() }
-                    Text("Connect to This URL")
-                }
+                busyLabel("Connect to This URL", busy: flow.busy && flow.pasted != nil)
             }
             .disabled(flow.parsedPaste == nil || flow.busy)
         } header: {
             Text("Or paste a workspace URL")
         } footer: {
             Text("An app or port address from the Coder dashboard. Add ?token= with the Xum server token to sign in to Xum too.")
+        }
+    }
+
+    private func busyLabel(_ title: String, busy: Bool) -> some View {
+        HStack {
+            if busy { ProgressView() }
+            Text(title)
         }
     }
 
@@ -250,7 +243,7 @@ struct ConnectCoderView: View {
             }
         }
         ForEach(g.apps.filter { !pinned.contains($0.id) }) { c in
-            candidateRow(flow, c, title: targetLabel(c), subtitle: appSubtitle(c))
+            candidateRow(flow, c, title: targetLabel(c), subtitle: subtitle(c))
         }
         if g.agent != nil {
             if !flow.portsAvailable {
@@ -258,7 +251,7 @@ struct ConnectCoderView: View {
             } else {
                 ForEach(g.ports.filter { !pinned.contains($0.id) }) { c in
                     let picked = flow.withScheme(c, in: g)
-                    candidateRow(flow, picked, title: targetLabel(picked), subtitle: portSubtitle(picked))
+                    candidateRow(flow, picked, title: targetLabel(picked), subtitle: subtitle(picked))
                 }
                 Toggle("Coder Talks HTTPS to Ports", isOn: Binding(
                     get: { flow.httpsPorts.contains(g.id) },
@@ -332,14 +325,11 @@ struct ConnectCoderView: View {
         }
     }
 
-    private func appSubtitle(_ c: CoderCandidate) -> String {
-        guard case .app(let app) = c.target else { return "" }
-        return app.displayName.isEmpty || app.displayName == app.slug ? "" : app.slug
-    }
-
-    private func portSubtitle(_ c: CoderCandidate) -> String {
-        guard case .port(_, let process) = c.target else { return "" }
-        return process
+    private func subtitle(_ c: CoderCandidate) -> String {
+        switch c.target {
+        case .app(let app): app.displayName.isEmpty || app.displayName == app.slug ? "" : app.slug
+        case .port(_, let process): process
+        }
     }
 
     private func signedIn(_ flow: ConnectCoderModel) async {

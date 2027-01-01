@@ -55,19 +55,16 @@ enum ChatTopBarFolding {
     static func fold(forRoom room: CGFloat?, hasStackBadge: Bool = false,
                      stackBranchDigits: Int = 1,
                      hasMenu: Bool = true, hasBell: Bool = true, metrics: Metrics = .compact) -> ChatTopBarFold {
-        guard let room else {
-            // Not measured yet (no horizontal status bar): lay out as today.
-            return ChatTopBarFold(showsStackBadge: hasStackBadge,
+        var fold = ChatTopBarFold(showsStackBadge: hasStackBadge,
                                   showsBell: hasBell, showsInfo: true, showsTitle: true)
-        }
+        // Not measured yet (no horizontal status bar): lay out as today.
+        guard let room else { return fold }
         func fits(_ fold: ChatTopBarFold) -> Bool {
             let width = trailing(fold, hasMenu: hasMenu, stackDigits: stackBranchDigits, metrics: metrics)
             return room >= backReserve + gap + width + titleMinimum
         }
         // A chat without the ⋯ menu (a side chat) has no menu for its controls to collapse into;
         // its info button is the trailing anchor and never folds.
-        var fold = ChatTopBarFold(showsStackBadge: hasStackBadge,
-                                  showsBell: hasBell, showsInfo: true, showsTitle: true)
         if hasMenu {
             if !fits(fold) {
                 fold.showsStackBadge = false

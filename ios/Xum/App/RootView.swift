@@ -6,7 +6,6 @@ struct RootView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
-        @Bindable var model = model
         Group {
             if !model.hasServers {
                 WelcomeView()

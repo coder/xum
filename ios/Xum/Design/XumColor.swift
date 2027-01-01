@@ -115,7 +115,6 @@ nonisolated enum XumMetrics {
     static let eventContentLimit: CGFloat = 320
     static let eventThreadWidth: CGFloat = 2
     static let rowMinHeight: CGFloat = 56
-    static let tileSize: CGFloat = 36
     static let listTileSize: CGFloat = 28
     static let statusGlyph: CGFloat = 20
     static let statusDot: CGFloat = 9

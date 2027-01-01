@@ -62,12 +62,9 @@ extension ServerStatus {
     var shortLabel: String {
         switch self {
         case .checking: "Checking"
-        case .connected(_, _, let degraded): degraded ? "Connected, degraded" : "Connected"
-        case .signInNeeded: "Sign-in needed"
+        case .connected(_, _, degraded: true): "Connected, degraded"
         case .offline: "Offline"
-        case .coderSignInNeeded: "Coder sign-in needed"
-        case .workspaceStopped: "Workspace stopped"
-        case .workspaceStarting: "Workspace starting"
+        default: label
         }
     }
 }

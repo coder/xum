@@ -91,7 +91,8 @@ struct AppModelRoutingTests {
         await wait { backend.preflightHeld }
         backend.releasePreflight(#"{"success":true,"data":{"kind":"ready","runningSubagents":[{"workspaceId":"s1","title":"Verifier"}]}}"#)
         await archive.value
-        #expect(m.workspaceDialog?.id == "archive-w1")
+        guard case .archive(let asked, _, _, _)? = m.workspaceDialog else { Issue.record("no archive dialog"); return }
+        #expect(asked.id == "w1")
         #expect(backend.sent("http://a.test/api/workspace/archive") == 0)
     }
 
@@ -105,14 +106,14 @@ struct AppModelRoutingTests {
         backend.releasePreflight(#"{"success":true,"data":{"kind":"confirm-lossy-untracked-files","paths":["a.txt"]}}"#)
         await archive.value
         // Its Archive button would act on server b.
-        #expect(m.workspaceDialog?.id == nil)
+        #expect(m.workspaceDialog == nil)
     }
 
     @Test func switchingServersClosesTheWorkspaceDialog() throws {
         let m = model(TwoServers())
         m.workspaceDialog = .delete(try #require(Workspace(json: workspaceJSON("w1"))))
         m.switchServer("b")
-        #expect(m.workspaceDialog?.id == nil)
+        #expect(m.workspaceDialog == nil)
     }
 
     @Test func aServerSheetOpensOnItsRootAfterAnotherSheetReplacedIt() {
