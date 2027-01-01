@@ -166,25 +166,20 @@ struct SubAgentTray: Equatable {
 }
 
 /// getSubAgentStatusPresentation.
-enum SubAgentStatus: Equatable {
+enum SubAgentStatus: String {
     case queued, starting, running, finishing, completed, interrupted, failed, inactive, monitoring, waiting
 
     /// `waiting`: no live turn, and a bash-only job of the row's own wakes it when it exits.
     /// `live`: the row has a live turn, which a row without task status (a created workspace) shows
     /// as running.
     init(_ w: Workspace, monitoring: Bool, waiting: Bool = false, live: Bool = false) {
-        let settled: SubAgentStatus
-        if let exec = w.raw["taskExecutionStatus"]?.string {
-            switch exec {
-            case "queued": settled = .queued
-            case "starting", "running": settled = .running
-            case "completed": settled = .completed
-            case "interrupted": settled = .interrupted
-            case "error": settled = .failed
-            default: settled = Self.fromTask(w)
-            }
-        } else {
-            settled = Self.fromTask(w)
+        let settled: SubAgentStatus = switch w.raw["taskExecutionStatus"]?.string {
+        case "queued": .queued
+        case "starting", "running": .running
+        case "completed": .completed
+        case "interrupted": .interrupted
+        case "error": .failed
+        default: Self.fromTask(w)
         }
         // A settled row whose monitor is armed agrees with the active count.
         let isSettled = settled == .completed || settled == .inactive
@@ -212,21 +207,7 @@ enum SubAgentStatus: Equatable {
         }
     }
 
-    var label: String {
-        switch self {
-        case .queued: "Queued"
-        case .starting: "Starting"
-        case .running: "Running"
-        case .finishing: "Finishing"
-        case .completed: "Completed"
-        case .interrupted: "Interrupted"
-        case .failed: "Failed"
-        case .inactive: "Inactive"
-        case .monitoring: "Monitoring"
-        case .waiting: "Waiting"
-        }
-    }
-
+    var label: String { rawValue.capitalizingFirst }
 }
 
 // MARK: - Background bashes (BackgroundProcessesBanner)
@@ -412,17 +393,10 @@ struct Watcher: Hashable, Identifiable, Sendable {
 }
 
 /// watcherBadge: a live run wins over past failures; Backoff is a watcher waiting to retry.
-enum WatcherBadge: Equatable, Sendable {
+enum WatcherBadge: String, Sendable {
     case backoff, running, stopping, waiting
 
-    var label: String {
-        switch self {
-        case .backoff: "Backoff"
-        case .running: "Running"
-        case .stopping: "Stopping"
-        case .waiting: "Waiting"
-        }
-    }
+    var label: String { rawValue.capitalizingFirst }
 }
 
 enum Watchers {
