@@ -148,10 +148,6 @@ struct ComposerAttachmentStrip: View {
 enum DataImageCache {
     private static let cache = NSCache<NSString, UIImage>()
 
-    static func image(_ part: FilePart, maxPixel: Int) async -> UIImage? {
-        await image(part.url, maxPixel: maxPixel)
-    }
-
     static func image(_ url: String, maxPixel: Int) async -> UIImage? {
         // The whole content's digest: a key from the length and the tail let two images share
         // pixels. Hashed off the main thread, once per load (a view's task), not per render.
@@ -199,7 +195,7 @@ struct ImageThumbnail: View {
         }
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: XumMetrics.tileRadius))
-        .task(id: part.url) { image = await DataImageCache.image(part, maxPixel: Int(size * scale * 2)) }
+        .task(id: part.url) { image = await DataImageCache.image(part.url, maxPixel: Int(size * scale * 2)) }
         .accessibilityLabel(part.filename ?? "Image")
     }
 }
@@ -285,7 +281,7 @@ struct ImageViewer: View {
     @State private var image: UIImage?
     @State private var zoom: CGFloat = 1
     @GestureState private var pinch: CGFloat = 1
-    @State private var sharedFile: SharedImageFile?
+    @State private var sharedFile: SharedFile?
 
     @Environment(\.hasVerticalToolbar) private var hasVerticalToolbar
 
@@ -328,7 +324,7 @@ struct ImageViewer: View {
         }
         .tint(.white)
         .sheet(item: $sharedFile) { shared in ShareSheet(url: shared.url) }
-        .task { image = await DataImageCache.image(part, maxPixel: 4096) }
+        .task { image = await DataImageCache.image(part.url, maxPixel: 4096) }
     }
 
     private var closeButton: some View {
@@ -346,7 +342,7 @@ struct ImageViewer: View {
         Button {
             guard let data = part.data else { return }
             let type = UTType(mimeType: part.mediaType) ?? .png
-            sharedFile = ShareFile.make(data: data, name: part.filename ?? "image", type: type).map(SharedImageFile.init)
+            sharedFile = ShareFile.make(data: data, name: part.filename ?? "image", type: type).map(SharedFile.init)
         } label: {
             Image(systemName: "square.and.arrow.up")
         }
@@ -364,10 +360,5 @@ struct ImageViewer: View {
                 .glassEffect(.regular.tint(.black.opacity(0.55)), in: Circle())
                 .opacity(configuration.isPressed ? 0.6 : 1)
         }
-    }
-
-    private struct SharedImageFile: Identifiable {
-        let url: URL
-        var id: String { url.absoluteString }
     }
 }

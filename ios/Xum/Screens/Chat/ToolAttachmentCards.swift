@@ -134,9 +134,10 @@ struct ShareAttachmentButton: View {
         .outlineActionStyle(minHeight: 28)
         .sheet(item: $file) { shared in ShareSheet(url: shared.url) }
     }
+}
 
-    private struct SharedFile: Identifiable {
-        let url: URL
-        var id: String { url.absoluteString }
-    }
+/// The file a Share tap wrote, which its sheet presents.
+struct SharedFile: Identifiable {
+    let url: URL
+    var id: String { url.absoluteString }
 }

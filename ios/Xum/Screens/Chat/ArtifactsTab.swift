@@ -100,7 +100,7 @@ struct ArtifactMenu: View {
     @Binding var fullScreen: Bool
     let onUnpinned: () -> Void
     @State private var shelfError: String?
-    @State private var shareItem: ShareItem?
+    @State private var shareItem: SharedFile?
     @State private var preparingShare = false
     @State private var shareError: String?
 
@@ -140,7 +140,7 @@ struct ArtifactMenu: View {
         .task(id: preparingShare) {
             guard preparingShare else { return }
             do {
-                shareItem = ShareItem(url: try await store.shareFile(for: entry))
+                shareItem = SharedFile(url: try await store.shareFile(for: entry))
             } catch {
                 if !Task.isCancelled, !APIClient.isCancellation(error) { shareError = error.localizedDescription }
             }
@@ -155,12 +155,6 @@ struct ArtifactMenu: View {
         Task {
             do { try await action() } catch { shelfError = error.localizedDescription }
         }
-    }
-
-    /// The artifact file a Share tap presents.
-    struct ShareItem: Identifiable {
-        let url: URL
-        var id: String { url.absoluteString }
     }
 }
 
