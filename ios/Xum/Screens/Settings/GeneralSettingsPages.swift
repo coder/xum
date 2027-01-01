@@ -20,16 +20,10 @@ struct ServerAppearanceSettingsView: View {
         ServerSettingsPage(title: "Appearance") { s in
             Section {
                 // ThemeContext.tsx:38
-                SettingPicker(title: "Theme", detail: "Choose your preferred theme", options: Self.themes,
-                              selection: s.preference(["appearance", "theme"])?.string ?? "auto") {
-                    await s.setPreference(["appearance", "theme"], .string($0))
-                }
+                prefPicker(s, "Theme", "Choose your preferred theme", Self.themes, ["appearance", "theme"], "auto")
                 .settingsAnchor(.theme)
                 // GeneralSection.tsx:120
-                SettingPicker(title: "Launch behavior", detail: "What to show when Xum starts", options: Self.launch,
-                              selection: s.preference(["navigation", "launchBehavior"])?.string ?? "dashboard") {
-                    await s.setPreference(["navigation", "launchBehavior"], .string($0))
-                }
+                prefPicker(s, "Launch behavior", "What to show when Xum starts", Self.launch, ["navigation", "launchBehavior"], "dashboard")
                 .settingsAnchor(.launchBehavior)
             } footer: {
                 SettingsFooter("Applies to Xum on the computer, in browsers and on this iPhone. This iPhone > Appearance can override the theme here.")
@@ -55,20 +49,14 @@ struct ServerAppearanceSettingsView: View {
                               isOn: s.bool(.chatTranscriptFullWidth)) { await s.setToggle(.chatTranscriptFullWidth, $0) }
                 .settingsAnchor(.fullWidthTranscript)
                 // useTranscriptDensity.ts:5
-                SettingPicker(title: "Transcript density",
-                              detail: "Control how much detail the transcript shows. Hyper collapses completed work into expandable summaries.",
-                              options: Self.density,
-                              selection: s.preference(["appearance", "transcriptDensity"])?.string ?? "normal") {
-                    await s.setPreference(["appearance", "transcriptDensity"], .string($0))
-                }
+                prefPicker(s, "Transcript density",
+                           "Control how much detail the transcript shows. Hyper collapses completed work into expandable summaries.",
+                           Self.density, ["appearance", "transcriptDensity"], "normal")
                 .settingsAnchor(.transcriptDensity)
                 // GeneralSection.tsx:196
-                SettingPicker(title: "Collapsed bash summaries",
-                              detail: "Choose whether collapsed bash tools show the raw command, the model's intent, or both.",
-                              options: Self.bashSummary,
-                              selection: s.preference(["appearance", "bashCollapsedSummaryMode"])?.string ?? "intent-command") {
-                    await s.setPreference(["appearance", "bashCollapsedSummaryMode"], .string($0))
-                }
+                prefPicker(s, "Collapsed bash summaries",
+                           "Choose whether collapsed bash tools show the raw command, the model's intent, or both.",
+                           Self.bashSummary, ["appearance", "bashCollapsedSummaryMode"], "intent-command")
                 .settingsAnchor(.collapsedBashSummary)
             } header: { SettingsHeader("Transcript") }
         }
@@ -77,6 +65,13 @@ struct ServerAppearanceSettingsView: View {
     private func prefSwitch(_ s: ServerSettingsStore, _ title: String, _ detail: String, _ path: [String], _ fallback: Bool) -> some View {
         SettingSwitch(title: title, detail: detail, isOn: s.preference(path)?.bool ?? fallback) {
             await s.setPreference(path, .bool($0))
+        }
+    }
+
+    private func prefPicker(_ s: ServerSettingsStore, _ title: String, _ detail: String, _ options: [SettingOption],
+                            _ path: [String], _ fallback: String) -> some View {
+        SettingPicker(title: title, detail: detail, options: options, selection: s.preference(path)?.string ?? fallback) {
+            await s.setPreference(path, .string($0))
         }
     }
 }

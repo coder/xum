@@ -184,16 +184,13 @@ struct SandboxSettingsView: View {
 
     private func sendLimits(_ call: SettingsCall) async {
         do {
-            applyLimits(SandboxSettings.LimitsState(try await s.perform(call)))
+            let next = SandboxSettings.LimitsState(try await s.perform(call))
+            drafts = SandboxSettings.appliedDrafts(limits == nil ? nil : drafts, old: limits, new: next, projectPath: limitsScope)
+            limits = next
             limitsError = nil
         } catch {
             limitsError = "Failed to save agent resource limits: \(error.localizedDescription)"
         }
-    }
-
-    private func applyLimits(_ next: SandboxSettings.LimitsState) {
-        drafts = SandboxSettings.appliedDrafts(limits == nil ? nil : drafts, old: limits, new: next, projectPath: limitsScope)
-        limits = next
     }
 
     // MARK: Loading

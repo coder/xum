@@ -112,6 +112,14 @@ enum OAuthAttempt: Equatable {
     var inProgress: Bool {
         switch self { case .starting, .waiting: true; default: false }
     }
+
+    func status(connected: Bool) -> String {
+        switch self {
+        case .starting: "Starting..."
+        case .waiting: "Waiting for login..."
+        default: connected ? "Connected" : "Not connected"
+        }
+    }
 }
 
 /// One provider's card (ProvidersSection.tsx:1866-3050).
@@ -228,7 +236,7 @@ struct ProviderDetailView: View {
             if loggedIn {
                 Button("Log out", role: .destructive) {
                     Task {
-                        await cancelDeviceFlow("copilotOauth", \.copilot)
+                        await cancelFlow("copilotOauth", \.copilot)
                         await providers.set("github-copilot", ["apiKey"], "", patch: ["apiKeySet": false], s)
                     }
                 }
@@ -274,8 +282,9 @@ struct ProviderDetailView: View {
         return info?[key]?.bool == true
     }
 
-    private func cancelDeviceFlow(_ ns: String, _ state: ReferenceWritableKeyPath<Self, OAuthAttempt>) async {
-        if let id = flowIds.removeValue(forKey: ns) { _ = try? await s.perform(ProviderCalls.flow(ns, "cancelDeviceFlow", flowId: id)) }
+    /// The cancel is awaited before the attempt clears: it can race the token exchange.
+    private func cancelFlow(_ ns: String, _ state: ReferenceWritableKeyPath<Self, OAuthAttempt>, route: String = "cancelDeviceFlow") async {
+        if let id = flowIds.removeValue(forKey: ns) { _ = try? await s.perform(ProviderCalls.flow(ns, route, flowId: id)) }
         self[keyPath: state] = .idle
     }
 
@@ -298,7 +307,7 @@ struct ProviderDetailView: View {
             SettingsFooter("Waiting for authorization...")
         }
         if attempt.inProgress {
-            Button("Cancel") { Task { await cancelDeviceFlow(ns, state) } }.surfaceListRow()
+            Button("Cancel") { Task { await cancelFlow(ns, state) } }.surfaceListRow()
         }
     }
 
@@ -308,13 +317,7 @@ struct ProviderDetailView: View {
         let connected = info?["codexOauthSet"]?.bool == true
         let keySet = info?["apiKeySet"]?.bool == true || info?["apiKeySource"]?.string != nil
         Section {
-            LabeledContent("Status", value: {
-                switch codex {
-                case .starting: "Starting..."
-                case .waiting: "Waiting for login..."
-                default: connected ? "Connected" : "Not connected"
-                }
-            }()).surfaceListRow()
+            LabeledContent("Status", value: codex.status(connected: connected)).surfaceListRow()
             // Connect (Browser) needs a loopback redirect on the server machine; the web hides it
             // on remote servers, and a phone is always remote.
             Button("Connect (Device)") { Task { await startDeviceFlow("codexOauth", \.codex, codeKey: "userCode", urlKey: "verifyUrl") } }
@@ -378,7 +381,7 @@ struct ProviderDetailView: View {
     }
 
     private func disconnectCodex() async {
-        await cancelDeviceFlow("codexOauth", \.codex)
+        await cancelFlow("codexOauth", \.codex)
         codex = .starting
         if await providers.write(ProviderCalls.flow("codexOauth", "disconnect"), s) {
             codex = .idle
@@ -428,13 +431,7 @@ struct ProviderDetailView: View {
     @ViewBuilder private var coderSection: some View {
         let connected = info?["coderOauthSet"]?.bool == true
         Section {
-            LabeledContent("Authentication", value: {
-                switch coder {
-                case .starting: "Starting..."
-                case .waiting: "Waiting for login..."
-                default: connected ? "Connected" : "Not connected"
-                }
-            }()).surfaceListRow()
+            LabeledContent("Authentication", value: coder.status(connected: connected)).surfaceListRow()
             Button({ if case .failed = coder { return "Try again" }; return connected ? "Re-login with Coder" : "Login with Coder" }()) {
                 Task { await startCoderLogin() }
             }
@@ -535,20 +532,13 @@ struct ProviderDetailView: View {
         }
     }
 
-    /// Cancel is awaited before the attempt clears: it can race the token exchange.
     private func cancelCoderLogin() async {
-        if let id = flowIds.removeValue(forKey: "coderOauth") {
-            _ = try? await s.perform(ProviderCalls.flow("coderOauth", "cancelDesktopFlow", flowId: id))
-        }
-        coder = .idle
+        await cancelFlow("coderOauth", \.coder, route: "cancelDesktopFlow")
         await providers.load(s)
     }
 
     private func disconnectCoder() async {
-        if let id = flowIds.removeValue(forKey: "coderOauth") {
-            _ = try? await s.perform(ProviderCalls.flow("coderOauth", "cancelDesktopFlow", flowId: id))
-        }
-        coder = .idle
+        await cancelFlow("coderOauth", \.coder, route: "cancelDesktopFlow")
         if !(await providers.write(ProviderCalls.flow("coderOauth", "disconnect"), s)) {
             coder = .failed(providers.actionError ?? "Disconnect failed")
         }
