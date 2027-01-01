@@ -262,6 +262,17 @@ struct WorkspaceInfoView: View {
 
 // MARK: - Shared pieces
 
+extension View {
+    /// Shows `message` under `title` while there is one; OK clears it.
+    func errorAlert(_ title: String, _ message: Binding<String?>) -> some View {
+        alert(title, isPresented: Binding(get: { message.wrappedValue != nil }, set: { if !$0 { message.wrappedValue = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(message.wrappedValue ?? "")
+        }
+    }
+}
+
 struct InfoSection<Content: View>: View {
     let title: String
     var trailing: String?

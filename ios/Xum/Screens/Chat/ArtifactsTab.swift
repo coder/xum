@@ -147,16 +147,8 @@ struct ArtifactMenu: View {
             if !Task.isCancelled { preparingShare = false }
         }
         .sheet(item: $shareItem) { item in ShareSheet(url: item.url) }
-        .alert("Could not share file", isPresented: Binding(get: { shareError != nil }, set: { if !$0 { shareError = nil } })) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(shareError ?? "")
-        }
-        .alert("Could not update the shelf", isPresented: Binding(get: { shelfError != nil }, set: { if !$0 { shelfError = nil } })) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(shelfError ?? "")
-        }
+        .errorAlert("Could not share file", $shareError)
+        .errorAlert("Could not update the shelf", $shelfError)
     }
 
     private func shelfAction(_ action: @escaping () async throws -> Void) {

@@ -559,11 +559,7 @@ private struct GoalDefaultsSheet: View {
             .navigationTitle("Goal defaults")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
-            .alert("Defaults not saved", isPresented: Binding(get: { store.error != nil }, set: { if !$0 { store.clearError() } })) {
-                Button("OK", role: .cancel) {}
-            } message: {
-                Text(store.error ?? "")
-            }
+            .errorAlert("Defaults not saved", Binding(get: { store.error }, set: { _ in store.clearError() }))
         }
         .task { await store.loadDefaults() }
     }

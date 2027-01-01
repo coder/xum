@@ -95,9 +95,7 @@ struct PlanCard: View {
         } message: {
             Text("This will start a new context from this message and preserve earlier chat history.")
         }
-        .alert("Something went wrong", isPresented: Binding(get: { startHereError != nil }, set: { if !$0 { startHereError = nil } })) {
-            Button("OK", role: .cancel) {}
-        } message: { Text(startHereError ?? "") }
+        .errorAlert("Something went wrong", $startHereError)
     }
 
     /// ProposePlanToolCall's Copy, Copy file path and Start Here, with the same inputs.

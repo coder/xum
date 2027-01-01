@@ -173,11 +173,7 @@ struct FileDiffView: View {
         } message: {
             Text(saveError.map { "The note was not saved: \($0)" } ?? "The note goes into your next message with the selected lines.")
         }
-        .alert("Change not saved", isPresented: Binding(get: { changeError != nil }, set: { if !$0 { changeError = nil } })) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(changeError ?? "")
-        }
+        .errorAlert("Change not saved", $changeError)
         .task {
             do {
                 hunks = ReviewDiff.parse(try await store.diff(file), path: file.path)
