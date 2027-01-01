@@ -374,7 +374,7 @@ struct ProControl: View {
 
     var body: some View {
         ModeRow(title: "Pro mode", detail: "More reliable on difficult tasks", selected: active, action: onPick)
-        .accessibilityLabel("Pro mode, more reliable on difficult tasks")
+            .accessibilityLabel("Pro mode, more reliable on difficult tasks")
     }
 }
 
