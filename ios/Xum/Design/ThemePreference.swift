@@ -35,16 +35,7 @@ enum Appearance: String, CaseIterable, Hashable {
 
     static let storageKey = "xum.appearance"
 
-    var label: String {
-        switch self {
-        case .server: "Match server"
-        case .system: ServerTheme.auto.label
-        case .light: ServerTheme.light.label
-        case .dark: ServerTheme.dark.label
-        case .flexokiLight: ServerTheme.flexokiLight.label
-        case .flexokiDark: ServerTheme.flexokiDark.label
-        }
-    }
+    var label: String { theme?.label ?? "Match server" }
 
     /// The theme this override picks; nil follows the server's.
     var theme: ServerTheme? {

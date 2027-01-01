@@ -112,21 +112,10 @@ struct ActionLabel: View {
     }
 }
 
-/// A card on `surface-secondary` with a `border` outline (tool cards, plan, question).
-struct CardBackground: ViewModifier {
-    var radius: CGFloat = XumMetrics.cardRadius
-    var fill: Color = XumColor.surfaceSecondary
-    var stroke: Color = XumColor.border
-
-    func body(content: Content) -> some View {
-        content
-            .background(RoundedRectangle(cornerRadius: radius, style: .continuous).fill(fill))
-            .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(stroke))
-    }
-}
-
 extension View {
+    /// A card on `surface-secondary` with a `border` outline (tool cards, plan, question).
     func card(radius: CGFloat = XumMetrics.cardRadius, fill: Color = XumColor.surfaceSecondary, stroke: Color = XumColor.border) -> some View {
-        modifier(CardBackground(radius: radius, fill: fill, stroke: stroke))
+        background(RoundedRectangle(cornerRadius: radius, style: .continuous).fill(fill))
+            .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(stroke))
     }
 }
