@@ -15,26 +15,8 @@ struct StatusAppearance: Equatable {
     var glyph: Glyph
     var color: Color
 
-    static let working = StatusAppearance(label: "Working", glyph: .spinner, color: XumColor.contentLink)
-    static let waiting = StatusAppearance(label: "Waiting on you", glyph: .symbol("pause"), color: XumColor.warning)
     static let error = StatusAppearance(label: "Error", glyph: .symbol("exclamationmark.triangle"), color: XumColor.destructive)
-    static let done = StatusAppearance(label: "Done", glyph: .symbol("checkmark"), color: XumColor.success)
     static let idle = StatusAppearance(label: "Idle", glyph: .symbol("circle"), color: XumColor.contentSecondary)
-    static let chat = StatusAppearance(label: "Idle", glyph: .symbol("bubble.left"), color: XumColor.contentSecondary)
-}
-
-extension StatusAppearance {
-    init(streaming: Bool, attention: Attention?, todosDone: Bool, scratch: Bool) {
-        if streaming {
-            self = .working
-        } else if let attention {
-            self = attention.isWaiting ? .waiting : .error
-        } else if todosDone {
-            self = .done
-        } else {
-            self = scratch ? .chat : .idle
-        }
-    }
 }
 
 /// The leading glyph of a row. Its accessibility label is the status label.

@@ -90,7 +90,7 @@ enum WorkspaceAction: Hashable {
 }
 
 /// Dialogs the actions open, presented once at the root so every screen shares them.
-enum WorkspaceDialog: Identifiable {
+enum WorkspaceDialog {
     case rename(Workspace)
     /// WorkspaceHeartbeatModal: a sheet, not an alert.
     case heartbeat(Workspace)
@@ -112,19 +112,6 @@ enum WorkspaceDialog: Identifiable {
     }
     case unknownProcesses(Workspace, ProcessRecovery, [WorkspaceActions.ProcessRecord])
     case notice(title: String, message: String)
-
-    var id: String {
-        switch self {
-        case .rename(let w): "rename-\(w.id)"
-        case .heartbeat(let w): "heartbeat-\(w.id)"
-        case .mcp(let w): "mcp-\(w.id)"
-        case .archive(let w, _, _, _): "archive-\(w.id)"
-        case .delete(let w): "delete-\(w.id)"
-        case .forceDelete(let w, _): "force-\(w.id)"
-        case .unknownProcesses(let w, let recovery, _): "unknown-\(w.id)-\(recovery.action)"
-        case .notice(let t, let m): "notice-\(t)-\(m)"
-        }
-    }
 }
 
 extension AppModel {

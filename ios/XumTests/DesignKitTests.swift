@@ -46,12 +46,12 @@ struct DesignKitTests {
     /// The row glyph's state precedence: a running turn wins over a pending question, which wins
     /// over finished todos.
     @Test func statusPrecedence() {
-        #expect(StatusAppearance(streaming: true, attention: .question("q"), todosDone: true, scratch: false) == .working)
-        #expect(StatusAppearance(streaming: false, attention: .question("q"), todosDone: true, scratch: false) == .waiting)
-        #expect(StatusAppearance(streaming: false, attention: .error("e"), todosDone: true, scratch: false) == .error)
-        #expect(StatusAppearance(streaming: false, attention: nil, todosDone: true, scratch: true) == .done)
-        #expect(StatusAppearance(streaming: false, attention: nil, todosDone: false, scratch: true) == .chat)
-        #expect(StatusAppearance(streaming: false, attention: nil, todosDone: false, scratch: false) == .idle)
+        #expect(StatusAppearance.listMark(streaming: true, attention: .question("q"), done: true, scratch: false) == .running)
+        #expect(StatusAppearance.listMark(streaming: false, attention: .question("q"), done: true, scratch: false).label == "Waiting on you")
+        #expect(StatusAppearance.listMark(streaming: false, attention: .error("e"), done: true, scratch: false) == .error)
+        #expect(StatusAppearance.listMark(streaming: false, attention: nil, done: true, scratch: true).label == "Done")
+        #expect(StatusAppearance.listMark(streaming: false, attention: nil, done: false, scratch: true).label == "Chat")
+        #expect(StatusAppearance.listMark(streaming: false, attention: nil, done: false, scratch: false) == .idle)
     }
 
     /// The row mark follows the web's precedence: real work, then what needs you, then an armed

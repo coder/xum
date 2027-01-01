@@ -248,8 +248,8 @@ struct DeviceFlowTests {
         (200, "nope", nil),
     ] as [(Int, String, Bool?)])
     func options(status: Int, body: String, enabled: Bool?) async {
-        let client = loginClient(host: "opt-\(status)-\(abs(body.hashValue)).test") { _, _ in .init(status: status, json: body) }
-        #expect(await client.githubEnabled() == enabled)
+        let net = fakeNet { $0.url?.path() == "/auth/server-login/options" ? (status, body) : nil }
+        #expect(await ServerProbe.offersGitHub(at: URL(string: "https://opt.test/")!, transport: net) == enabled)
     }
 }
 
