@@ -165,6 +165,7 @@ describeIntegration("xum run with the docker runtime", () => {
     try {
       const result = await runCli(
         [
+          "--standalone",
           "--dir",
           repo,
           "--runtime",

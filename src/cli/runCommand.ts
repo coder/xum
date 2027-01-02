@@ -3,13 +3,17 @@ import { Command, Option } from "commander";
 import { resolveXumEnvironmentEntry } from "@/common/compat/xumEnv";
 import { ServiceTierSchema, type ServiceTier } from "@/common/config/schemas/providersConfig";
 import type { ExperimentId } from "@/common/constants/experiments";
-import type { CliRunInput } from "@/common/orpc/schemas/workspaceCli";
+import type { CliRunCall } from "@/common/orpc/schemas/workspaceCli";
 import { DEFAULT_THINKING_LEVEL, THINKING_DISPLAY_LABELS } from "@/common/types/thinking";
 import { AGENT_SPEEDS, type AgentSpeed } from "@/common/utils/ai/modelEffortSlug";
 import { defaultModel } from "@/common/utils/ai/models";
 import { getParseOptions } from "./argv";
 import { collectHeadlessExperiments } from "./headlessExperiments";
-import { assertWorkspaceCliAllowed, connectWorkspaceCli } from "./workspaceClient";
+import {
+  assertWorkspaceCliAllowed,
+  connectWorkspaceCli,
+  type WorkspaceConnection,
+} from "./workspaceClient";
 import { connected, submit } from "./workspaceCommands";
 
 // Display labels for CLI help (OFF, LOW, MED, HIGH, MAX).
@@ -61,11 +65,12 @@ function parseRunOptions(argv: string[]) {
 
   program
     .name("xum run")
-    .description("Run an agent in a new workspace. Without a server or parent, run privately.")
+    .description("Start an agent in a new workspace and print the workspace ID.")
     .argument("[message...]", "instruction for the agent (can also be piped via stdin)")
-    .option("--standalone", "force a private run, ignoring any inherited workspace")
+    .option("--standalone", "run privately without a server, and wait for the result")
     .option("--parent-id <id>", "use this workspace as the source for the new workspace")
-    .option("--detach", "return the workspace ID without waiting (requires a server)")
+    .option("--wait", "wait for the answer and print it instead of the workspace ID")
+    .option("--detach", "return once the server accepts the work (the default)")
     .option("--agent <id>", "agent to use in the new workspace")
     .option("--isolation <type>", "checkout isolation: fork or none")
     .option("--title <text>", "workspace title")
@@ -126,13 +131,16 @@ function parseRunOptions(argv: string[]) {
     .addHelpText(
       "after",
       `
-A connected run uses workspace defaults. Headless options such as --budget,
---goal, --output-schema and --mcp require --standalone with a running server.
+A run needs a Xum server, which keeps working after this command returns. Use
+xum wait <id> to get the answer later, or --wait to get it from this command.
+Without a server, use --standalone. Headless options such as --budget, --goal,
+--output-schema and --mcp also require it. Other runs use workspace defaults.
 
 Examples:
-  $ xum run --detach "Fix the failing tests"
-  $ xum run --parent-id P --agent exec "Review this"
   $ xum run "Fix the failing tests"
+  $ id=$(xum run "Fix the failing tests"); xum wait "$id" > answer.txt
+  $ xum run --wait --json "Which test failed?" | jq -r .answer
+  $ xum run --parent-id P --agent exec "Review this"
   $ xum run --dir /path/to/project "Add authentication"
   $ xum run --model claude-opus-5-5-xhigh-fast "Find the race condition"
   $ xum run --standalone --runtime "ssh user@host" "Deploy changes"
@@ -158,6 +166,7 @@ In standalone mode a goal the agent creates with set_goal is adopted and driven 
 export interface RunOptions {
   standalone?: boolean;
   parentId?: string;
+  wait?: boolean;
   detach?: boolean;
   agent?: string;
   isolation?: string;
@@ -199,6 +208,7 @@ const CONNECTED_OPTIONS = new Set([
   "agent",
   "isolation",
   "title",
+  "wait",
   "detach",
   "json",
   "quiet",
@@ -236,6 +246,7 @@ function assertConnectedOptions(program: Command, opts: RunOptions): void {
       throw new Error(`${option.long ?? key} requires --standalone.`);
     }
   }
+  if (opts.wait && opts.detach) throw new Error("Specify either --wait or --detach.");
   if (opts.agent != null && program.getOptionValueSource("mode") === "cli")
     throw new Error("Specify either --mode or --agent.");
   if (!["exec", "plan"].includes(opts.mode)) throw new Error("--mode must be plan or exec.");
@@ -244,7 +255,7 @@ function assertConnectedOptions(program: Command, opts: RunOptions): void {
 function connectedPlacement(
   runtime: string | undefined,
   isolation: string | undefined
-): Pick<CliRunInput, "runtime" | "isolation"> {
+): Pick<CliRunCall, "runtime" | "isolation"> {
   if (runtime != null && runtime !== "local" && runtime !== "worktree")
     throw new Error(
       "Connected runs require a local or worktree runtime. Use --standalone for other runtimes."
@@ -257,13 +268,13 @@ function connectedPlacement(
 function connectedRunOptions(
   program: Command,
   opts: RunOptions,
-  inheritedParentId: string | undefined
-): Omit<CliRunInput, "requestId" | "message"> {
+  connection: WorkspaceConnection
+): Omit<CliRunCall, "requestId" | "message"> {
   assertConnectedOptions(program, opts);
   const explicit = <K extends keyof RunOptions>(key: K) =>
     program.getOptionValueSource(key) === "cli" ? opts[key] : undefined;
   const placement = connectedPlacement(explicit("runtime"), opts.isolation);
-  const parentId = opts.parentId ?? inheritedParentId;
+  const parentId = opts.parentId ?? connection.parentId;
   if (parentId != null && !parentId.trim())
     throw new Error("A workspace parent ID must be nonempty.");
   return {
@@ -275,7 +286,11 @@ function connectedRunOptions(
     speed: explicit("speed"),
     agentId: opts.agent ?? opts.mode,
     title: opts.title,
-    detach: opts.detach,
+    detach: !opts.wait,
+    // Only an agent's bash call has a trace. A person in a workspace terminal did not ask for
+    // that workspace's agent to start a turn when the run ends.
+    // Left out otherwise: an older server rejects a key it does not know.
+    ...(!opts.wait && connection.traceId != null ? { notify: true } : {}),
   };
 }
 
@@ -284,18 +299,24 @@ export async function main(argv = process.argv): Promise<number> {
   const opts = program.opts<RunOptions>();
   const messageArg = program.args.join(" ");
   assertWorkspaceCliAllowed(process.env);
-  const connection = opts.standalone ? null : await connectWorkspaceCli();
-  if (!connection) {
+  if (opts.standalone) {
     assertStandaloneOptions(opts);
     clearWorkspaceBinding(process.env);
     // eslint-disable-next-line no-restricted-syntax -- connected runs must not load providers or private services
     const { runStandalone } = await import("./run");
     return runStandalone(opts, messageArg);
   }
-  const options = connectedRunOptions(program, opts, connection.parentId);
+  const connection = await connectWorkspaceCli();
+  // No private fallback: the same command would print an ID on one machine and an answer on another.
+  if (!connection) {
+    throw new Error(
+      "No running Xum server for this root. Start Xum, or add --standalone to run privately and wait for the result."
+    );
+  }
+  const options = connectedRunOptions(program, opts, connection);
   const message = messageArg.trim() || (await gatherMessageFromStdin()).trim();
   if (!message) throw new Error("No message provided. Pass as argument or pipe via stdin.");
   return connected((signal) =>
-    submit(connection, { ...options, message }, !opts.detach, opts, signal)
+    submit(connection, { ...options, message }, Boolean(opts.wait), opts, signal)
   );
 }

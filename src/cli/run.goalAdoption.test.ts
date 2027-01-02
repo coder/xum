@@ -180,7 +180,7 @@ async function runScenario(scenario: Scenario): Promise<RunResult> {
         ? ["--goal", "Finish the scripted fixture goal", "--goal-turns", "3"]
         : [];
     const run =
-      await Bun.$`${BUN_EXECUTABLE} ${INDEX_ENTRY} run --dir ${repo} --model ${`${MOCK_PROVIDER}:${MOCK_MODEL}`} --mode ${scenario === "plan" ? "plan" : "exec"} --json ${goalArgs} ${`Scenario ${scenario}`}`
+      await Bun.$`${BUN_EXECUTABLE} ${INDEX_ENTRY} run --standalone --dir ${repo} --model ${`${MOCK_PROVIDER}:${MOCK_MODEL}`} --mode ${scenario === "plan" ? "plan" : "exec"} --json ${goalArgs} ${`Scenario ${scenario}`}`
         .env({
           ...process.env,
           // The fixture is the only model: no provider key reaches the CLI.

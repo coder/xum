@@ -149,7 +149,7 @@ async function connectFromLock(
   const data = await lock.read();
   if (data) return { client: await connect(data.baseUrl, data.token), parentId };
   // The lock reader treats stale, malformed and missing files alike. Only the last
-  // allows a private run, and never when an inherited parent was requested.
+  // means that this root has no server, and never when an inherited parent was requested.
   try {
     await lstat(lock.getLockPath());
   } catch (error) {

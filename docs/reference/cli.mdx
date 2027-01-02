@@ -10,7 +10,7 @@ description: Run one-off agent tasks and durable workflows from the command line
   Code](https://docs.anthropic.com/en/docs/agents-and-tools/claude-code/overview) or similar TUIs.
 </Note>
 
-Use the same CLI from a terminal or a local Xum agent. `xum run` connects to the server for the selected Xum root and waits for the new workspace's answer. Use `--standalone` for a private, one-off run, especially in automation.
+Use the same CLI from a terminal or a local Xum agent. `xum run` starts a workspace on the server for the selected Xum root and prints its ID. `xum wait` prints its answer. Use `--standalone` for a private, one-off run, especially in automation.
 
 <Card title="GitHub Actions Guide" icon="github" href="/guides/github-actions">
   Learn how to use `xum run` in CI/CD pipelines
@@ -27,22 +27,25 @@ The CLI is available via npm and can be run directly with `npx`:
 
 ```bash
 # Run without installing
-npx @coder/xum run "Fix the failing tests"
+npx @coder/xum run --standalone "Fix the failing tests"
 
 # Or install globally
 npm install -g @coder/xum
-xum run "Fix the failing tests"
+xum run --standalone "Fix the failing tests"
 ```
 
 Using `npx @coder/xum` is especially convenient for CI/CD pipelines where you don't want to manage a global installation.
 
 ## `xum run`
 
-Connected `run` always starts an ordinary workspace with its own chat. In an agent shell or workspace terminal, it uses the current workspace as its source. `--parent-id` selects a different source, not a different sender. Use `--dir` (`-d`) to choose a trusted project instead. By default a worktree run branches from the source checkout. Use `--isolation none` to share that checkout. Local runs use the project directory unless you pass `--isolation fork` to create a worktree.
+`xum run` hands the work to the running Xum server, prints the workspace ID and returns. The work continues after the command ends, like a container that you start with `docker run -d`. Without a server the command fails: start Xum, or add `--standalone` to run privately and wait for the result.
+
+A connected `run` always starts an ordinary workspace with its own chat. In an agent shell or workspace terminal, it uses the current workspace as its source. `--parent-id` selects a different source, not a different sender. Use `--dir` (`-d`) to choose a trusted project instead. By default a worktree run branches from the source checkout. Use `--isolation none` to share that checkout. Local runs use the project directory unless you pass `--isolation fork` to create a worktree.
 
 ```bash
-xum run "Fix the failing tests"
-id=$(xum run --detach --agent exec --title Tests "Investigate the failures")
+id=$(xum run --agent exec --title Tests "Investigate the failures")
+xum wait "$id" > answer.txt    # Wait for the answer, or print it at once if the run ended
+xum run --wait --json "Which test failed?" | jq -r .answer
 xum ls                         # Unarchived workspaces
 xum ls --archived              # Archived workspaces only
 xum ls --all                   # All workspaces, including archived ones
@@ -56,9 +59,15 @@ xum unarchive "$id"            # Restore it with the same ID
 xum rm --yes "$id"             # Remove the workspace; does not force dirty file deletion
 ```
 
-Connected `run` and `send` print a request ID on stderr before submitting. `--json` returns one receipt. Pressing Ctrl-C disconnects the reader without stopping the work. Use `xum logs --request <request-id>` to check the outcome or add `-f` to wait. If the outcome is unknown, inspect the chat before deciding whether to submit new work.
+Connected `run` and `send` print a request ID on stderr before submitting. `--json` returns one receipt. Pressing Ctrl-C disconnects the reader without stopping the work. Use `xum logs --request <request-id>` to check the outcome or `xum wait --request <request-id>` to wait for it. If the outcome is unknown, inspect the chat before deciding whether to submit new work.
 
-`run` waits by default. `send` returns on acceptance unless you add `--wait`. Waiting only affects the caller: no automatic report or wake goes to the source workspace. Each request gets its own answer, including follow-ups to an idle chat. CLI turns and flat-mode agent tasks share **Max Parallel Agents**. When they reach that limit, new CLI turns wait for a slot. A foreground command waiting for an answer lends its slot. The flat-mode task nesting limit does not apply to `run`.
+`run` and `send` return on acceptance unless you add `--wait`. With `--wait`, `run` prints the answer on stdout instead of the workspace ID, and exits with 1 if the run does not complete. Without it, stdout has only the ID, and the `--json` receipt has no `answer` yet: its `state` is `queued` or `running`. `--detach` is still accepted and names the default.
+
+`xum wait <workspace>` prints the answer of the run that created the workspace, with the same output and exit codes as `run --wait`. It works before and after the run ends, and as often as you like. For the answer to a later `send`, use `xum wait --request <request-id>`. If a `send` interrupts the run, the run ends as `superseded`, and the answer belongs to that `send`.
+
+When an agent starts a run without `--wait`, Xum wakes that agent once when the run ends, also if the run fails or is stopped, and after a server restart. If Xum retries a failed run, the wake waits until the workspace is idle. The wake names the workspace and not its answer, which the agent reads with `xum wait`. An agent that already waits for the run is not woken as well. A `send`, a run from a person's terminal and `xum logs` never wake a workspace. A sub-agent must use `--wait`: its report would not wait for a detached run.
+
+Each request gets its own answer, including follow-ups to an idle chat. CLI turns and flat-mode agent tasks share **Max Parallel Agents**. When they reach that limit, new CLI turns wait for a slot. A foreground command waiting for an answer lends its slot. The flat-mode task nesting limit does not apply to `run`.
 
 Agents with workspace CLI access in unsandboxed Local and Worktree shells can list, read and message workspaces across this instance. They do not need a shared tag, related workspace or flat-tool messaging consent. When an agent uses `run`, the new workspace receives the brief as its assignment and works on it under its own instructions and permissions. An agent's `send` is a message, not a new assignment. It wakes an idle chat or reaches a busy chat at the next step unless the chat holds messages until turn end. Both carry the authenticated sender's ID. Neither grants user approval, changes trust or gives access to server administration.
 
@@ -72,7 +81,7 @@ The sidebar groups `xum run` workspaces under their source, even after they fini
 
 ### Background jobs in bash-only mode
 
-Inside a bash-only agent turn, use the job commands for this workspace's processes, durable watchers and workflow runs. Use `xum ls`, `xum logs` and `xum stop` for workspaces instead. A detached workspace is not a job.
+Inside a bash-only agent turn, use the job commands for this workspace's processes, durable watchers and workflow runs. Use `xum ls`, `xum logs`, `xum wait` and `xum stop` for workspaces instead. A detached workspace is not a job.
 
 ```bash
 xum tool job_list
@@ -84,7 +93,7 @@ Use the `jobId` from `job_list`. For a durable watcher, read the current run's `
 
 ### Standalone runs
 
-If no server is configured or discoverable and no parent is required, a plain run can run privately. A broken connection or rejected authorization is an error, not a reason to start over. Use `--standalone` explicitly for goals, budgets, structured output, NDJSON, private MCP settings and nonlocal runtimes. It cannot be combined with `--detach` or `--parent-id`.
+`--standalone` runs without a server, waits for the result and prints it. Xum never chooses it for you: a missing server, a broken connection or a rejected authorization is an error. Use it for goals, budgets, structured output, NDJSON, private MCP settings and nonlocal runtimes. It cannot be combined with `--detach` or `--parent-id`. An agent inside a standalone run must add `--wait` to its own `xum run` commands, because the private server ends with the run.
 
 ```bash
 xum run --standalone --runtime "ssh user@myserver" "Deploy changes"
@@ -361,7 +370,7 @@ These environment variables help diagnose issues with LLM requests and responses
 Example usage:
 
 ```bash
-XUM_DEBUG_LLM_REQUEST=1 xum run "Hello world"
+XUM_DEBUG_LLM_REQUEST=1 xum run --standalone "Hello world"
 ```
 
 The output includes:

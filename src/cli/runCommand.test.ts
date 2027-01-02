@@ -3,7 +3,7 @@ import { expect, spyOn, test } from "bun:test";
 import { rejects } from "node:assert/strict";
 import { resolve } from "node:path";
 import { Readable } from "node:stream";
-import { CliRunSchema, type CliRunInput } from "@/common/orpc/schemas/workspaceCli";
+import { CliRunCallSchema, type CliRunCall } from "@/common/orpc/schemas/workspaceCli";
 import { gatherMessageFromStdin, main } from "./runCommand";
 import * as workspaceClient from "./workspaceClient";
 
@@ -11,12 +11,12 @@ function run(...args: string[]) {
   return main(["bun", "xum", ...args]);
 }
 
-function serve(parentId?: string) {
-  const runs: CliRunInput[] = [];
+function serve(parentId?: string, traceId?: string) {
+  const runs: CliRunCall[] = [];
   const client = createORPCClient<workspaceClient.WorkspaceConnection["client"]>({
     call(path, input) {
       expect(path).toEqual(["run"]);
-      const request = CliRunSchema.parse(input);
+      const request = CliRunCallSchema.parse(input);
       runs.push(request);
       return Promise.resolve({
         requestId: request.requestId,
@@ -29,6 +29,7 @@ function serve(parentId?: string) {
   const connect = spyOn(workspaceClient, "connectWorkspaceCli").mockResolvedValue({
     client,
     parentId,
+    traceId,
   });
   const stdout = spyOn(console, "log").mockImplementation(() => undefined);
   const stderr = spyOn(console, "error").mockImplementation(() => undefined);
@@ -84,7 +85,6 @@ test("standalone rejects options that need workspace creation", async () => {
 test("connected runs inherit the parent and leave workspace defaults unset", async () => {
   using server = serve("parent");
   expect(await run("  do", "this  ")).toBe(0);
-  expect(server.stdout).toHaveBeenCalledWith("done");
   const [request] = server.runs;
   expect(request).toMatchObject({ parentId: "parent", agentId: "exec", message: "do this" });
   expect(request.dir).toBeUndefined();
@@ -94,7 +94,41 @@ test("connected runs inherit the parent and leave workspace defaults unset", asy
   expect(request.speed).toBeUndefined();
 });
 
-test("explicit overrides reach the selected child and detach prints its ID", async () => {
+test("a run prints the workspace ID unless the caller waits for the answer", async () => {
+  using server = serve();
+  expect(await run("check")).toBe(0);
+  expect(await run("--detach", "check")).toBe(0);
+  expect(await run("--wait", "check")).toBe(0);
+  expect(server.stdout.mock.calls).toEqual([["child"], ["child"], ["done"]]);
+  expect(server.runs.map((request) => request.detach)).toEqual([true, true, false]);
+  await rejects(run("--wait", "--detach", "check"), /--wait or --detach/);
+  expect(server.runs).toHaveLength(3);
+});
+
+test("only an agent that does not wait asks for a wake", async () => {
+  {
+    using person = serve("parent");
+    await run("check");
+    expect(person.runs[0]).not.toHaveProperty("notify");
+  }
+  using agent = serve("parent", "trace");
+  await run("check");
+  await run("--wait", "check");
+  expect(agent.runs[0].notify).toBe(true);
+  // An older server rejects the key itself, so a run that needs no wake must not send it.
+  expect(agent.runs[1]).not.toHaveProperty("notify");
+});
+
+test("a missing server is an error that names --standalone, never a private run", async () => {
+  const connect = spyOn(workspaceClient, "connectWorkspaceCli").mockResolvedValue(null);
+  try {
+    await rejects(run("check"), /--standalone/);
+  } finally {
+    connect.mockRestore();
+  }
+});
+
+test("explicit overrides reach the selected child", async () => {
   using server = serve("inherited");
   expect(
     await run(
@@ -114,7 +148,6 @@ test("explicit overrides reach the selected child and detach prints its ID", asy
       "fast",
       "--dir",
       "src",
-      "--detach",
       "check"
     )
   ).toBe(0);

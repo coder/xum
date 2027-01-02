@@ -10,5 +10,5 @@ When the user invokes `/spawn`, complete the entire task in one other workspace 
 
 Wait for the answer by default, then integrate and report the result.
 
-- Bash-only: use `xum run --agent exec --title <role> <brief>`. If the user asks for detached work, add `--detach`, report the workspace ID, and end the turn. There is no automatic report. If the user asks to be notified, run the waiting command in a background bash instead so its exit wakes you.
+- Bash-only: use `xum run --wait --agent exec --title <role> <brief>`. If the user asks for detached work or to be notified later, leave out `--wait`, report the workspace ID, and end the turn. Xum wakes you when the run ends; read its answer with `xum wait <id>` and integrate it then.
 - Flat tools: use `task`. If the user explicitly asks to start the work in the background or be notified later, use `run_in_background: true`, report the task ID, and end the turn; Xum will wake the workspace when the sub-agent reaches a terminal state so you can integrate the result then. Do not background `/spawn` when the current answer depends on the result.

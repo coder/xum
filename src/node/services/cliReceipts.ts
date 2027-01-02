@@ -1,7 +1,7 @@
 import { ORPCError } from "@orpc/server";
 import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { z } from "zod";
 import {
   CliOriginSchema,
@@ -30,6 +30,8 @@ export type CliServices = Pick<
 >;
 export interface CliCallbacks {
   assertActive?: () => void;
+  /** The run's workspace exists. From here on, a receipt names it, whatever happens to the send. */
+  created(workspaceId: string): Promise<void>;
   started(workspaceId: string): Promise<void>;
   dispatched?(workspaceId: string, messageId: string): Promise<void>;
   finish(outcome: CliOutcome): Promise<void>;
@@ -55,7 +57,7 @@ interface Accepted {
   state: "queued" | "running";
 }
 type Dispatch = (callbacks: CliCallbacks) => Promise<Accepted>;
-const isTerminal = (receipt: CliReceipt): receipt is CliOutcome =>
+export const isCliOutcome = (receipt: CliReceipt): receipt is CliOutcome =>
   receipt.state !== "queued" && receipt.state !== "running";
 
 function unknownRequest() {
@@ -77,7 +79,7 @@ function advancesReceipt(
   messageId?: string
 ): boolean {
   if (!previous) return true;
-  if (isTerminal(previous)) return false;
+  if (isCliOutcome(previous)) return false;
   if (previous.state === "running" && next.state === "queued") return false;
   // Dispatch adds the engine message ID to an already running receipt.
   return previous.state !== next.state || messageId != null;
@@ -94,12 +96,30 @@ export class CliReceipts {
 
   constructor(
     root: string,
-    private readonly recover?: (row: CliRequestRecord) => Promise<CliReceipt | undefined>
+    private readonly recover?: (row: CliRequestRecord) => Promise<CliReceipt | undefined>,
+    /** A run ended, and its outcome is stored. */
+    private readonly onRunEnded?: (origin: CliOrigin) => void
   ) {
     this.dir = join(root, "cli-requests");
   }
   private path(id: string) {
     return join(this.dir, `${CliStatusSchema.shape.requestId.parse(id)}.json`);
+  }
+  // A workspace can answer many requests. This names the one that created it, which is what
+  // `xum wait <workspace>` means, and it outlives the workspace as the answer does.
+  private runPath(workspaceId: string) {
+    return join(this.dir, "runs", encodeURIComponent(workspaceId));
+  }
+  async runRequest(workspaceId: string): Promise<{ requestId: string }> {
+    try {
+      return { requestId: await readFile(this.runPath(workspaceId), "utf8") };
+    } catch (error) {
+      if (!isErrnoWithCode(error, "ENOENT")) throw error;
+      throw new ORPCError("NOT_FOUND", {
+        message:
+          "No xum run is recorded for this workspace. Use --request <id>, or read its chat with xum logs.",
+      });
+    }
   }
   private async read(id: string): Promise<CliRequestRecord | undefined> {
     try {
@@ -144,6 +164,7 @@ export class CliReceipts {
       assertActive?.();
       const callbacks: CliCallbacks = {
         assertActive,
+        created: (workspaceId) => this.transition({ requestId: id, workspaceId, state: "queued" }),
         started: (workspaceId) => this.started(id, workspaceId),
         dispatched: (workspaceId, messageId) =>
           this.transition({ requestId: id, workspaceId, state: "running" }, messageId),
@@ -174,19 +195,32 @@ export class CliReceipts {
       if (target != null && next.workspaceId !== target)
         throw new Error("CLI request target changed");
       if (!advancesReceipt(row.receipt, next, messageId)) return;
+      if (!row.receipt) await this.recordRun(row, next);
       await this.persist(id, {
         ...row,
         receipt: next,
         messageId: messageId ?? row.messageId,
-        pending: isTerminal(next) ? undefined : row.pending,
+        pending: isCliOutcome(next) ? undefined : row.pending,
       });
+      if (isCliOutcome(next)) this.announceRunEnd(row);
     });
+  }
+
+  private async recordRun({ pending }: CliRequestRecord, { workspaceId, requestId }: CliReceipt) {
+    if (pending?.kind !== "run") return;
+    const file = this.runPath(workspaceId);
+    await ensurePrivateDir(dirname(file));
+    await writeFileAtomic(file, requestId, { mode: 0o600 });
+  }
+
+  private announceRunEnd({ pending, origin }: CliRequestRecord) {
+    if (pending?.kind === "run") this.onRunEnded?.(origin);
   }
 
   async status(id: string): Promise<CliReceipt> {
     const row = await this.read(id);
     if (!row) throw new ORPCError("NOT_FOUND", { message: "CLI request not found" });
-    if (row.receipt && isTerminal(row.receipt)) return row.receipt;
+    if (row.receipt && isCliOutcome(row.receipt)) return row.receipt;
     if (row.owner !== this.owner) return this.recoverStatus(row);
     if (row.receipt) return row.receipt;
     throw unknownRequest();
@@ -195,7 +229,7 @@ export class CliReceipts {
   private async recoverStatus(row: CliRequestRecord): Promise<CliReceipt> {
     const result = await this.recover?.(row);
     if (result) {
-      if (isTerminal(result)) await this.finish(result);
+      if (isCliOutcome(result)) await this.finish(result);
       return result;
     }
     if (row.receipt)
@@ -223,7 +257,7 @@ export class CliReceipts {
         const current = await this.status(id);
         if (signal.aborted) return;
         if (previous !== current.state) yield current;
-        if (isTerminal(current)) return;
+        if (isCliOutcome(current)) return;
         previous = current.state;
         await changed.promise;
         changed = Promise.withResolvers<void>();

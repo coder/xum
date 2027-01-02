@@ -80,12 +80,12 @@ async function runCliWithClosedStdin(args: string[], timeoutMs = 5000): Promise<
 }
 
 /**
- * Run run.ts directly with stdin closed to avoid hanging.
+ * Run run.ts privately, directly and with stdin closed to avoid hanging.
  * Passes empty stdin to simulate non-TTY invocation without input.
  */
 async function runRunDirect(args: string[], timeoutMs = 5000): Promise<ExecResult> {
   return new Promise((resolve) => {
-    const proc = spawn("bun", [RUN_PATH, ...args], {
+    const proc = spawn("bun", [RUN_PATH, "--standalone", ...args], {
       timeout: timeoutMs,
       env: { ...process.env, NO_COLOR: "1" },
       stdio: ["pipe", "pipe", "pipe"], // stdin, stdout, stderr

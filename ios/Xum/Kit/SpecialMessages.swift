@@ -560,6 +560,7 @@ enum MachinePrompts {
     /// getBackgroundWorkWakeSummary, in its order.
     static let backgroundWakes: [(opening: String, summary: String)] = [
         ("Background workspace turn(s) have reached a terminal state:", "Background workspace turn finished"),
+        ("Background workspace run(s) have ended:", "Background workspace run finished"),
         ("You have active background ", "Waiting for background work"),
         ("Background sub-agent task(s) have completed.", "Background sub-agents finished"),
         ("Background sub-agent task(s) failed terminally and will not produce reports.", failedBackgroundWake),

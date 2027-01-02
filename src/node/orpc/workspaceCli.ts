@@ -3,21 +3,21 @@ import { z } from "zod";
 import {
   CliLogEntrySchema,
   CliReceiptSchema,
-  CliRunSchema,
+  CliRunCallSchema,
   CliSendSchema,
   CliStatusSchema,
   CliTargetSchema,
   CliWorkspaceSchema,
   type CliOrigin,
   type CliReceipt,
-  type CliRunInput,
+  type CliRunCall,
 } from "@/common/orpc/schemas/workspaceCli";
 import type { OnChatEvent } from "@/common/orpc/types";
 import { getAuthenticAgentPeerPayload } from "@/common/utils/agentMessageEnvelope";
 import { isWorkspaceActivityBusy } from "@/common/utils/workspaceActivity";
 import { isWorkspaceArchived } from "@/common/utils/archive";
 import { findWorkspaceEntry } from "@/node/services/taskUtils";
-import type { CliReceipts, CliServices } from "@/node/services/cliReceipts";
+import { isCliOutcome, type CliReceipts, type CliServices } from "@/node/services/cliReceipts";
 import { sendCliMessage } from "@/node/services/cliSend";
 import { createCliWorkspace } from "@/node/services/cliRun";
 import type { XumToolBridgeService } from "@/node/services/xumToolBridge/xumToolBridgeService";
@@ -69,11 +69,28 @@ async function requireLifecycleAccess(context: WorkspaceCliContext, workspaceId:
   }
 }
 
-async function submitRun(context: WorkspaceCliContext, input: CliRunInput) {
+function requireDetachable({ origin, persistent, services }: WorkspaceCliContext, notify: boolean) {
+  if (!persistent)
+    throw new ORPCError("BAD_REQUEST", {
+      message: "This Xum process is private and can end before the run does. Add --wait.",
+    });
+  if (!notify || origin.kind !== "workspace") return;
+  // A sub-agent's report waits for its own processes, and for no run that it left behind: its
+  // parent would get an interim report as the final one.
+  const config = services.config.loadConfigOrDefault();
+  if (findWorkspaceEntry(config, origin.workspaceId)?.workspace.parentWorkspaceId != null)
+    throw new ORPCError("BAD_REQUEST", {
+      message: "You are a sub-agent, and your report does not wait for a detached run. Add --wait.",
+    });
+}
+
+async function submitRun(context: WorkspaceCliContext, { notify, ...input }: CliRunCall) {
   const { services, origin, receipts, assertActive } = context;
-  if (input.detach && !context.persistent)
-    throw new ORPCError("BAD_REQUEST", { message: "Detached work requires a persistent server" });
-  return receipts.submit(
+  if (input.detach) requireDetachable(context, notify === true);
+  const wake = notify
+    ? services.taskService.cliRunWakes.forRun(input.requestId, origin)
+    : undefined;
+  const receipt = await receipts.submit(
     { kind: "run", input },
     origin,
     async (callbacks) => {
@@ -84,6 +101,10 @@ async function submitRun(context: WorkspaceCliContext, input: CliRunInput) {
         assertActive
       );
       try {
+        // Before the work starts, so no crash can lose the wake. The receipt comes first, because
+        // a drain reads it for every wake it finds.
+        await callbacks.created(workspaceId);
+        await wake?.expect();
         const state = await sendCliMessage(
           services,
           {
@@ -97,6 +118,7 @@ async function submitRun(context: WorkspaceCliContext, input: CliRunInput) {
         );
         return { workspaceId, state };
       } catch (error) {
+        await wake?.cancel();
         await callbacks.finish({
           workspaceId,
           requestId: input.requestId,
@@ -108,6 +130,9 @@ async function submitRun(context: WorkspaceCliContext, input: CliRunInput) {
     },
     assertActive
   );
+  // The command prints this failure and exits with 1. A wake would only repeat it.
+  if ("error" in receipt) await wake?.cancel();
+  return receipt;
 }
 
 // Only a live foreground bash can lend its model slot. The trace is not a part of the
@@ -145,6 +170,12 @@ async function* follow(
     ...(signal ? [signal] : []),
   ]);
   let waiting = false;
+  const { origin, services } = context;
+  // Only the caller's own wait has a trace: an observer must not take the source's wake.
+  using wakeHold =
+    origin.kind === "workspace" && input.traceId
+      ? services.taskService.cliRunWakes.hold(origin.workspaceId, input.requestId)
+      : undefined;
   try {
     for await (const receipt of context.receipts.follow(input.requestId, lifetime)) {
       context.assertActive();
@@ -152,11 +183,13 @@ async function* follow(
       // A real foreground bash waiting for another workspace otherwise deadlocks at parallelism 1.
       if (
         !waiting &&
-        (receipt.state === "queued" || receipt.state === "running") &&
+        !isCliOutcome(receipt) &&
         lendForegroundSlot(context, input.traceId, lifetime)
       ) {
         waiting = true;
       }
+      // Before the yield: a client that has its answer can close the stream without another read.
+      if (isCliOutcome(receipt)) await wakeHold?.delivered();
       yield receipt;
     }
   } finally {
@@ -283,7 +316,7 @@ export const workspaceCliRouter = cli.use(inFlightProcedureMiddleware).router({
       });
     }),
   run: cli
-    .input(CliRunSchema)
+    .input(CliRunCallSchema)
     .output(CliReceiptSchema)
     .handler(({ context, input }) => submitRun(context, input)),
   send: cli
@@ -307,6 +340,14 @@ export const workspaceCliRouter = cli.use(inFlightProcedureMiddleware).router({
     .output(CliReceiptSchema)
     .handler(async ({ context, input }) => {
       const result = await context.receipts.status(input.requestId);
+      context.assertActive();
+      return result;
+    }),
+  runRequest: cli
+    .input(CliTargetSchema)
+    .output(CliStatusSchema)
+    .handler(async ({ context, input }) => {
+      const result = await context.receipts.runRequest(input.workspaceId);
       context.assertActive();
       return result;
     }),

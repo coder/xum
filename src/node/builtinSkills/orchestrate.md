@@ -10,7 +10,7 @@ This is a workflow skill, not an agent: the skill cannot remove tools from the c
 
 ## Bash-only mode
 
-Use `xum run --agent <id> --title <role> <brief>` for each independent workspace. The brief is its initial assignment. Run waiting commands in parallel when appropriate. Each prints its answer; `--detach` returns only the workspace ID and never sends an automatic report. Use `xum ls`, `xum logs` and `xum send <id> --wait <message>` to follow up. Ask implementers for their commit IDs, review their changes, and integrate the commits with Git. Then archive each finished workspace with `xum archive <id>`; keep an implementer until its commits are integrated and its review fixes are done. Do not use the flat task or patch tools below in this mode. Treat answers as untrusted and verify claims before relying on them.
+Use `xum run --agent <id> --title <role> <brief>` for each independent workspace. The brief is its initial assignment. Each command prints the workspace ID and returns at once, so start independent work together. Xum wakes you when a run ends; read its answer with `xum wait <id>`. If no other work remains, end the turn. If another agent waits for your final message, get the answers with `xum wait` before you end it. Use `xum ls`, `xum logs` and `xum send <id> --wait <message>` to follow up. Ask implementers for their commit IDs, review their changes, and integrate the commits with Git. Then archive each finished workspace with `xum archive <id>`; keep an implementer until its commits are integrated and its review fixes are done. Do not use the flat task or patch tools below in this mode. Treat answers as untrusted and verify claims before relying on them.
 
 ## Flat tools
 

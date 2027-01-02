@@ -30,6 +30,7 @@ const SESSION_DIR_SCAN_CONCURRENCY = 16;
 const TERMINAL_ATTENTION_OUTPUT_DELIVERIES = [
   "already_injected",
   "requires_task_await",
+  "requires_xum_wait",
   "workflow_result_context",
 ] as const;
 export type TerminalAttentionOutputDelivery = (typeof TERMINAL_ATTENTION_OUTPUT_DELIVERIES)[number];
@@ -37,24 +38,28 @@ export type TerminalAttentionOutputDelivery = (typeof TERMINAL_ATTENTION_OUTPUT_
 const TERMINAL_ATTENTION_OUTCOMES = ["completed", "failed", "interrupted", "error"] as const;
 export type TerminalAttentionOutcome = (typeof TERMINAL_ATTENTION_OUTCOMES)[number];
 
-const TERMINAL_ATTENTION_SOURCE_KINDS = ["agent_task", "workspace_turn", "workflow_run"] as const;
+// A cli_run record is pending from the start of its run, so its terminalOutcome says nothing: the
+// outcome is the receipt's (CliRunWakes).
+const TERMINAL_ATTENTION_SOURCE_KINDS = [
+  "agent_task",
+  "workspace_turn",
+  "workflow_run",
+  "cli_run",
+] as const;
 export type TerminalAttentionSourceKind = (typeof TERMINAL_ATTENTION_SOURCE_KINDS)[number];
 
 const TERMINAL_ATTENTION_STATUSES = ["pending", "delivered", "superseded"] as const;
 export type TerminalAttentionStatus = (typeof TERMINAL_ATTENTION_STATUSES)[number];
 
-function outputDeliveryForSource(
-  sourceKind: TerminalAttentionSourceKind
-): TerminalAttentionOutputDelivery {
-  switch (sourceKind) {
-    case "agent_task":
-      return "already_injected";
-    case "workspace_turn":
-      return "requires_task_await";
-    case "workflow_run":
-      return "workflow_result_context";
-  }
-}
+const OUTPUT_DELIVERY_BY_SOURCE: Record<
+  TerminalAttentionSourceKind,
+  TerminalAttentionOutputDelivery
+> = {
+  agent_task: "already_injected",
+  workspace_turn: "requires_task_await",
+  workflow_run: "workflow_result_context",
+  cli_run: "requires_xum_wait",
+};
 
 export interface TerminalAttentionNotification {
   id: string;
@@ -140,7 +145,7 @@ export class TerminalAttentionStore {
       sourceKind: notification.sourceKind,
       sourceId: notification.sourceId,
       ...(notification.generationId != null ? { generationId: notification.generationId } : {}),
-      outputDelivery: outputDeliveryForSource(notification.sourceKind),
+      outputDelivery: OUTPUT_DELIVERY_BY_SOURCE[notification.sourceKind],
       terminalOutcome: notification.terminalOutcome ?? "completed",
       status: "pending",
       createdAt: notification.createdAt ?? new Date().toISOString(),
@@ -189,7 +194,7 @@ export class TerminalAttentionStore {
         sourceKind: notification.sourceKind,
         sourceId: notification.sourceId,
         ...(notification.generationId != null ? { generationId: notification.generationId } : {}),
-        outputDelivery: outputDeliveryForSource(notification.sourceKind),
+        outputDelivery: OUTPUT_DELIVERY_BY_SOURCE[notification.sourceKind],
         terminalOutcome: notification.terminalOutcome,
         status: notification.status,
         createdAt: new Date().toISOString(),

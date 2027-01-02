@@ -4,7 +4,7 @@ import { ORPCError } from "@orpc/client";
 import { Command } from "commander";
 import type {
   CliReceipt,
-  CliRunInput,
+  CliRunCall,
   CliSendInput,
   CliWorkspace,
 } from "@/common/orpc/schemas/workspaceCli";
@@ -94,13 +94,13 @@ async function followRequest(
       if (event.requestId !== requestId) throw new Error("Unexpected workspace receipt.");
       if (!isPending(event)) return event;
     }
-    throw new Error(`Lost connection. Recover with xum logs --request ${requestId}.`);
+    throw new Error(`Lost connection. Recover with xum wait --request ${requestId}.`);
   });
 }
 
 export async function submit(
   connection: WorkspaceConnection,
-  input: Omit<CliRunInput, "requestId"> | Omit<CliSendInput, "requestId">,
+  input: Omit<CliRunCall, "requestId"> | Omit<CliSendInput, "requestId">,
   wait: boolean,
   options: OutputOptions,
   signal: AbortSignal
@@ -159,6 +159,11 @@ function workspaceProgram(command: string) {
         .argument("<message...>")
         .option("--wait", "wait for this request's answer");
       break;
+    case "wait":
+      program
+        .argument("[workspace]", "workspace that xum run started")
+        .option("--request <id>", "wait for this run or send instead");
+      break;
     case "stop":
     case "archive":
     case "unarchive":
@@ -183,7 +188,10 @@ function parseWorkspaceCommand() {
   const options = program.opts<WorkspaceOptions>();
   const [workspaceId, ...message] = program.args;
   if (options.archived && options.all) throw new Error("Specify either --archived or --all.");
-  if (command === "logs" && Boolean(workspaceId) === Boolean(options.request)) {
+  if (
+    (command === "logs" || command === "wait") &&
+    Boolean(workspaceId) === Boolean(options.request)
+  ) {
     throw new Error("Specify either a workspace or --request <id>.");
   }
   if (command === "rm" && !options.yes)
@@ -218,12 +226,29 @@ async function readRequest(
   return printReceipt(receipt, options, true);
 }
 
+/** Level-triggered: a run that already ended returns its saved answer at once. */
+async function waitForAnswer(
+  connection: WorkspaceConnection,
+  workspaceId: string,
+  options: WorkspaceOptions,
+  signal: AbortSignal
+) {
+  const requestId =
+    options.request ?? (await connection.client.runRequest({ workspaceId }, { signal })).requestId;
+  // The trace lends the caller's scheduler slot, and tells the server who reads the answer, so a
+  // detached run does not also wake that agent.
+  const receipt = await followRequest(connection, requestId, signal, connection.traceId);
+  reportReceipt(requestId, receipt, options);
+  return printReceipt(receipt, options, true);
+}
+
 function readLogs(
   connection: WorkspaceConnection,
   workspaceId: string,
   options: WorkspaceOptions,
   signal: AbortSignal
 ) {
+  if (options.request) return readRequest(connection, options.request, options, signal);
   let after: number | undefined;
   return reconnect(connection, signal, async ({ client }) => {
     const logs = await client.logs({ workspaceId, follow: options.follow, after }, { signal });
@@ -278,9 +303,9 @@ export async function main(): Promise<number> {
         break;
       }
       case "logs":
-        return options.request
-          ? readRequest(connection, options.request, options, signal)
-          : readLogs(connection, workspaceId, options, signal);
+        return readLogs(connection, workspaceId, options, signal);
+      case "wait":
+        return waitForAnswer(connection, workspaceId, options, signal);
       case "stop":
       case "archive":
       case "unarchive":

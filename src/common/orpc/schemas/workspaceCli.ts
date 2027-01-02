@@ -46,8 +46,15 @@ export const CliRunSchema = z.strictObject({
   title: z.string().trim().min(1).optional(),
   detach: z.boolean().optional(),
 });
+export const CliRunCallSchema = CliRunSchema.extend({
+  // Wake the calling workspace when this detached run ends. A preference, not an identity: the
+  // server wakes only the workspace that authenticated the request. It stays out of CliRunSchema,
+  // which older builds read stored requests with and which rejects unknown keys.
+  notify: z.boolean().optional(),
+});
 export const CliSendSchema = z.strictObject({ requestId, workspaceId, message });
 export type CliRunInput = z.infer<typeof CliRunSchema>;
+export type CliRunCall = z.infer<typeof CliRunCallSchema>;
 export type CliSendInput = z.infer<typeof CliSendSchema>;
 export const CliWorkspaceSchema = z.object({
   workspaceId,

@@ -48,6 +48,8 @@ function savedAnswer(row: MuxMessage): string | undefined {
   const { synthetic, partial, error, stopCause } = row.metadata ?? {};
   if (
     row.role !== "assistant" ||
+    // The empty row that every stream saves before its first output: the turn never ended.
+    row.parts.length === 0 ||
     synthetic ||
     partial ||
     error != null ||
