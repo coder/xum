@@ -117,7 +117,7 @@ describe("headless CLI roots apply the saved agent resource limits", () => {
     const model = await startMockModel(root.xumRoot);
     try {
       const result =
-        await Bun.$`${BUN_EXECUTABLE} --preload ${root.preload} ${INDEX_ENTRY} run --dir ${root.repo} --model ${`${MOCK_PROVIDER}:${MOCK_MODEL}`} --json ${"Say done"}`
+        await Bun.$`${BUN_EXECUTABLE} --preload ${root.preload} ${INDEX_ENTRY} run --standalone --dir ${root.repo} --model ${`${MOCK_PROVIDER}:${MOCK_MODEL}`} --json ${"Say done"}`
           .env({ ...process.env, XUM_ROOT: root.xumRoot, MUX_ROOT: root.xumRoot, NO_COLOR: "1" })
           .nothrow()
           .quiet();

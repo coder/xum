@@ -123,6 +123,7 @@ export const WORKSPACE_COMMANDS: Record<string, string> = {
   ls: "List workspaces (unarchived by default)",
   ps: "List active and queued workspaces",
   logs: "Read workspace messages or a request result",
+  wait: "Wait for the answer of a run and print it",
   send: "Send a message to a workspace",
   stop: "Stop work in a workspace",
   archive: "Archive an idle workspace",

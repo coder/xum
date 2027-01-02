@@ -50,7 +50,15 @@ export class WorkspaceCliHost {
     private readonly serverService?: ServerService
   ) {
     this.bindings = new WorkspaceBindings(services.config);
-    this.receipts = new CliReceipts(services.config.rootDir, (row) => recover(services, row));
+    const { cliRunWakes } = services.taskService;
+    this.receipts = new CliReceipts(
+      services.config.rootDir,
+      (row) => recover(services, row),
+      (origin) => {
+        if (origin.kind === "workspace") cliRunWakes.settled(origin.workspaceId);
+      }
+    );
+    cliRunWakes.setReceiptReader((requestId) => this.receipts.status(requestId));
     services.taskService.setCliReceiptCallbacks({
       started: (requestId, workspaceId) => this.receipts.started(requestId, workspaceId),
       finish: (outcome) => this.receipts.finish(outcome),

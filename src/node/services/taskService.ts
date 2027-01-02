@@ -1,4 +1,5 @@
 import type { CliCallbacks } from "@/node/services/cliReceipts";
+import { CliRunWakes, cliRunWakePrompt, type CliRunWake } from "@/node/services/cliRunWakes";
 import { ServiceTierSchema, type ServiceTier } from "@/common/config/schemas/providersConfig";
 import { DesktopInputCoordinator } from "@/node/services/desktop/DesktopInputCoordinator";
 import { randomUUID } from "node:crypto";
@@ -3964,6 +3965,8 @@ interface TerminalDrainSnapshot {
   readonly freshSubagentAttentionTurns: ReadonlyMap<string, symbol>;
   /** Without legacy workflow records; acknowledgeTerminalDrainReports drops acknowledged reports. */
   readonly pending: readonly TerminalAttentionNotification[];
+  /** The ended detached runs whose notifications are in `pending`. */
+  readonly cliRunWakes: readonly CliRunWake[];
   readonly queuedWorkflowRunIds: readonly string[];
 }
 
@@ -4101,7 +4104,7 @@ interface TerminalWakeDelivery extends TerminalWakeRevalidation {
   readonly workflowInitiatingAgent: WorkflowWakeInitiatingAgent | undefined;
   readonly supersededWorkflowPrompts: readonly TerminalWorkflowWakeCandidate[];
   readonly suppressedNotificationIds: readonly string[];
-  /** The sub-agent and workspace-turn notifications this wake delivers. */
+  /** The sub-agent, workspace-turn and detached-run notifications this wake delivers. */
   readonly effectivePending: readonly TerminalAttentionNotification[];
   readonly prompt: string;
   /**
@@ -5204,6 +5207,7 @@ export class TaskService implements AgentTaskIntegration {
   private readonly waiters: TaskWaiters;
 
   private readonly terminalAttentionStore: TerminalAttentionStore;
+  readonly cliRunWakes: CliRunWakes;
 
   // Task workspace removals that outlived their termination timeout. Retries must
   // await the ORIGINAL removal outcome: the host's remove() short-circuits Ok
@@ -6484,6 +6488,10 @@ export class TaskService implements AgentTaskIntegration {
       turnManager: () => this.getWorkspaceTurnManager(),
       // Through TaskService: the test harness wraps drainTerminalAttention on the instance.
       drain: (ownerWorkspaceId) => this.drainTerminalAttention(ownerWorkspaceId),
+    });
+    this.cliRunWakes = new CliRunWakes({
+      store: () => this.terminalAttentionStore,
+      scheduleDrain: (ownerWorkspaceId) => this.scheduleTerminalAttentionDrain(ownerWorkspaceId),
     });
     this.gitPatchArtifactService = new GitPatchArtifactService(config, historyService.locks);
 
@@ -17260,7 +17268,15 @@ export class TaskService implements AgentTaskIntegration {
         await this.terminalAttentionStore.delete(ownerWorkspaceId, notification.id);
       }
     }
-    const pending = allPending.filter((notification) => notification.sourceKind !== "workflow_run");
+    // A detached run's record is pending from its start. Only an ended run is owed a wake now.
+    const cliRuns = allPending.filter((notification) => notification.sourceKind === "cli_run");
+    const cliRunWakes = cliRuns.length > 0 ? await this.cliRunWakes.listEnded(cliRuns) : [];
+    const pending = [
+      ...allPending.filter(
+        ({ sourceKind }) => sourceKind !== "workflow_run" && sourceKind !== "cli_run"
+      ),
+      ...cliRunWakes.map((wake) => wake.notification),
+    ];
     const queuedWorkflowRunIds = this.workflowRunAttention.queuedRunIds(ownerWorkspaceId);
     if (pending.length === 0 && queuedWorkflowRunIds.length === 0) {
       return;
@@ -17276,6 +17292,7 @@ export class TaskService implements AgentTaskIntegration {
       ownerWorkspaceId,
       freshSubagentAttentionTurns,
       pending,
+      cliRunWakes,
       queuedWorkflowRunIds,
     });
   }
@@ -17508,7 +17525,9 @@ export class TaskService implements AgentTaskIntegration {
     );
     const hasNonWorkflowDeliverables =
       !nonWorkflowSendBackedOff &&
-      (attention.deliverableAgentNotificationIds.size > 0 || workspaceTurnCandidates.length > 0);
+      (attention.deliverableAgentNotificationIds.size > 0 ||
+        workspaceTurnCandidates.length > 0 ||
+        attention.cliRunWakes.length > 0);
     // Unselected groups stay queued: the delivered group's wake turn ends with a streamEnded
     // drain (and the sweep backstops an aborted one), which delivers the next group.
     const workspaceTurnMuxMetadata =
@@ -17706,22 +17725,30 @@ export class TaskService implements AgentTaskIntegration {
     const { deliverableWorkspaceTurnNotificationIds, deliveredTurns, suppressedNotificationIds } =
       partitionWorkspaceTurnWakeCandidates(revalidation);
 
+    const deliveredRuns = revalidation.nonWorkflowSendBackedOff
+      ? []
+      : this.cliRunWakes.selectUnread(
+          revalidation.cliRunWakes,
+          revalidation.stillPendingNotificationIds
+        );
+
     // Sub-agent reports and failures are already durable user-context messages. Resume from history
     // directly instead of injecting a second user turn that merely tells the model they exist.
     const promptSections: string[] = [];
     if (deliveredTurns.length > 0) {
       promptSections.push(workspaceTurnWakePrompt(deliveredTurns, revalidation));
     }
+    if (deliveredRuns.length > 0) promptSections.push(cliRunWakePrompt(deliveredRuns));
     promptSections.push(...selection.currentWorkflowPrompts.map((candidate) => candidate.prompt));
     const prompt = promptSections.join("\n\n");
+    const deliverableIds = new Set([
+      ...revalidation.deliverableAgentNotificationIds,
+      ...deliverableWorkspaceTurnNotificationIds,
+      ...deliveredRuns.map(({ notification }) => notification.id),
+    ]);
     const effectivePending = revalidation.nonWorkflowSendBackedOff
       ? []
-      : revalidation.pending.filter((notification) => {
-          if (notification.sourceKind === "agent_task") {
-            return revalidation.deliverableAgentNotificationIds.has(notification.id);
-          }
-          return deliverableWorkspaceTurnNotificationIds.has(notification.id);
-        });
+      : revalidation.pending.filter((notification) => deliverableIds.has(notification.id));
     return this.deliverTerminalWake({
       ...revalidation,
       ...selection,

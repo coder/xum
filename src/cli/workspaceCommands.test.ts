@@ -227,7 +227,7 @@ test("Ctrl-C detaches a connected run without stopping the workspace", async () 
     }),
   });
   await new ServerLockfile(root.path).acquire(server.url.origin, "");
-  const proc = cli(root.path, ["run", "wait"]);
+  const proc = cli(root.path, ["run", "--wait", "check"]);
   try {
     await Promise.race([started.promise, proc.exited]);
     proc.kill("SIGINT");
@@ -390,7 +390,7 @@ async function invoke(env: NodeJS.ProcessEnv, ...args: string[]) {
   }
 }
 
-test("only a waiting sender lends its trace across reconnects, never a passive viewer", async () => {
+test("only a waiting caller lends its trace across reconnects, never a passive viewer", async () => {
   using root = new DisposableTempDir();
   const sends: Array<z.infer<typeof submission>> = [];
   const follow = lookup.extend({ traceId: z.string().optional() });
@@ -401,6 +401,7 @@ test("only a waiting sender lends its trace across reconnects, never a passive v
       sends.push(input);
       return { requestId: input.requestId, workspaceId: "W", state: "queued" };
     }),
+    runRequest: os.handler(() => ({ requestId: sends[0].requestId })),
     follow: os.input(follow).handler(async function* ({ input }) {
       reads.push(input);
       yield { requestId: input.requestId, workspaceId: "W", state: "running" };
@@ -448,10 +449,15 @@ test("only a waiting sender lends its trace across reconnects, never a passive v
   const replay = await invoke(env, "logs", "-f", "--request", requestId, "--json");
   expect(JSON.parse(replay.stdout[0])).toMatchObject({ requestId, answer: "done" });
   expect(reads[2]).toEqual({ requestId });
+  const waited = await invoke(env, "wait", "W", "-q");
+  expect(waited).toMatchObject({ code: 0, stdout: ["done"] });
+  expect(reads[3]).toEqual({ requestId, traceId: "trace" });
   const detached = await invoke(env, "send", "W", "other", "-q");
   expect(detached.stdout).toEqual(["W"]);
   expect(sends[1].traceId).toBeUndefined();
-  expect(reads).toHaveLength(3);
+  expect(reads).toHaveLength(4);
+  await assert.rejects(invoke(env, "wait"));
+  await assert.rejects(invoke(env, "wait", "W", "--request", requestId));
 });
 
 test("receipt failures return 1 with structured output and unrelated results are rejected", async () => {

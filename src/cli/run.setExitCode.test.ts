@@ -129,7 +129,7 @@ async function runXum(exitCode: number | undefined): Promise<RunResult> {
       "utf-8"
     );
     const run =
-      await Bun.$`${BUN_EXECUTABLE} ${INDEX_ENTRY} run --dir ${repo} --model ${`${MOCK_PROVIDER}:${MOCK_MODEL}`} --hide-costs ${"Set the exit code."}`
+      await Bun.$`${BUN_EXECUTABLE} ${INDEX_ENTRY} run --standalone --dir ${repo} --model ${`${MOCK_PROVIDER}:${MOCK_MODEL}`} --hide-costs ${"Set the exit code."}`
         .env({
           ...process.env,
           // The fixture is the only model: no provider key reaches the CLI.

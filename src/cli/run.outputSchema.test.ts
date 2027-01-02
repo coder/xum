@@ -209,7 +209,7 @@ async function runXum(script: Script, flags: (dir: string) => string[]): Promise
       "utf-8"
     );
     const run =
-      await Bun.$`${BUN_EXECUTABLE} ${INDEX_ENTRY} run --dir ${repo} --model ${`${MOCK_PROVIDER}:${MOCK_MODEL}`} --hide-costs ${flags(tmp.path)} ${"Answer the question."}`
+      await Bun.$`${BUN_EXECUTABLE} ${INDEX_ENTRY} run --standalone --dir ${repo} --model ${`${MOCK_PROVIDER}:${MOCK_MODEL}`} --hide-costs ${flags(tmp.path)} ${"Answer the question."}`
         .env({
           ...process.env,
           // The fixture is the only model: no provider key reaches the CLI.

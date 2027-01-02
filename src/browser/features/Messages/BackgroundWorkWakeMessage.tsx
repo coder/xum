@@ -16,6 +16,9 @@ export function getBackgroundWorkWakeSummary(content: string): string | null {
   if (normalized.startsWith(BACKGROUND_WORK_WAKE_OPENINGS.workspaceTurnsTerminal)) {
     return "Background workspace turn finished";
   }
+  if (normalized.startsWith(BACKGROUND_WORK_WAKE_OPENINGS.cliRunsTerminal)) {
+    return "Background workspace run finished";
+  }
   if (normalized.startsWith(BACKGROUND_WORK_WAKE_OPENINGS.awaitableWorkActive)) {
     return "Waiting for background work";
   }

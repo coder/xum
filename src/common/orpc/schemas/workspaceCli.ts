@@ -45,6 +45,9 @@ export const CliRunSchema = z.strictObject({
   isolation: z.enum(["fork", "none"]).optional(),
   title: z.string().trim().min(1).optional(),
   detach: z.boolean().optional(),
+  // Wake the calling workspace when this detached run ends. A preference, not an identity: the
+  // server wakes only the workspace that authenticated the request.
+  notify: z.boolean().optional(),
 });
 export const CliSendSchema = z.strictObject({ requestId, workspaceId, message });
 export type CliRunInput = z.infer<typeof CliRunSchema>;

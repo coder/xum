@@ -20,6 +20,7 @@ export const BACKGROUND_WORK_WAKE_OPENINGS = {
   subagentsCompleted: "Background sub-agent task(s) have completed.",
   subagentsFailed: "Background sub-agent task(s) failed terminally and will not produce reports.",
   workspaceTurnsTerminal: "Background workspace turn(s) have reached a terminal state:",
+  cliRunsTerminal: "Background workspace run(s) have ended:",
   awaitableWorkActive: "You have active background ",
   ownProcessHoldNudge: "Your report is waiting for these background processes, which still run:",
   ownProcessesEnded: "Your background processes ended without waking you.",

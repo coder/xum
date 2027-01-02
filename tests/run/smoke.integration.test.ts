@@ -112,7 +112,16 @@ describeIntegration("mux run smoke tests", () => {
   });
 
   function buildSmokeRunArgs(prompt: string): string[] {
-    return ["--dir", testDir, "--model", SMOKE_TEST_MODEL, "--thinking", "off", prompt];
+    return [
+      "--standalone",
+      "--dir",
+      testDir,
+      "--model",
+      SMOKE_TEST_MODEL,
+      "--thinking",
+      "off",
+      prompt,
+    ];
   }
 
   test("simple echo prompt completes successfully", async () => {

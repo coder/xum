@@ -1,6 +1,7 @@
 import { normalizeModelInput } from "@/common/utils/ai/normalizeModelInput";
 import { getAuthenticAgentPeerPayload } from "@/common/utils/agentMessageEnvelope";
 import { createMuxMessage } from "@/common/types/message";
+import { BACKGROUND_WORK_WAKE_OPENINGS } from "@/common/utils/machineTurnPrompts";
 import { Ok } from "@/common/types/result";
 import assert from "node:assert/strict";
 import { WorkspaceCliHost } from "@/node/orpc/workspaceCliHost";
@@ -105,6 +106,59 @@ test("one workspace launches five workspaces while a user watches, reconnects an
       { signal: AbortSignal.timeout(10000) }
     );
     expect(await Array.fromAsync(parent)).toHaveLength(0);
+  });
+}, 90000);
+
+async function readAnswer(
+  { client, traceId }: WorkspaceConnection,
+  requestId: string
+): Promise<CliReceipt | undefined> {
+  const receipts = await client.follow(
+    { requestId, traceId },
+    { signal: AbortSignal.timeout(20000) }
+  );
+  return (await Array.fromAsync(receipts)).at(-1);
+}
+
+test("a detached run wakes the agent that started it once, unless that agent waited for it", async () => {
+  await withServer(async ({ person, agent, services, parentId }) => {
+    const isWake = (row: { text: string }) =>
+      row.text.startsWith(BACKGROUND_WORK_WAKE_OPENINGS.cliRunsTerminal);
+    const readSource = (follow: boolean) =>
+      person.client.logs({ workspaceId: parentId, follow }, { signal: AbortSignal.timeout(20000) });
+    const start = async (options: { notify: boolean }) => {
+      const requestId = randomUUID();
+      const message = "[mock:list-languages] Check";
+      const receipt = await agent.client.run({
+        requestId,
+        message,
+        parentId,
+        detach: true,
+        ...options,
+      });
+      expect(await agent.client.runRequest({ workspaceId: receipt.workspaceId })).toEqual({
+        requestId,
+      });
+      return receipt;
+    };
+
+    // The waiter has a trace, as a command of the agent's bash does; an observer has none.
+    const waited = await start({ notify: true });
+    expect(await readAnswer({ ...agent, traceId: "bash" }, waited.requestId)).toMatchObject({
+      state: "completed",
+    });
+    const silent = await start({ notify: false });
+    await readAnswer(person, silent.requestId);
+
+    const owed = await start({ notify: true });
+    await readAnswer(person, owed.requestId);
+    for await (const row of await readSource(true)) if (isWake(row)) break;
+    await services.workspaceService.waitForIdleAndNoQueuedMessages(parentId);
+    const wakes = (await Array.fromAsync(await readSource(false))).filter(isWake);
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0].text).toContain(`${owed.workspaceId} (completed)`);
+    // Level-triggered: the answer stays readable after the run and the wake.
+    expect(await readAnswer(agent, owed.requestId)).toMatchObject({ state: "completed" });
   });
 }, 90000);
 
@@ -652,6 +706,44 @@ test("a restarted host returns unknown for unproven work and gone for a removed 
     await services.dispose();
   }
 });
+
+test("a server restart during a detached run still wakes its source workspace", async () => {
+  using home = new DisposableTempDir("workspace-cli-restart");
+  const stores = createConfigStores(home.path);
+  const { parentId } = await saveLocalParentWorkspace(stores.config, home.path);
+  const requestId = randomUUID();
+  const crashed = new ServiceContainer(stores);
+  try {
+    await crashed.taskService.cliRunWakes.expect(parentId, requestId);
+    await crashed.workspaceCli.receipts.submit(
+      { kind: "run", input: { requestId, parentId, message: "work", detach: true, notify: true } },
+      { kind: "workspace", workspaceId: parentId, generation: "old" },
+      () => Promise.resolve({ workspaceId: parentId, state: "running" })
+    );
+  } finally {
+    await crashed.dispose();
+  }
+  const previous = process.env.XUM_MOCK_AI;
+  process.env.XUM_MOCK_AI = "1";
+  const restarted = new ServiceContainer(createConfigStores(home.path));
+  const woken = Promise.withResolvers<string>();
+  const session = restarted.workspaceService.getOrCreateSession(parentId);
+  const unsubscribe = session.onChatEvent(({ message }) => {
+    if (message.type !== "message" || message.role !== "user") return;
+    woken.resolve(
+      message.parts.flatMap((part) => (part.type === "text" ? [part.text] : [])).join()
+    );
+  });
+  try {
+    await restarted.initialize();
+    expect(await woken.promise).toContain(`${parentId} (unknown)`);
+  } finally {
+    unsubscribe();
+    await restarted.dispose();
+    if (previous == null) delete process.env.XUM_MOCK_AI;
+    else process.env.XUM_MOCK_AI = previous;
+  }
+}, 30000);
 
 for (const cause of ["background", "disconnect", "revoke"]) {
   test(`a quiet CLI wait releases its scheduler slot on ${cause} without stopping the work`, async () => {
