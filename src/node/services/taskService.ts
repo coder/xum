@@ -6492,6 +6492,11 @@ export class TaskService implements AgentTaskIntegration {
     this.cliRunWakes = new CliRunWakes({
       store: () => this.terminalAttentionStore,
       scheduleDrain: (ownerWorkspaceId) => this.scheduleTerminalAttentionDrain(ownerWorkspaceId),
+      isWorking: (workspaceId) =>
+        this.workspaceService.isBusyForMessage(workspaceId) ||
+        this.workspaceService.hasPendingQueuedOrPreparingTurn(workspaceId),
+      waitUntilIdle: (workspaceId) =>
+        this.workspaceService.waitForIdleAndNoQueuedMessages(workspaceId),
     });
     this.gitPatchArtifactService = new GitPatchArtifactService(config, historyService.locks);
 

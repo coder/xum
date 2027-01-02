@@ -12,6 +12,7 @@ import { randomUUID } from "node:crypto";
 import { test, expect, spyOn } from "bun:test";
 import { connectWorkspaceCli, type WorkspaceConnection } from "@/cli/workspaceClient";
 import type { CliReceipt } from "@/common/orpc/schemas/workspaceCli";
+import { findWorkspaceEntry } from "@/node/services/taskUtils";
 import { listCheckoutBorrowers } from "@/node/config/sharedTaskCheckouts";
 import { createConfigStores } from "@/node/config";
 import { ServiceContainer } from "@/node/services/serviceContainer";
@@ -161,6 +162,20 @@ test("a detached run wakes the agent that started it once, unless that agent wai
     expect(await readAnswer(agent, owed.requestId)).toMatchObject({ state: "completed" });
   });
 }, 90000);
+
+test("a sub-agent cannot leave a run behind that its report would not wait for", async () => {
+  await withServer(async ({ agent, person, services, parentId }) => {
+    const run = { requestId: randomUUID(), message: "[mock:list-languages] Check", parentId };
+    await services.config.editConfig((config) => {
+      const entry = findWorkspaceEntry(config, parentId);
+      assert(entry);
+      entry.workspace.parentWorkspaceId = "creator";
+      return config;
+    });
+    await assert.rejects(agent.client.run({ ...run, detach: true, notify: true }), /--wait/);
+    expect(await person.client.list({})).toHaveLength(1);
+  });
+}, 30000);
 
 test("another owner cannot publish discovery, and a claimed root cannot fall back to private work", async () => {
   using home = new DisposableTempDir("workspace-cli-owner");
@@ -716,7 +731,7 @@ test("a server restart during a detached run still wakes its source workspace", 
   try {
     await crashed.taskService.cliRunWakes.expect(parentId, requestId);
     await crashed.workspaceCli.receipts.submit(
-      { kind: "run", input: { requestId, parentId, message: "work", detach: true, notify: true } },
+      { kind: "run", input: { requestId, parentId, message: "work", detach: true } },
       { kind: "workspace", workspaceId: parentId, generation: "old" },
       () => Promise.resolve({ workspaceId: parentId, state: "running" })
     );

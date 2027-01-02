@@ -3,14 +3,14 @@ import { z } from "zod";
 import {
   CliLogEntrySchema,
   CliReceiptSchema,
-  CliRunSchema,
+  CliRunCallSchema,
   CliSendSchema,
   CliStatusSchema,
   CliTargetSchema,
   CliWorkspaceSchema,
   type CliOrigin,
   type CliReceipt,
-  type CliRunInput,
+  type CliRunCall,
 } from "@/common/orpc/schemas/workspaceCli";
 import type { OnChatEvent } from "@/common/orpc/types";
 import { getAuthenticAgentPeerPayload } from "@/common/utils/agentMessageEnvelope";
@@ -69,13 +69,27 @@ async function requireLifecycleAccess(context: WorkspaceCliContext, workspaceId:
   }
 }
 
-async function submitRun(context: WorkspaceCliContext, input: CliRunInput) {
-  const { services, origin, receipts, assertActive } = context;
-  if (input.detach && !context.persistent)
+function requireDetachable({ origin, persistent, services }: WorkspaceCliContext, notify: boolean) {
+  if (!persistent)
     throw new ORPCError("BAD_REQUEST", {
       message: "This Xum process is private and can end before the run does. Add --wait.",
     });
-  const wake = services.taskService.cliRunWakes.forRun(input, origin);
+  if (!notify || origin.kind !== "workspace") return;
+  // A sub-agent's report waits for its own processes, and for no run that it left behind: its
+  // parent would get an interim report as the final one.
+  const config = services.config.loadConfigOrDefault();
+  if (findWorkspaceEntry(config, origin.workspaceId)?.workspace.parentWorkspaceId != null)
+    throw new ORPCError("BAD_REQUEST", {
+      message: "You are a sub-agent, and your report does not wait for a detached run. Add --wait.",
+    });
+}
+
+async function submitRun(context: WorkspaceCliContext, { notify, ...input }: CliRunCall) {
+  const { services, origin, receipts, assertActive } = context;
+  if (input.detach) requireDetachable(context, notify === true);
+  const wake = notify
+    ? services.taskService.cliRunWakes.forRun(input.requestId, origin)
+    : undefined;
   const receipt = await receipts.submit(
     { kind: "run", input },
     origin,
@@ -87,7 +101,9 @@ async function submitRun(context: WorkspaceCliContext, input: CliRunInput) {
         assertActive
       );
       try {
-        // Before the work starts, so no crash can lose it.
+        // Before the work starts, so no crash can lose the wake. The receipt comes first, because
+        // a drain reads it for every wake it finds.
+        await callbacks.created(workspaceId);
         await wake?.expect();
         const state = await sendCliMessage(
           services,
@@ -300,7 +316,7 @@ export const workspaceCliRouter = cli.use(inFlightProcedureMiddleware).router({
       });
     }),
   run: cli
-    .input(CliRunSchema)
+    .input(CliRunCallSchema)
     .output(CliReceiptSchema)
     .handler(({ context, input }) => submitRun(context, input)),
   send: cli

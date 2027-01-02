@@ -3,7 +3,7 @@ import { Command, Option } from "commander";
 import { resolveXumEnvironmentEntry } from "@/common/compat/xumEnv";
 import { ServiceTierSchema, type ServiceTier } from "@/common/config/schemas/providersConfig";
 import type { ExperimentId } from "@/common/constants/experiments";
-import type { CliRunInput } from "@/common/orpc/schemas/workspaceCli";
+import type { CliRunCall } from "@/common/orpc/schemas/workspaceCli";
 import { DEFAULT_THINKING_LEVEL, THINKING_DISPLAY_LABELS } from "@/common/types/thinking";
 import { AGENT_SPEEDS, type AgentSpeed } from "@/common/utils/ai/modelEffortSlug";
 import { defaultModel } from "@/common/utils/ai/models";
@@ -255,7 +255,7 @@ function assertConnectedOptions(program: Command, opts: RunOptions): void {
 function connectedPlacement(
   runtime: string | undefined,
   isolation: string | undefined
-): Pick<CliRunInput, "runtime" | "isolation"> {
+): Pick<CliRunCall, "runtime" | "isolation"> {
   if (runtime != null && runtime !== "local" && runtime !== "worktree")
     throw new Error(
       "Connected runs require a local or worktree runtime. Use --standalone for other runtimes."
@@ -269,7 +269,7 @@ function connectedRunOptions(
   program: Command,
   opts: RunOptions,
   connection: WorkspaceConnection
-): Omit<CliRunInput, "requestId" | "message"> {
+): Omit<CliRunCall, "requestId" | "message"> {
   assertConnectedOptions(program, opts);
   const explicit = <K extends keyof RunOptions>(key: K) =>
     program.getOptionValueSource(key) === "cli" ? opts[key] : undefined;
@@ -289,7 +289,8 @@ function connectedRunOptions(
     detach: !opts.wait,
     // Only an agent's bash call has a trace. A person in a workspace terminal did not ask for
     // that workspace's agent to start a turn when the run ends.
-    notify: !opts.wait && connection.traceId != null,
+    // Left out otherwise: an older server rejects a key it does not know.
+    ...(!opts.wait && connection.traceId != null ? { notify: true } : {}),
   };
 }
 

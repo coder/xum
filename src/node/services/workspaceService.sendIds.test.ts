@@ -239,6 +239,7 @@ describe("idempotent sends (real host)", () => {
         },
       };
       const state = await sendCliMessage({ workspaceService, config, taskService }, input, origin, {
+        created: () => Promise.resolve(),
         started: () => Promise.resolve(),
         dispatched(_id, messageId) {
           dispatched.resolve(messageId);
@@ -346,6 +347,17 @@ describe("idempotent sends (real host)", () => {
       live: { state: "completed", answer: "report" },
       recovered: "report",
     });
+  });
+
+  test("a turn that a crash cut off has no answer to recover", async () => {
+    const h = await createStack();
+    const cli = await h.sendCli("crashed");
+    const messageId = await cli.dispatched;
+    const placeholder = createMuxMessage(messageId, "assistant", "");
+    expect(placeholder.parts).toEqual([]);
+    const saved = await fixture.historyService.appendToHistory(workspaceId, placeholder);
+    expect(saved.success).toBe(true);
+    expect(await readCliAnswer(fixture, cli.input, cli.origin, messageId)).toBeUndefined();
   });
 
   test.each([

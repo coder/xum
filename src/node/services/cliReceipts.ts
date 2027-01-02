@@ -30,6 +30,8 @@ export type CliServices = Pick<
 >;
 export interface CliCallbacks {
   assertActive?: () => void;
+  /** The run's workspace exists. From here on, a receipt names it, whatever happens to the send. */
+  created(workspaceId: string): Promise<void>;
   started(workspaceId: string): Promise<void>;
   dispatched?(workspaceId: string, messageId: string): Promise<void>;
   finish(outcome: CliOutcome): Promise<void>;
@@ -95,7 +97,7 @@ export class CliReceipts {
   constructor(
     root: string,
     private readonly recover?: (row: CliRequestRecord) => Promise<CliReceipt | undefined>,
-    /** A detached run that asked for a wake ended, and its outcome is stored. */
+    /** A run ended, and its outcome is stored. */
     private readonly onRunEnded?: (origin: CliOrigin) => void
   ) {
     this.dir = join(root, "cli-requests");
@@ -162,6 +164,7 @@ export class CliReceipts {
       assertActive?.();
       const callbacks: CliCallbacks = {
         assertActive,
+        created: (workspaceId) => this.transition({ requestId: id, workspaceId, state: "queued" }),
         started: (workspaceId) => this.started(id, workspaceId),
         dispatched: (workspaceId, messageId) =>
           this.transition({ requestId: id, workspaceId, state: "running" }, messageId),
@@ -211,7 +214,7 @@ export class CliReceipts {
   }
 
   private announceRunEnd({ pending, origin }: CliRequestRecord) {
-    if (pending?.kind === "run" && pending.input.notify) this.onRunEnded?.(origin);
+    if (pending?.kind === "run") this.onRunEnded?.(origin);
   }
 
   async status(id: string): Promise<CliReceipt> {

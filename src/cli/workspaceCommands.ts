@@ -4,7 +4,7 @@ import { ORPCError } from "@orpc/client";
 import { Command } from "commander";
 import type {
   CliReceipt,
-  CliRunInput,
+  CliRunCall,
   CliSendInput,
   CliWorkspace,
 } from "@/common/orpc/schemas/workspaceCli";
@@ -100,7 +100,7 @@ async function followRequest(
 
 export async function submit(
   connection: WorkspaceConnection,
-  input: Omit<CliRunInput, "requestId"> | Omit<CliSendInput, "requestId">,
+  input: Omit<CliRunCall, "requestId"> | Omit<CliSendInput, "requestId">,
   wait: boolean,
   options: OutputOptions,
   signal: AbortSignal

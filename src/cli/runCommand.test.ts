@@ -3,7 +3,7 @@ import { expect, spyOn, test } from "bun:test";
 import { rejects } from "node:assert/strict";
 import { resolve } from "node:path";
 import { Readable } from "node:stream";
-import { CliRunSchema, type CliRunInput } from "@/common/orpc/schemas/workspaceCli";
+import { CliRunCallSchema, type CliRunCall } from "@/common/orpc/schemas/workspaceCli";
 import { gatherMessageFromStdin, main } from "./runCommand";
 import * as workspaceClient from "./workspaceClient";
 
@@ -12,11 +12,11 @@ function run(...args: string[]) {
 }
 
 function serve(parentId?: string, traceId?: string) {
-  const runs: CliRunInput[] = [];
+  const runs: CliRunCall[] = [];
   const client = createORPCClient<workspaceClient.WorkspaceConnection["client"]>({
     call(path, input) {
       expect(path).toEqual(["run"]);
-      const request = CliRunSchema.parse(input);
+      const request = CliRunCallSchema.parse(input);
       runs.push(request);
       return Promise.resolve({
         requestId: request.requestId,
@@ -109,12 +109,14 @@ test("only an agent that does not wait asks for a wake", async () => {
   {
     using person = serve("parent");
     await run("check");
-    expect(person.runs[0].notify).toBe(false);
+    expect(person.runs[0]).not.toHaveProperty("notify");
   }
   using agent = serve("parent", "trace");
   await run("check");
   await run("--wait", "check");
-  expect(agent.runs.map((request) => request.notify)).toEqual([true, false]);
+  expect(agent.runs[0].notify).toBe(true);
+  // An older server rejects the key itself, so a run that needs no wake must not send it.
+  expect(agent.runs[1]).not.toHaveProperty("notify");
 });
 
 test("a missing server is an error that names --standalone, never a private run", async () => {

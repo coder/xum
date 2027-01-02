@@ -1,10 +1,5 @@
 import { ORPCError } from "@orpc/server";
-import type {
-  CliOrigin,
-  CliOutcome,
-  CliReceipt,
-  CliRunInput,
-} from "@/common/orpc/schemas/workspaceCli";
+import type { CliOrigin, CliOutcome, CliReceipt } from "@/common/orpc/schemas/workspaceCli";
 import assert from "@/common/utils/assert";
 import { BACKGROUND_WORK_WAKE_OPENINGS } from "@/common/utils/machineTurnPrompts";
 import { isCliOutcome } from "@/node/services/cliReceipts";
@@ -28,6 +23,9 @@ export interface CliRunWakeHold extends Disposable {
 interface CliRunWakesDeps {
   store: () => TerminalAttentionStore;
   scheduleDrain: (ownerWorkspaceId: string) => void;
+  /** Whether a workspace has a turn, a queued message or a pending automatic retry. */
+  isWorking: (workspaceId: string) => boolean;
+  waitUntilIdle: (workspaceId: string) => Promise<void>;
 }
 
 const wakeId = (requestId: string) => TerminalAttentionStore.notificationId("cli_run", requestId);
@@ -45,6 +43,8 @@ export class CliRunWakes {
   private readReceipt?: (requestId: string) => Promise<CliReceipt>;
   /** Requests whose answer the owner itself waits for (holdKey), by how many of its calls wait. */
   private readonly holds = new Map<string, number>();
+  /** Runs whose wake waits for their workspace to go idle, by request. */
+  private readonly idleWaits = new Map<string, Promise<void>>();
 
   constructor(private readonly deps: CliRunWakesDeps) {}
 
@@ -53,8 +53,8 @@ export class CliRunWakes {
   }
 
   /** The wake of a run that asked for one. Only a workspace can be woken, never a person. */
-  forRun({ requestId, detach, notify }: CliRunInput, origin: CliOrigin) {
-    if (!detach || !notify || origin.kind !== "workspace") return undefined;
+  forRun(requestId: string, origin: CliOrigin) {
+    if (origin.kind !== "workspace") return undefined;
     const { workspaceId } = origin;
     return {
       expect: () => this.expect(workspaceId, requestId),
@@ -132,14 +132,38 @@ export class CliRunWakes {
     if (!this.readReceipt || this.isHeld(notification)) return null;
     try {
       const receipt = await this.readReceipt(requestId);
-      return isCliOutcome(receipt) ? { notification, outcome: receipt } : null;
+      if (!isCliOutcome(receipt)) return null;
+      // Only a completed run is over for certain. Xum can retry a failed one, resume one that a
+      // restart cut off, or go on with the message that superseded it: the wake is for that end.
+      if (receipt.state !== "completed" && this.deps.isWorking(receipt.workspaceId)) {
+        this.drainOnceIdle(notification, receipt.workspaceId);
+        return null;
+      }
+      return { notification, outcome: receipt };
     } catch (error) {
       log.warn("Could not read the outcome of a detached run", { requestId, error });
-      // No receipt ever named a workspace, so there is nothing the wake could point at. Other
-      // errors (an unreadable file) can pass: the sweep tries again.
+      // The request's file is gone, so there is nothing the wake could point at. Other errors (an
+      // unreadable file) can pass: the sweep tries again.
       if (error instanceof ORPCError) await this.cancel(ownerWorkspaceId, requestId);
       return null;
     }
+  }
+
+  private drainOnceIdle(
+    { ownerWorkspaceId, sourceId: requestId }: TerminalAttentionNotification,
+    workspaceId: string
+  ): void {
+    if (this.idleWaits.has(requestId)) return;
+    const wait = this.deps
+      .waitUntilIdle(workspaceId)
+      .then(() => this.deps.scheduleDrain(ownerWorkspaceId))
+      .catch((error: unknown) => {
+        // The run's workspace closed, so a drain now would only wait again. The sweep and Xum's
+        // next start drain the wake.
+        log.debug("Stopped waiting for a detached run's workspace", { requestId, error });
+      })
+      .finally(() => this.idleWaits.delete(requestId));
+    this.idleWaits.set(requestId, wait);
   }
 }
 
@@ -153,6 +177,10 @@ export function cliRunWakePrompt(wakes: readonly CliRunWake[]): string {
   return (
     `${BACKGROUND_WORK_WAKE_OPENINGS.cliRunsTerminal} ${runs.join(", ")}. ` +
     "Read each answer with `xum wait <workspace>`, which returns at once now, then integrate it " +
-    "into your work."
+    "into your work." +
+    (wakes.every(({ outcome }) => outcome.state === "completed")
+      ? ""
+      : " For a run that is not completed, it prints only the error. Read that workspace's chat " +
+        "with `xum logs <workspace>` before you start the work again: it can have gone on since.")
   );
 }

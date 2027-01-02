@@ -65,7 +65,7 @@ Connected `run` and `send` print a request ID on stderr before submitting. `--js
 
 `xum wait <workspace>` prints the answer of the run that created the workspace, with the same output and exit codes as `run --wait`. It works before and after the run ends, and as often as you like. For the answer to a later `send`, use `xum wait --request <request-id>`. If a `send` interrupts the run, the run ends as `superseded`, and the answer belongs to that `send`.
 
-When an agent starts a run without `--wait`, Xum wakes that agent once when the run ends, also if the run fails or is stopped, and after a server restart. The wake names the workspace and not its answer, which the agent reads with `xum wait`. An agent that already waits for the run is not woken as well. A `send`, a run from a person's terminal and `xum logs` never wake a workspace.
+When an agent starts a run without `--wait`, Xum wakes that agent once when the run ends, also if the run fails or is stopped, and after a server restart. If Xum retries a failed run, the wake waits until the workspace is idle. The wake names the workspace and not its answer, which the agent reads with `xum wait`. An agent that already waits for the run is not woken as well. A `send`, a run from a person's terminal and `xum logs` never wake a workspace. A sub-agent must use `--wait`: its report would not wait for a detached run.
 
 Each request gets its own answer, including follow-ups to an idle chat. CLI turns and flat-mode agent tasks share **Max Parallel Agents**. When they reach that limit, new CLI turns wait for a slot. A foreground command waiting for an answer lends its slot. The flat-mode task nesting limit does not apply to `run`.
 

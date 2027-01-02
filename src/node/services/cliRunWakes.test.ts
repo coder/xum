@@ -11,14 +11,25 @@ const target = { requestId: "request", workspaceId: "child" };
 function fixture(root: string, receipt: () => CliReceipt) {
   const store = new TerminalAttentionStore({ sessionsDir: root });
   const scheduleDrain = mock((_ownerWorkspaceId: string) => undefined);
+  let idle: ReturnType<typeof Promise.withResolvers<void>> | undefined;
   const open = () => {
-    const wakes = new CliRunWakes({ store: () => store, scheduleDrain });
+    const wakes = new CliRunWakes({
+      store: () => store,
+      scheduleDrain,
+      isWorking: () => idle != null,
+      waitUntilIdle: () => idle?.promise ?? Promise.resolve(),
+    });
     wakes.setReceiptReader(() => Promise.resolve().then(receipt));
     return wakes;
   };
   const ended = async (wakes: CliRunWakes) =>
     (await wakes.listEnded(await store.listPending(owner))).map(({ outcome }) => outcome.state);
-  return { store, open, ended, scheduleDrain };
+  const setWorking = () => (idle = Promise.withResolvers<void>());
+  const setIdle = () => {
+    idle?.resolve();
+    idle = undefined;
+  };
+  return { store, open, ended, scheduleDrain, setWorking, setIdle };
 }
 
 test("a wake waits for its run's outcome and survives a restart before and after it", async () => {
@@ -73,4 +84,27 @@ test("a request without a workspace is dropped, and an unreadable receipt is tri
   error = new ORPCError("CONFLICT");
   expect(await ended(wakes)).toEqual([]);
   expect(await store.listPending(owner)).toEqual([]);
+});
+
+test("only a completed run wakes its source while the run's workspace still works", async () => {
+  using root = new DisposableTempDir("cli-run-wakes");
+  let receipt: CliReceipt = { ...target, state: "unknown", error: "restarted" };
+  const { open, ended, scheduleDrain, setWorking, setIdle } = fixture(root.path, () => receipt);
+  const drained = Promise.withResolvers<void>();
+  scheduleDrain.mockImplementation(() => {
+    drained.resolve();
+    return undefined;
+  });
+  const wakes = open();
+  await wakes.expect(owner, target.requestId);
+  setWorking();
+  expect(await ended(wakes)).toEqual([]);
+  expect(await ended(wakes)).toEqual([]);
+  setIdle();
+  await drained.promise;
+  expect(scheduleDrain).toHaveBeenCalledTimes(1);
+  expect(await ended(wakes)).toEqual(["unknown"]);
+  setWorking();
+  receipt = { ...target, state: "completed", answer: "done" };
+  expect(await ended(wakes)).toEqual(["completed"]);
 });
