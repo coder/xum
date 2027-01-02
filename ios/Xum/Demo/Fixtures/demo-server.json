@@ -445,6 +445,11 @@
       "isEnabled": true,
       "isConfigured": false
     },
+    "trustedrouter": {
+      "apiKeySet": false,
+      "isEnabled": true,
+      "isConfigured": false
+    },
     "github-copilot": {
       "apiKeySet": false,
       "isEnabled": true,

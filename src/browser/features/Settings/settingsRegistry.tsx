@@ -154,6 +154,7 @@ export const SETTINGS_SECTION_META: readonly SettingsSectionMeta[] = [
       "aws",
       "xai",
       "openrouter",
+      "trustedrouter",
       "ollama",
       "github copilot",
       "coder",

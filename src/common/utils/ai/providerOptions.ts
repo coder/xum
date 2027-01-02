@@ -33,6 +33,7 @@ import {
   anthropicRejectsDisabledThinking,
   anthropicSupportsBetweenToolsThinking,
   anthropicSupportsNativeXhigh,
+  anthropicThinksUnlessDisabled,
   ANTHROPIC_THINKING_BUDGETS,
   GEMINI_THINKING_BUDGETS,
   GEMINI_THINKING_LEVELS,
@@ -44,6 +45,7 @@ import {
   isGlm53Model,
   isDeepSeekV4Model,
   isKimiK3Model,
+  isMuseWonderModel,
   openaiSupportsProMode,
   OPENROUTER_REASONING_EFFORT,
   stripModelProviderPrefixes,
@@ -272,6 +274,7 @@ type ProviderOptions =
   | { google: GoogleGenerativeAIProviderOptions }
   | { googleVertex: GoogleGenerativeAIProviderOptions }
   | { openrouter: OpenRouterReasoningOptions }
+  | { trustedrouter: OpenAICompatibleGatewayProviderOptions }
   | { moonshotai: MoonshotAIProviderOptions }
   | { zai: ZaiLanguageModelChatOptions }
   | { deepseek: DeepSeekLanguageModelChatOptions }
@@ -925,6 +928,51 @@ function openRouterOffReasoning(capabilityModel: string): OpenRouterReasoningOpt
     : undefined;
 }
 
+/**
+ * TrustedRouter's `reasoning_effort` for one level, or undefined to omit it. Its model list
+ * names the efforts each model takes, and its docs ask not to send others. So only the
+ * families Xum knows get one, from that list; every other model runs at its own default.
+ * @see https://trustedrouter.com/docs
+ */
+function trustedRouterReasoningEffort(
+  capabilityModel: string,
+  thinking: ThinkingLevel
+): string | undefined {
+  const model = stripModelProviderPrefixes(capabilityModel);
+  if (model.startsWith("claude-")) {
+    if (thinking === "off") return trustedRouterClaudeOffEffort(model);
+    const effort = getAnthropicEffort(thinking, capabilityModel);
+    // Haiku's efforts end at high there, on every generation.
+    return model.startsWith("claude-haiku-") && effort !== "low" && effort !== "medium"
+      ? "high"
+      : effort;
+  }
+  if (/^gpt-(?:[5-9]|oss-)/.test(model)) return getOpenAIReasoningEffort(thinking, capabilityModel);
+  if (/^gemini-(?:2\.5|[34])/.test(model)) {
+    // Gemini 2.5 has a token budget and no level: the effort is mapped to one there.
+    const config = geminiThinkingConfig(model, thinking);
+    return config?.thinkingLevel ?? (config && OPENROUTER_REASONING_EFFORT[thinking]);
+  }
+  if (isGrokFrontierModel(model)) return xaiReasoningEffort(capabilityModel, thinking);
+  if (isMuseWonderModel(model)) return thinking === "off" ? "low" : thinking;
+  // DeepSeek V4 takes only high and max there, and has no "none".
+  if (isDeepSeekV4Model(model)) {
+    return thinking === "off" ? undefined : thinking === "max" ? "max" : "high";
+  }
+  if (isKimiK3Model(model)) return "max";
+  return isGlm53Model(model) ? glm53ReasoningEffort(thinking) : undefined;
+}
+
+/**
+ * "Off" for a Claude model on TrustedRouter: "none" for the models that think unless told not to
+ * and accept it. The others do not think without an effort, or cannot stop thinking.
+ */
+function trustedRouterClaudeOffEffort(model: string): "none" | undefined {
+  return anthropicThinksUnlessDisabled(model) || /^claude-(?:opus|sonnet)-5(?:-\d{8})?$/.test(model)
+    ? "none"
+    : undefined;
+}
+
 /** A frontier Grok's reasoning effort for one level; undefined for other xAI models. */
 function xaiReasoningEffort(
   capabilityModel: string,
@@ -1295,6 +1343,13 @@ export function buildProviderOptions(
     // No reasoning config needed when thinking is off
     log.debug("buildProviderOptions: OpenRouter (thinking off, no provider options)");
     return {};
+  }
+
+  // Build TrustedRouter-specific options
+  if (formatProvider === "trustedrouter") {
+    const reasoningEffort = trustedRouterReasoningEffort(capabilityModel, effectiveThinking);
+    log.debug("buildProviderOptions: TrustedRouter config", { reasoningEffort });
+    return reasoningEffort ? { trustedrouter: { reasoningEffort } } : {};
   }
 
   // Build xAI-specific options

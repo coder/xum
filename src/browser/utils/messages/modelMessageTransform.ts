@@ -753,6 +753,7 @@ const USER_MESSAGES_THAT_MEET: Record<ProviderName, UserMessagesThatMeet> = {
   moonshotai: "joined",
   zai: "joined",
   openrouter: "joined",
+  trustedrouter: "joined",
   "github-copilot": "joined",
   // Assumed: a Coder instance whose wire is not resolved here is OpenAI chat or Responses
   // (createCoderModel); the join is what main sent.

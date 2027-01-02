@@ -331,6 +331,49 @@ describe("resolveRoute", () => {
   });
 });
 
+describe("TrustedRouter model names", () => {
+  const viaTrustedRouter = (model: string) =>
+    resolveRoute(model, ["trustedrouter"], {}, createIsConfigured(["trustedrouter"]));
+
+  test.each([
+    ["anthropic:claude-opus-5-6", "anthropic/claude-opus-5.6"],
+    ["anthropic:claude-opus-5", "anthropic/claude-opus-5"],
+    ["openai:gpt-6.2-sol", "openai/gpt-6.2-sol"],
+    ["google:gemini-3.8-flash", "google/gemini-3.8-flash"],
+    ["xai:grok-4.7", "x-ai/grok-4.7"],
+    ["xai:grok-4-1-fast-reasoning", "x-ai/grok-4.1-fast-reasoning"],
+    ["meta:muse-wonder-1.0", "meta/muse-wonder"],
+    ["deepseek:deepseek-v4-pro", "deepseek/deepseek-v4-pro"],
+    ["moonshotai:kimi-k3", "moonshotai/kimi-k3"],
+    ["zai:glm-5.3-flash", "z-ai/glm-5.3-flash"],
+  ])("sends %s as %s, and reads that name back as the same model", (canonical, routed) => {
+    expect(viaTrustedRouter(canonical)).toMatchObject({
+      canonical,
+      routeProvider: "trustedrouter",
+      routeModelId: routed,
+    });
+    expect(viaTrustedRouter(`trustedrouter:${routed}`)).toMatchObject({
+      canonical,
+      routeProvider: "trustedrouter",
+      routeModelId: routed,
+    });
+  });
+
+  test("does not read the snapshot date of a Claude model as a minor version", () => {
+    expect(viaTrustedRouter("anthropic:claude-opus-4-20250514").routeModelId).toBe(
+      "anthropic/claude-opus-4-20250514"
+    );
+  });
+
+  test("keeps a model of a vendor Xum has no provider for", () => {
+    expect(viaTrustedRouter("trustedrouter:qwen/qwen3.8-max")).toMatchObject({
+      canonical: "trustedrouter:qwen/qwen3.8-max",
+      routeProvider: "trustedrouter",
+      routeModelId: "qwen/qwen3.8-max",
+    });
+  });
+});
+
 describe("isModelAvailable", () => {
   test("returns true when direct route is configured", () => {
     expect(
@@ -508,6 +551,11 @@ describe("availableRoutes", () => {
         isConfigured: false,
       },
       {
+        route: "trustedrouter",
+        displayName: "TrustedRouter",
+        isConfigured: false,
+      },
+      {
         route: "github-copilot",
         displayName: "GitHub Copilot",
         isConfigured: true,
@@ -569,6 +617,11 @@ describe("availableRoutes", () => {
         isConfigured: true,
       },
       {
+        route: "trustedrouter",
+        displayName: "TrustedRouter",
+        isConfigured: false,
+      },
+      {
         route: "github-copilot",
         displayName: "GitHub Copilot",
         isConfigured: false,
@@ -617,6 +670,11 @@ describe("availableRoutes", () => {
       {
         route: "openrouter",
         displayName: "OpenRouter",
+        isConfigured: false,
+      },
+      {
+        route: "trustedrouter",
+        displayName: "TrustedRouter",
         isConfigured: false,
       },
       {

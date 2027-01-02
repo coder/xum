@@ -223,7 +223,7 @@ export function OnboardingWizardSplash(props: { onDismiss: () => void }) {
   const [direction, setDirection] = useState<Direction>("forward");
 
   const onboardingProviders = useMemo(() => {
-    const gatewayPriority: ProviderName[] = ["openrouter"];
+    const gatewayPriority: ProviderName[] = ["openrouter", "trustedrouter"];
     const directProviders: string[] = [];
     const localProviders: string[] = [];
     const otherGateways: string[] = [];

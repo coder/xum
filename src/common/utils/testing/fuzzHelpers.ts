@@ -54,6 +54,7 @@ const STRING_FRAGMENTS: readonly string[] = [
   "google",
   "coder",
   "openrouter",
+  "trustedrouter",
   "bedrock",
   "github-copilot",
   "ollama",

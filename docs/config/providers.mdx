@@ -16,22 +16,23 @@ Most providers only need an API key. The UI handles validation and shows which p
 
 ## Supported Providers
 
-| Provider             | Models                      | Get API Key                                             |
-| -------------------- | --------------------------- | ------------------------------------------------------- |
-| **Anthropic**        | Claude Opus, Sonnet, Haiku  | [console.anthropic.com](https://console.anthropic.com/) |
-| **OpenAI**           | GPT-6                       | [platform.openai.com](https://platform.openai.com/)     |
-| **Google**           | Gemini Pro, Flash           | [aistudio.google.com](https://aistudio.google.com/)     |
-| **Google Vertex AI** | Gemini via Google Cloud     | Google Cloud Console (or gcloud credentials)            |
-| **xAI**              | Grok                        | [console.x.ai](https://console.x.ai/)                   |
-| **Meta**             | Muse Wonder                 | [dev.meta.ai](https://dev.meta.ai/docs)                 |
-| **DeepSeek**         | DeepSeek Chat, Reasoner     | [platform.deepseek.com](https://platform.deepseek.com/) |
-| **Moonshot AI**      | Kimi K3                     | [platform.moonshot.ai](https://platform.moonshot.ai/)   |
-| **Z.ai**             | GLM 5.3 Flash               | [z.ai](https://z.ai/model-api)                          |
-| **OpenRouter**       | 300+ models                 | [openrouter.ai](https://openrouter.ai/)                 |
-| **Ollama**           | Local models                | [ollama.com](https://ollama.com/) (no key needed)       |
-| **Bedrock**          | Claude via AWS              | AWS Console                                             |
-| **GitHub Copilot**   | GPT-4o, Claude Sonnet, etc. | [GitHub Copilot](https://github.com/features/copilot)   |
-| **Coder**            | Models via AI Gateway       | Your Coder deployment (Login with Coder, no key needed) |
+| Provider             | Models                      | Get API Key                                                                    |
+| -------------------- | --------------------------- | ------------------------------------------------------------------------------ |
+| **Anthropic**        | Claude Opus, Sonnet, Haiku  | [console.anthropic.com](https://console.anthropic.com/)                        |
+| **OpenAI**           | GPT-6                       | [platform.openai.com](https://platform.openai.com/)                            |
+| **Google**           | Gemini Pro, Flash           | [aistudio.google.com](https://aistudio.google.com/)                            |
+| **Google Vertex AI** | Gemini via Google Cloud     | Google Cloud Console (or gcloud credentials)                                   |
+| **xAI**              | Grok                        | [console.x.ai](https://console.x.ai/)                                          |
+| **Meta**             | Muse Wonder                 | [dev.meta.ai](https://dev.meta.ai/docs)                                        |
+| **DeepSeek**         | DeepSeek Chat, Reasoner     | [platform.deepseek.com](https://platform.deepseek.com/)                        |
+| **Moonshot AI**      | Kimi K3                     | [platform.moonshot.ai](https://platform.moonshot.ai/)                          |
+| **Z.ai**             | GLM 5.3 Flash               | [z.ai](https://z.ai/model-api)                                                 |
+| **OpenRouter**       | 300+ models                 | [openrouter.ai](https://openrouter.ai/)                                        |
+| **TrustedRouter**    | 700+ models                 | [trustedrouter.com](https://trustedrouter.com/console/api-keys?utm_source=xum) |
+| **Ollama**           | Local models                | [ollama.com](https://ollama.com/) (no key needed)                              |
+| **Bedrock**          | Claude via AWS              | AWS Console                                                                    |
+| **GitHub Copilot**   | GPT-4o, Claude Sonnet, etc. | [GitHub Copilot](https://github.com/features/copilot)                          |
+| **Coder**            | Models via AI Gateway       | Your Coder deployment (Login with Coder, no key needed)                        |
 
 For catalog suggestions and manual model IDs, see [Add custom models](/config/models#add-custom-models).
 
@@ -48,6 +49,7 @@ Providers also read from environment variables as fallback:
 | Google           | `GOOGLE_GENERATIVE_AI_API_KEY` or `GOOGLE_API_KEY`                      |
 | xAI              | `XAI_API_KEY`                                                           |
 | OpenRouter       | `OPENROUTER_API_KEY`                                                    |
+| TrustedRouter    | `TRUSTEDROUTER_API_KEY`                                                 |
 | meta             | `META_MODEL_API_KEY` or `MODEL_API_KEY`                                 |
 | DeepSeek         | `DEEPSEEK_API_KEY`                                                      |
 | Moonshot AI      | `MOONSHOT_API_KEY`                                                      |
@@ -501,6 +503,15 @@ Control which infrastructure providers handle your requests:
 - `data_collection`: `"allow"` or `"deny"` for training data policies
 
 See [OpenRouter Provider Routing docs](https://openrouter.ai/docs/features/provider-routing) for details.
+
+### TrustedRouter
+
+`trustedrouter:<vendor>/<model>` runs any text model of the [TrustedRouter list](https://api.trustedrouter.com/v1/models?output_modalities=text), for example `trustedrouter:moonshotai/kimi-k3.1-pro`. The built-in models can use it as a route: Xum translates their names, so `anthropic:claude-opus-5-6` is sent as `anthropic/claude-opus-5.6`.
+
+- Xum sends the thinking level for the model families it knows: Claude, GPT, Gemini, Grok 4.5 to 4.7, Muse Wonder, DeepSeek V4, Kimi K3 and GLM 5.3. Other models run at their own default.
+- If your `providers.jsonc` already has a custom provider named `trustedrouter`, remove its `providerType` line to use the built-in one.
+
+See the [TrustedRouter docs](https://trustedrouter.com/docs?utm_source=xum) for details.
 
 ### xAI Search Orchestration
 

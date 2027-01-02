@@ -409,7 +409,7 @@ function anthropicThinkingBudget(
  * Whether the serialized request leaves thinking off. An omitted Anthropic
  * `thinking` is off because the policy keeps "off" away from models whose API
  * defaults to adaptive; an omitted OpenAI effort runs the model's default reasoning.
- * Bedrock and OpenRouter count only their explicit "off" (#5954): an empty namespace
+ * Bedrock, OpenRouter and TrustedRouter count only their explicit "off" (#5954): an empty namespace
  * there runs the model's default, which can reason.
  */
 function serializesThinkingOff(providerOptions: ReturnType<typeof buildProviderOptions>): boolean {
@@ -427,6 +427,9 @@ function serializesThinkingOff(providerOptions: ReturnType<typeof buildProviderO
     // Claude turns reasoning off with `enabled: false`; other models with effort "none".
     const reasoning = providerOptions.openrouter.reasoning;
     return reasoning?.enabled === false || reasoning?.effort === "none";
+  }
+  if ("trustedrouter" in providerOptions) {
+    return providerOptions.trustedrouter.reasoningEffort === "none";
   }
   return false;
 }

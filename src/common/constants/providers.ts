@@ -11,7 +11,8 @@
  */
 
 import type { OpenAIProviderSettings } from "@ai-sdk/openai";
-import { META_API_BASE_URL } from "@/constants/modelDiscovery";
+import type { OpenAICompatibleProviderSettings } from "@ai-sdk/openai-compatible";
+import { META_API_BASE_URL, TRUSTEDROUTER_API_BASE_URL } from "@/constants/modelDiscovery";
 import { normalizeOpenAICompatibleBaseURL } from "@/common/utils/providers/baseUrl";
 
 /**
@@ -28,6 +29,7 @@ export type ProviderName =
   | "moonshotai"
   | "zai"
   | "openrouter"
+  | "trustedrouter"
   | "github-copilot"
   | "coder"
   | "bedrock"
@@ -71,6 +73,47 @@ const fromSlashSeparatedGatewayModelId = (
     origin: gatewayModelId.slice(0, separatorIndex),
     modelId: gatewayModelId.slice(separatorIndex + 1),
   };
+};
+
+// TrustedRouter's names for the vendors and models that Xum names differently.
+const toTrustedRouterModelId = (origin: string, modelId: string): string => {
+  switch (origin) {
+    case "anthropic":
+      // claude-opus-5-6 is claude-opus-5.6 there; a snapshot date is no minor version.
+      return `anthropic/${modelId.replace(/^(claude-[a-z]+-\d+)-(\d{1,2})(?!\d)/, "$1.$2")}`;
+    case "xai":
+      return `x-ai/${modelId.replace(/^grok-4-1-fast/, "grok-4.1-fast")}`;
+    case "zai":
+      return `z-ai/${modelId}`;
+    case "meta":
+      return `meta/${modelId === "muse-wonder-1.0" ? "muse-wonder" : modelId}`;
+    default:
+      return toSlashSeparatedGatewayModelId(origin, modelId);
+  }
+};
+
+const fromTrustedRouterModelId = (
+  gatewayModelId: string
+): { origin: string; modelId: string } | null => {
+  const parsed = fromSlashSeparatedGatewayModelId(gatewayModelId);
+  switch (parsed?.origin) {
+    case "anthropic":
+      return {
+        origin: "anthropic",
+        modelId: parsed.modelId.replace(/^(claude-[a-z]+-\d+)\.(\d{1,2})(?!\d)/, "$1-$2"),
+      };
+    case "x-ai":
+      return { origin: "xai", modelId: parsed.modelId.replace(/^grok-4\.1-fast/, "grok-4-1-fast") };
+    case "z-ai":
+      return { origin: "zai", modelId: parsed.modelId };
+    case "meta":
+      return {
+        origin: "meta",
+        modelId: parsed.modelId === "muse-wonder" ? "muse-wonder-1.0" : parsed.modelId,
+      };
+    default:
+      return parsed;
+  }
 };
 
 // Coder gateway route origins that carry canonical identity: only these
@@ -196,6 +239,27 @@ export const PROVIDER_DEFINITIONS = {
     passthrough: false,
     toGatewayModelId: toSlashSeparatedGatewayModelId,
     fromGatewayModelId: fromSlashSeparatedGatewayModelId,
+  },
+  trustedrouter: {
+    displayName: "TrustedRouter",
+    import: () =>
+      import("@ai-sdk/openai-compatible").then(({ createOpenAICompatible }) => ({
+        createTrustedRouter: (config: Partial<OpenAICompatibleProviderSettings>) =>
+          createOpenAICompatible({
+            ...config,
+            name: "trustedrouter",
+            baseURL: normalizeOpenAICompatibleBaseURL(config.baseURL ?? TRUSTEDROUTER_API_BASE_URL),
+            // Streams carry token counts only on request; Costs needs them.
+            includeUsage: true,
+          }),
+      })),
+    factoryName: "createTrustedRouter",
+    requiresApiKey: true,
+    kind: "gateway",
+    routes: ["anthropic", "openai", "google", "xai", "meta", "deepseek", "moonshotai", "zai"],
+    passthrough: false,
+    toGatewayModelId: toTrustedRouterModelId,
+    fromGatewayModelId: fromTrustedRouterModelId,
   },
   "github-copilot": {
     displayName: "GitHub Copilot",

@@ -58,6 +58,7 @@ export const MuxProviderOptionsSchema = z.object({
   google: z.record(z.string(), z.unknown()).optional(),
   ollama: z.record(z.string(), z.unknown()).optional(),
   openrouter: z.record(z.string(), z.unknown()).optional(),
+  trustedrouter: z.record(z.string(), z.unknown()).optional(),
   xai: z
     .object({
       serviceTier: XAIServiceTierSchema.nullish().meta({

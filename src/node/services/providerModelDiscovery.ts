@@ -105,7 +105,7 @@ export async function discoverProviderModels(
     const anthropic = request.format === "anthropic";
     const base = anthropic
       ? normalizeAnthropicBaseURL(request.baseUrl)
-      : ["openai", "meta"].includes(request.provider) || request.providerType
+      : ["openai", "meta", "trustedrouter"].includes(request.provider) || request.providerType
         ? normalizeOpenAICompatibleBaseURL(request.baseUrl)
         : request.baseUrl;
     let url = new URL(base);
@@ -132,6 +132,9 @@ export async function discoverProviderModels(
           ? ["offset"]
           : [];
     for (const key of inheritedCursors) url.searchParams.delete(key);
+    // Its catalog also holds image, video, speech and embedding models, which cannot chat.
+    if (request.provider === "trustedrouter" && !url.searchParams.has("output_modalities"))
+      url.searchParams.set("output_modalities", "text");
     const endpoint = new URL(url);
     const headers = new Headers();
     if (anthropic) headers.set("anthropic-version", "2023-06-01");

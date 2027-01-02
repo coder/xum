@@ -6,6 +6,7 @@ import GoogleIcon from "@/browser/assets/icons/google.svg?react";
 import XAIIcon from "@/browser/assets/icons/xai.svg?react";
 import MetaIcon from "@/browser/assets/icons/meta.svg?react";
 import OpenRouterIcon from "@/browser/assets/icons/openrouter.svg?react";
+import TrustedRouterIcon from "@/browser/assets/icons/trustedrouter.svg?react";
 import OllamaIcon from "@/browser/assets/icons/ollama.svg?react";
 import DeepSeekIcon from "@/browser/assets/icons/deepseek.svg?react";
 import MoonshotAIIcon from "@/browser/assets/icons/moonshotai.svg?react";
@@ -42,6 +43,7 @@ const PROVIDER_ICONS: Record<BrandIconKey, React.FC> = {
   moonshotai: MoonshotAIIcon,
   zai: ZaiIcon,
   openrouter: OpenRouterIcon,
+  trustedrouter: TrustedRouterIcon,
   bedrock: AWSIcon,
   ollama: OllamaIcon,
   "github-copilot": GitHubIcon,

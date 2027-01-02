@@ -17,7 +17,7 @@ nonisolated struct ProviderDefinition: Sendable {
 nonisolated enum ProviderDefinitions {
     static let order = [
         "anthropic", "openai", "google", "google-vertex", "xai", "meta", "deepseek", "moonshotai", "zai",
-        "openrouter", "github-copilot", "coder", "bedrock", "ollama",
+        "openrouter", "trustedrouter", "github-copilot", "coder", "bedrock", "ollama",
     ]
 
     static let all: [String: ProviderDefinition] = {
@@ -30,6 +30,9 @@ nonisolated enum ProviderDefinitions {
             "openrouter": ProviderDefinition(displayName: "OpenRouter", kind: .gateway,
                                              routes: ["anthropic", "openai", "google", "xai", "deepseek", "moonshotai"],
                                              toGateway: slash, fromGateway: { split($0, "/") }),
+            "trustedrouter": ProviderDefinition(displayName: "TrustedRouter", kind: .gateway,
+                                                routes: ["anthropic", "openai", "google", "xai", "meta", "deepseek", "moonshotai", "zai"],
+                                                toGateway: toTrustedRouter, fromGateway: fromTrustedRouter),
             // No fromGateway: github-copilot:* strings are canonical identities.
             "github-copilot": ProviderDefinition(displayName: "GitHub Copilot", kind: .gateway,
                                                  routes: ["openai", "anthropic", "google"], toGateway: { $1 }),
@@ -42,6 +45,33 @@ nonisolated enum ProviderDefinitions {
             "ollama": ProviderDefinition(displayName: "Ollama", kind: .local),
         ]
     }()
+
+    /// toTrustedRouterModelId.
+    private static let toTrustedRouter: @Sendable (String, String) -> String = { origin, modelId in
+        switch origin {
+        case "anthropic":
+            return "anthropic/" + modelId.replacingOccurrences(of: "^(claude-[a-z]+-\\d+)-(\\d{1,2})(?!\\d)", with: "$1.$2", options: .regularExpression)
+        case "xai":
+            return "x-ai/" + modelId.replacingOccurrences(of: "^grok-4-1-fast", with: "grok-4.1-fast", options: .regularExpression)
+        case "zai": return "z-ai/\(modelId)"
+        case "meta": return "meta/" + (modelId == "muse-wonder-1.0" ? "muse-wonder" : modelId)
+        default: return "\(origin)/\(modelId)"
+        }
+    }
+
+    /// fromTrustedRouterModelId.
+    private static let fromTrustedRouter: @Sendable (String) -> (origin: String, modelId: String)? = { id in
+        guard let (origin, modelId) = split(id, "/") else { return nil }
+        switch origin {
+        case "anthropic":
+            return (origin, modelId.replacingOccurrences(of: "^(claude-[a-z]+-\\d+)\\.(\\d{1,2})(?!\\d)", with: "$1-$2", options: .regularExpression))
+        case "x-ai":
+            return ("xai", modelId.replacingOccurrences(of: "^grok-4\\.1-fast", with: "grok-4-1-fast", options: .regularExpression))
+        case "z-ai": return ("zai", modelId)
+        case "meta": return (origin, modelId == "muse-wonder" ? "muse-wonder-1.0" : modelId)
+        default: return (origin, modelId)
+        }
+    }
 
     static func displayName(_ provider: String) -> String { all[provider]?.displayName ?? provider }
 

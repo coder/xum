@@ -6,10 +6,12 @@ export const MODEL_DISCOVERY_LIMITS = {
   pages: 10,
   pageSize: 1000,
   items: 10_000,
-  bytes: 2 * 1024 * 1024,
+  // Routers list a thousand models and more, with prices and parameters: about 2.5 MB today.
+  bytes: 16 * 1024 * 1024,
 } as const;
 
 export const META_API_BASE_URL = "https://api.meta.ai/v1";
+export const TRUSTEDROUTER_API_BASE_URL = "https://api.trustedrouter.com/v1";
 
 // Match the inference adapters; compatible APIs do not share a universal /v1 prefix.
 export const MODEL_DISCOVERY_BASE_URLS: Partial<Record<ProviderName, string>> = {
@@ -21,6 +23,7 @@ export const MODEL_DISCOVERY_BASE_URLS: Partial<Record<ProviderName, string>> = 
   deepseek: "https://api.deepseek.com",
   moonshotai: "https://api.moonshot.ai/v1",
   openrouter: "https://openrouter.ai/api/v1",
+  trustedrouter: TRUSTEDROUTER_API_BASE_URL,
   ollama: "http://127.0.0.1:11434/api",
   zai: "https://api.z.ai/api/paas/v4",
   "github-copilot": "https://api.githubcopilot.com",

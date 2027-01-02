@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EnvHttpProxyAgent } from "undici/index.js";
 import { Config } from "@/node/config";
+import { MODEL_DISCOVERY_LIMITS } from "@/constants/modelDiscovery";
 import { CUSTOM_PROVIDER_TYPES } from "@/common/utils/providers/customProviders";
 import type { BaseProviderConfig } from "@/common/config/schemas/providersConfig";
 import { ProviderService } from "./providerService";
@@ -37,6 +38,7 @@ const envKeys = [
   "META_MODEL_API_KEY",
   "MODEL_API_KEY",
   "OPENROUTER_API_KEY",
+  "TRUSTEDROUTER_API_KEY",
   "DEEPSEEK_API_KEY",
   "MOONSHOT_API_KEY",
   "ZAI_API_KEY",
@@ -179,7 +181,7 @@ it.each([
         data: Array.from({ length: 10001 }, () => ({ id: "a" })),
         has_more: false,
       });
-    if (kind === "body") return new Response("x".repeat(2 * 1024 * 1024 + 1));
+    if (kind === "body") return new Response("x".repeat(MODEL_DISCOVERY_LIMITS.bytes + 1));
     if (kind === "redirect")
       return new Response(null, { status: 302, headers: { location: `${server.url}redirected` } });
     return Response.json({
@@ -338,6 +340,24 @@ it("matches Meta inference's /v1 normalization for a bare proxy origin", async (
   });
 });
 
+it("asks TrustedRouter for its text models and lists every one of a large catalog", async () => {
+  // A router describes each model in about 2.4 KB, so a thousand of them pass 2 MiB.
+  const ids = Array.from({ length: 1200 }, (_, n) => `vendor-${n}/model-${n}`);
+  const description = "d".repeat(2400);
+  respond = () => Response.json({ data: ids.map((id) => ({ id, description })) });
+  save("trustedrouter", { baseUrl: `${server.url}v1` });
+  expect(await service.discoverModels("trustedrouter")).toEqual({ status: "ok", modelIds: ids });
+  const url = new URL(requests[0].url);
+  expect(url.pathname).toBe("/v1/models");
+  expect(url.searchParams.get("output_modalities")).toBe("text");
+});
+
+it("keeps a filter that TrustedRouter's configured address already has", async () => {
+  save("trustedrouter", { baseUrl: `${server.url}v1?output_modalities=all` });
+  expect(await service.discoverModels("trustedrouter")).toEqual({ status: "ok", modelIds: [] });
+  expect(new URL(requests[0].url).searchParams.getAll("output_modalities")).toEqual(["all"]);
+});
+
 const httpAdapters = [
   "google",
   "xai",
@@ -345,6 +365,7 @@ const httpAdapters = [
   "deepseek",
   "moonshotai",
   "openrouter",
+  "trustedrouter",
   "ollama",
   "zai",
   ...CUSTOM_PROVIDER_TYPES,
@@ -798,7 +819,7 @@ it.each(specializedProviders)(
           return Response.json(
             specializedCatalog(Array.from({ length: 10001 }, () => ({ id: "duplicate" })))
           );
-        if (kind === "bytes") return new Response("x".repeat(2 * 1024 * 1024 + 1));
+        if (kind === "bytes") return new Response("x".repeat(MODEL_DISCOVERY_LIMITS.bytes + 1));
         return new Response(null, {
           status: 302,
           headers: { location: `${server.url}redirected` },

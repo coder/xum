@@ -71,6 +71,9 @@ export const PROVIDER_ENV_VARS: Partial<
   openrouter: {
     apiKey: ["OPENROUTER_API_KEY"],
   },
+  trustedrouter: {
+    apiKey: ["TRUSTEDROUTER_API_KEY"],
+  },
   meta: {
     // Prefer the namespaced key when both are set, but accept Meta's quickstart variable.
     apiKey: ["META_MODEL_API_KEY", "MODEL_API_KEY"],
